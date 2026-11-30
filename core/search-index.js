@@ -803,9 +803,14 @@ async function buildBookEntry(bookPath, folder, old, options, onProgress) {
     }
   }
   if (missingText) {
-    // 有章节读不了：不给位图，搜索时这本书永远进候选、逐章核对（字数也不补，与旧实现一致）
+    // 有章节读不了：不给位图，搜索时这本书永远进候选、逐章核对（字数也不补，与旧实现一致）。
+    // A3-SEARCH-01（第三轮审计·低）：这条「放弃位图」的结论必须粘住 —— 以前 bloomOmitted 保持
+    // false，而下一趟深度校验的复用门槛只认 bloom / bloomOmitted / bloomDropped 三种，于是每次都
+    // 整本重读到同一坏章，永不收敛（坏章越靠后每次重读越多）。复用语义与 P3「双字太多主动放弃」
+    // 完全一致：都只是「这本书当候选、逐章核对」，只降速不漏报。坏章恢复后由信封变化 / 低频复核
+    // 触发一次重建，不会被永久锁死。
     return {
-      entry: { ...base, bloom: '', bloomBits: 0, bloomCrc: 0, itemCount: 0, bloomOmitted: false },
+      entry: { ...base, bloom: '', bloomBits: 0, bloomCrc: 0, itemCount: 0, bloomOmitted: true },
       rebuilt: true
     };
   }
