@@ -490,10 +490,19 @@
     } = options || {};
     // 询问期间可能换书（弹窗不阻塞其它入口）：脏标记属于哪本书必须按发起时这一本来判，
     // 绝不拿 A 书的「放弃修改」去清 B 书的脏标记。
-    const startBookPath = state.bookPath;
+    let startBookPath = state.bookPath;
     const sameStartBook = () => sameBookPath(state.bookPath, startBookPath);
     let silent = silentFirst === true;
     for (;;) {
+      // A3-SAVE-01（第三轮审计，中）：Ctrl+S 之后几百毫秒内按 Ctrl+N / 点删章 / 整理本书时，
+      // 在途保存还没落地 —— state.dirty 仍为 true，这里会误弹「当前章节有未保存的修改」，作者
+      // 选保存再撞 saveCurrent 的 BUSY，动作被中止。过渡前先等在途保存落定（与切章 / 回书架
+      // 同一口径），醒来后重拍书身份：等待期间可能已换书，脏标记属于新书，不能拿旧书的选择去清它。
+      if (state.saving) {
+        await waitForSavingIdle();
+        startBookPath = state.bookPath;
+        continue;
+      }
       if (!state.dirty) return { ok: true };
       if (silent) {
         silent = false;

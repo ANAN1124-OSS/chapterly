@@ -830,6 +830,33 @@ test('A2-SAVE-01：EXTERNAL_CHANGE 选「放弃并重载」成功后，saveForTr
   assert.equal(wired.state.dirty, false, '重载成功后脏标记必须清掉');
 });
 
+test('A3-SAVE-01：Ctrl+S 后在途保存未落地时，过渡先等回执，不弹询问也不撞 BUSY', async () => {
+  // 真实键盘序列：Ctrl+S 发起保存 → 作者几百毫秒内按 Ctrl+N / 点删章 / 整理本书，
+  // 入口走 saveForTransition。旧实现只看 state.dirty（回执没落地前仍为 true），于是弹
+  // 「当前章节有未保存的修改」→ 作者选保存 → saveCurrent 回 BUSY，动作被中止。
+  const rt = makeHost({ unsavedAction: 'save' }); // 没等的话这里会真的弹框并走 save
+  rt.state.dirty = true;
+  rt.editorEl.value = '刚敲完就按下 Ctrl+S 的正文';
+  const gate = deferred();
+  rt.host.api.saveChapter = (...args) => {
+    rt.counts.saveCalls.push(args);
+    return gate.promise;
+  };
+  const pendingSave = rt.ui.saveCurrent(); // Ctrl+S：调用方不 await
+  await flush();
+  assert.equal(rt.state.saving, true, '保存 IPC 在途');
+
+  const transition = rt.ui.saveForTransition({ title: '新建章节前保存', message: '当前章节有未保存的修改。' });
+  await flush();
+  assert.equal(rt.counts.askUnsaved, 0, '保存在途时不许弹「有未保存修改」——回执还没落地，脏标记不代表没存');
+
+  gate.release({ ok: true, data: { chars: 8, mtimeMs: 555, snapshot: { taken: true } } });
+  await pendingSave;
+  assert.deepEqual(await transition, { ok: true }, '回执落地且已干净 → 过渡直接继续');
+  assert.equal(rt.counts.saveCalls.length, 1, '只该有 Ctrl+S 那一笔保存，不许再起第二笔撞 BUSY');
+  assert.equal(rt.counts.askUnsaved, 0, '全程不该出现误导性的未保存询问');
+});
+
 test('五-M9（ES-2）：关窗撞上保存在途 → 先等它落定再判定，不把 BUSY 当「保存失败」弹误导框', async () => {
   const rt = makeHost({ unsavedAction: 'save' }); // 没等的话会走 save → BUSY → 弹「保存失败」
   rt.state.dirty = true;
