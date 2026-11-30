@@ -100,6 +100,16 @@ async function cleanupOrphanTmpFiles(dir, { olderThanMs = ORPHAN_TMP_MIN_AGE_MS,
 let diagnosticLogError = null;
 let dirSyncUnsupported = false;
 
+// A3-ATOMIC-01（第三轮审计·低）：只有**确定这台机器 / 这个平台不支持目录 fsync** 的码才允许记进
+// dirSyncUnsupported（Windows 普遍 EPERM / EISDIR / EINVAL）。EACCES / EBADF 是「这一次这个路径失败」
+//（ACL 拒绝、句柄状态），把它们也记忆下来，会把全进程之后所有保存的「rename 后目录持久化」永久关掉 ——
+// 断电 / 硬崩溃可能回退旧版本。非平台码只记诊断、下次照常尝试。
+const DIR_SYNC_PLATFORM_UNSUPPORTED = new Set(['EPERM', 'EISDIR', 'EINVAL', 'ENOTSUP']);
+
+function isPlatformDirSyncUnsupported(code) {
+  return DIR_SYNC_PLATFORM_UNSUPPORTED.has(String(code == null ? '' : code));
+}
+
 // 启动时由 main 注入现成的 logError（与 core/storage 的 setDiagnostics 同一口径）；没注入 / 写失败都静默。
 function setDiagnostics(io = {}) {
   diagnosticLogError = io && typeof io.logError === 'function' ? io.logError : null;
@@ -129,11 +139,9 @@ async function syncParentDir(filePath, { fsImpl = fs } = {}) {
     await handle.sync();
     return true;
   } catch (err) {
-    // EPERM / EISDIR / EINVAL / EBADF / ENOTSUP：Windows 等平台不支持对目录 fsync，之后不再尝试。
-    // 其它错误（目录被移走 / 权限变化）也只是一次尽力而为的持久化，不阻断写入。
-    if (err && ['EPERM', 'EISDIR', 'EINVAL', 'EBADF', 'ENOTSUP', 'EACCES'].includes(err.code)) {
-      dirSyncUnsupported = true;
-    }
+    // 只有平台不支持的码才记忆「以后不再尝试」；EACCES / EBADF / 目录被移走之类的一次性失败只记诊断，
+    // 下一次保存照常做目录 fsync（A3-ATOMIC-01）。
+    if (isPlatformDirSyncUnsupported(err && err.code)) dirSyncUnsupported = true;
     reportDirSyncFailure(filePath, err);
     return false;
   } finally {
@@ -263,6 +271,8 @@ module.exports = {
   // ATOMIC-01：rename 之后的父目录 fsync（失败只记日志），以及启动时注入日志钩子 / 单测用的注入点
   syncParentDir,
   setDiagnostics,
+  // A3-ATOMIC-01：哪些码代表「平台不支持目录 fsync」的唯一判定（只这些才记进进程级 latch）
+  isPlatformDirSyncUnsupported,
   // X8（WP-40）：孤儿临时文件回收（启动 / 打开书时），以及给单测用的命名解析
   ORPHAN_TMP_MIN_AGE_MS,
   parseTmpName,

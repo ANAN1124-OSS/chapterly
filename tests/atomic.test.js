@@ -385,6 +385,31 @@ test('ATOMIC-01：目录 fsync 失败不改变写盘结果，只留诊断日志'
   }
 });
 
+// A3-ATOMIC-01（第三轮审计·低）：目录 fsync 的「本平台不支持」记忆以前把 EACCES / EBADF 也算进去 ——
+// 某一次目录 open 因 ACL / 瞬时权限被拒，之后**全进程所有书、所有保存**都不再做 rename 后的目录 fsync
+//（断电 / 硬崩溃可能回退旧版本）。只有确定平台不支持的码才许记忆；「这一次这个路径失败」只记诊断。
+test('A3-ATOMIC-01：只有平台不支持的码才记忆，EACCES / EBADF 不关掉全进程目录 fsync', () => {
+  const fsSync = require('node:fs');
+  assert.equal(typeof atomic.isPlatformDirSyncUnsupported, 'function', '判定要收成一个可单测的纯函数');
+  for (const code of ['EPERM', 'EISDIR', 'EINVAL', 'ENOTSUP']) {
+    assert.equal(atomic.isPlatformDirSyncUnsupported(code), true, `${code} 是平台不支持，可以记忆`);
+  }
+  for (const code of ['EACCES', 'EBADF', 'EXDEV', 'ENOENT', 'EBUSY', '', null, undefined]) {
+    assert.equal(atomic.isPlatformDirSyncUnsupported(code), false, `${String(code)} 只是一次路径失败，不许关掉全进程目录 fsync`);
+  }
+  // 接线：catch 分支只调这个判定（不许再出现内联码表，尤其不许把 EACCES 写回去）。
+  const src = fsSync.readFileSync(path.join(__dirname, '..', 'core', 'atomic.js'), 'utf8');
+  assert.match(
+    src,
+    /if \(isPlatformDirSyncUnsupported\(err && err\.code\)\) dirSyncUnsupported = true;/,
+    'latch 必须走唯一判定'
+  );
+  // latch 清单本身不含一次性失败码（atomic.js 里 rename 重试的 RETRY_CODES 另有 EACCES，别误伤）
+  const latchList = /const DIR_SYNC_PLATFORM_UNSUPPORTED = new Set\(\[([^\]]*)\]\)/.exec(src);
+  assert.ok(latchList, 'latch 判定清单要能找到');
+  assert.equal(/EACCES|EBADF/.test(latchList[1]), false, 'latch 清单不许含 EACCES / EBADF');
+});
+
 test('反回退：core/storage.js 与 main.js 不许绕过原子写（不直接 writeFile / writeFileSync / createWriteStream）', async () => {
   const root = path.join(__dirname, '..');
   // GATE-03：按标识符边界扫，而不是子串 includes('fs.writeFile(')。旧写法会漏掉
