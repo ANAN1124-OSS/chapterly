@@ -194,6 +194,42 @@ test('MAIN-03：META_CHANGED 抛错带 mtimeMs（正文已落盘，书目不覆�
   );
 });
 
+// A3-STORAGE-05（第三轮审计·低）：「书目被删 / 移走」与「书目被改过」以前共用 META_CHANGED，但缺失
+// 场景的恢复指引不成立 —— 再按一次保存会撞 NO_BOOK（读侧根本没有书目可读），救稿弹窗还会说「重开这
+// 本书就不会丢」。现在缺失单独回 META_MISSING，指引指向书架修复入口（.bak / 从目录重建）。
+test('A3-STORAGE-05：书目在保存途中被删掉 → META_MISSING（指引指向修复入口，不是「再按一次」）', async () => {
+  const missing = Object.assign(new Error('书目被删了'), { code: 'META_MISSING' });
+  const { channels } = makeHost({
+    storage: {
+      withBookLock: async (bookPath, fn) => fn(),
+      prepareChapterSave: async () => ({
+        meta: { id: 'b1', title: '演练', chapters: [{ id: 'c1', name: '第一章', file: '001.md', chars: 4 }] },
+        chapter: { id: 'c1', name: '第一章', file: '001.md', chars: 4 },
+        metaStamp: 'stamp-1'
+      }),
+      loadChapterText: async () => ({ text: '旧文' }),
+      recheckChapterSaveTarget: async () => {},
+      takeDailySnapshot: async () => ({ taken: true }),
+      saveChapterText: async () => ({ mtimeMs: 1234, chars: 6, bytes: 6 }),
+      writeBookMeta: async () => {
+        throw missing;
+      },
+      openBookRegistry: { touch: () => {} }
+    }
+  });
+  await assert.rejects(
+    () => channels.get('chapter:save').fn('D:\\书库\\书', 'c1', '新正文', 555),
+    (err) => {
+      assert.equal(err.code, 'META_MISSING', '缺失与改过必须是两个码（界面 / 文案按码分支）');
+      assert.equal(err.mtimeMs, 1234, '正文已落盘：要带 mtime');
+      assert.match(err.message, /修复/, '指引要指向书架的修复入口');
+      assert.match(err.message, /\.bak/, '要说明可以从 .bak 恢复');
+      assert.equal(/再按一次保存/.test(err.message), false, '缺失场景不许再让人「再按一次保存」（会撞 NO_BOOK）');
+      return true;
+    }
+  );
+});
+
 test('MAIN-03：META_SAVE_FAILED 部分成功带 bodySaved / chars / file / mtimeMs', async () => {
   const { channels } = makeHost({
     storage: {

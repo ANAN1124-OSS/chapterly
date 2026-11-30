@@ -143,6 +143,18 @@ function registerSaveIpc(host) {
         // WP1（E-N1）：书目在「读 meta → 写正文 → 写 meta」之间被应用外改过。正文已经落盘，
         // 但书目这次不许覆盖外部那一版；再按一次保存会读到最新书目（新 stamp）后重试。
         // META_CHANGED 进救稿出口（项 3=A）：界面给「另存 / 复制 / 留在这里」，dirty 保持。
+        // A3-STORAGE-05（第三轮审计·低）：书目被删 / 移走（META_MISSING）与「被外部改过」是两种现场：
+        // 前者再按一次保存会撞 NO_BOOK（readBookMeta 读不到书目），指引必须指向书架上的修复入口，
+        // 不许说「再按一次保存」。正文已落盘这一点与 META_CHANGED 相同，dirty 保持、进救稿出口。
+        if (metaErr.code === 'META_MISSING') {
+          throw Object.assign(
+            new Error(
+              '正文已写入磁盘，但 书目.json 在保存途中被移走或删掉了，这次没有重建它；' +
+                '请先用书架上的「修复」入口从 .bak 恢复或按目录重建书目，再回来继续保存'
+            ),
+            { code: 'META_MISSING', mtimeMs: result.mtimeMs }
+          );
+        }
         if (metaErr.code === 'META_CHANGED') {
           throw Object.assign(
             new Error(

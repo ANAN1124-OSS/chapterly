@@ -1041,7 +1041,13 @@ function fail(err, channel) {
     if (typeof err.file === 'string') partial.file = err.file;
     return partial;
   }
-  if (described.code === 'META_CHANGED' && Number.isFinite(Number(err && err.mtimeMs)) && Number(err.mtimeMs) > 0) {
+  // A3-STORAGE-05：META_MISSING（书目在保存途中被删 / 移走）与 META_CHANGED 一样要透传正文落盘后的
+  // mtime —— 卡片成功回执靠它保住「编辑器手上这一版」的基线，否则下一次保存会误报 EXTERNAL_CHANGE。
+  if (
+    (described.code === 'META_CHANGED' || described.code === 'META_MISSING') &&
+    Number.isFinite(Number(err && err.mtimeMs)) &&
+    Number(err.mtimeMs) > 0
+  ) {
     return { ok: false, code: described.code, message: described.message, mtimeMs: Number(err.mtimeMs) };
   }
   return { ok: false, code: described.code, message: described.message };

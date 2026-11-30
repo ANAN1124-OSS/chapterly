@@ -103,10 +103,13 @@ test('纯判定：EXTERNAL_CHANGE → conflict；BOOK_MISSING / CHAPTER_MISSING 
   // BAD_PATH，必须给同一组救稿出口，否则正文留在编辑区却没地方可存。
   // 三审 P1：TEXT_TOO_LARGE（单章超过 500 万字保存上限）也纳入——老版本 raw 导入的书
   // 「能打开、Ctrl+S 永远被拒」，没有这一条就没有任何应用内出口。
+  // A3-STORAGE-05：META_MISSING（书目在保存途中被删 / 移走）也纳入——正文已落盘，但书目没了，
+  // 恢复要走书架修复入口；缺失与「被改过」两个码文案不同，不能混。
   assert.deepEqual([...saveRescueUi.RESCUE_CODES], [
     'BOOK_MISSING',
     'CHAPTER_MISSING',
     'META_CHANGED',
+    'META_MISSING',
     'BAD_PATH',
     'TEXT_TOO_LARGE'
   ]);
@@ -114,6 +117,7 @@ test('纯判定：EXTERNAL_CHANGE → conflict；BOOK_MISSING / CHAPTER_MISSING 
   assert.equal(saveRescueUi.rescuePlanFor('BOOK_MISSING'), 'rescue');
   assert.equal(saveRescueUi.rescuePlanFor('CHAPTER_MISSING'), 'rescue');
   assert.equal(saveRescueUi.rescuePlanFor('META_CHANGED'), 'rescue');
+  assert.equal(saveRescueUi.rescuePlanFor('META_MISSING'), 'rescue');
   assert.equal(saveRescueUi.rescuePlanFor('BAD_PATH'), 'rescue');
   assert.equal(saveRescueUi.rescuePlanFor('TEXT_TOO_LARGE'), 'rescue');
   for (const code of ['CROSS_WINDOW_BUSY', 'META_SAVE_FAILED', 'NO_CHAPTER', 'CHAPTER_MISMATCH', 'PARSE_ERROR', '', null]) {
@@ -201,6 +205,29 @@ test('V302：救稿 IPC 自己失败 → 明确的错误提示（silent 保存�
   );
   assert.deepEqual(quiet.calls.modal, [], 'silent 保存不弹救稿对话框');
   assert.deepEqual(quiet.calls.toast, [], 'silent 保存不打扰');
+});
+
+// A3-STORAGE-05（第三轮审计·低）：书目在保存途中被删 / 移走 → 主进程回 META_MISSING。正文已落盘，
+// 但恢复指引必须是「书架的修复入口（.bak / 按目录重建）」，不许再说「重开这本书就不会丢」
+//（书目没了，重开只会撞 NO_BOOK）。dirty 保持、三个出口照旧。
+test('A3-STORAGE-05：META_MISSING 进救稿出口——文案指向修复入口、不提「重开」', async () => {
+  const { host, state, calls } = makeHost({ modalAction: 'stay' });
+  const err = {
+    code: 'META_MISSING',
+    message: '正文已写入磁盘，但 书目.json 在保存途中被移走或删掉了，这次没有重建它；请先用书架上的「修复」入口…'
+  };
+  const result = await create(host).handleSaveFailure(err);
+  assert.equal(calls.modal.length, 1, 'META_MISSING 必须弹救稿出口');
+  const modal = calls.modal[0];
+  assert.equal(modal.title, '保存被阻止：书目.json 不见了');
+  assert.match(modal.message, /正文已写入磁盘/, '正文确实已经落盘');
+  assert.match(modal.message, /修复/, '指引要指向书架上的修复入口');
+  assert.match(modal.message, /\.bak/, '要说明可以从 .bak 恢复或按目录重建');
+  assert.equal(/重开这本书/.test(modal.message), false, '书目没了：不许把「重开书」当恢复路径');
+  assert.equal(/未保存/.test(modal.message), false, '正文已落盘：不许再说正文未保存');
+  assert.deepEqual(modal.buttons.map((b) => b.value), ['stay', 'copy', 'save'], '三个出口照旧');
+  assert.equal(state.dirty, true, '书目没更新：脏标记必须保留');
+  assert.deepEqual(result, { ok: false, code: 'META_MISSING', message: err.message });
 });
 
 test('V302：当前章已不在书目里（载章失败态）也能给出建议文件名，不抛错', async () => {

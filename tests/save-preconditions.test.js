@@ -329,9 +329,14 @@ test('R8（M-N1）：META_CHANGED 后 loadedMtimeMs 更新为回包值；缺字�
   const saveBody = SAVE_CHAIN_SOURCE.slice(saveStart, saveEnd + 4);
   const updates = saveBody.match(/state\.loadedMtimeMs = saveLogic\.retryMtimeMs\(err, state\.loadedMtimeMs\);/g) || [];
   assert.ok(updates.length >= 2, 'META_SAVE_FAILED 与 META_CHANGED 都要经 retryMtimeMs 更新 loadedMtimeMs');
-  const changedAt = saveBody.indexOf("if (err.code === 'META_CHANGED')");
+  const changedAt = saveBody.indexOf("err.code === 'META_CHANGED'");
   assert.ok(changedAt > 0, 'saveCurrent 要有 META_CHANGED 的重试基线分支');
-  const changedBlock = saveBody.slice(changedAt, saveBody.indexOf('\n', changedAt));
+  // A3-STORAGE-05（第三轮审计·低）：书目在保存途中被删 / 移走回 META_MISSING，正文同样已落盘，
+  // 与 META_CHANGED 共用同一段「更新重试基线」分支（不改 dirty / saveError，仍走救稿出口）。
+  assert.ok(saveBody.includes("err.code === 'META_MISSING'"), 'META_MISSING 也要更新重试基线');
+  const changedEnd = saveBody.indexOf('\n      }\n', changedAt);
+  assert.ok(changedEnd > changedAt, '重试基线分支要闭合');
+  const changedBlock = saveBody.slice(changedAt, changedEnd);
   assert.ok(changedBlock.includes('saveLogic.retryMtimeMs'), 'META_CHANGED 分支要更新 loadedMtimeMs');
   assert.equal(/state\.dirty\s*=/.test(changedBlock), false, 'META_CHANGED 分支不许改 dirty（正文仍算已保存）');
   assert.equal(/state\.saveError\s*=/.test(changedBlock), false, 'META_CHANGED 分支不许改 saveError（仍走救稿出口）');

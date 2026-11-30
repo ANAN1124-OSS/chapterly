@@ -443,14 +443,17 @@
       if (!sameChapter) return { ok: false, code: err.code, message: err.message };
       // WP1 补漏（M-N1）：META_CHANGED 也带回正文落盘后的新 mtime（同 META_SAVE_FAILED 口径），
       // 更新基线后下一次保存不再误报 EXTERNAL_CHANGE；冲突本身照报，dirty / 救稿语义不变。
-      if (err.code === 'META_CHANGED') state.loadedMtimeMs = saveLogic.retryMtimeMs(err, state.loadedMtimeMs);
+      // A3-STORAGE-05：META_MISSING（书目在保存途中被删 / 移走）同样正文已落盘，也要更新基线。
+      if (err.code === 'META_CHANGED' || err.code === 'META_MISSING') {
+        state.loadedMtimeMs = saveLogic.retryMtimeMs(err, state.loadedMtimeMs);
+      }
       state.saveError = err.message;
       updateStatus();
       // 审计修复 #5 / #6（V301 / V302）：救稿出口的覆盖范围与 save-rescue-ui 的 RESCUE_CODES 一致——
       //   ① EXTERNAL_CHANGE：外部改动三选（覆盖 / 先另存一份 / 放弃我的修改并重载）；
       //   ② BOOK_MISSING / CHAPTER_MISSING：另存这一章为 txt… / 复制正文 / 留在这里；
-      //   ③ META_CHANGED / BAD_PATH（WP1 / WP6 扩充）：正文已落盘但书目写失败 / 书架根被换过，
-      //      同样给「另存 / 复制」出口。
+      //   ③ META_CHANGED / META_MISSING / BAD_PATH（WP1 / WP6 / A3-STORAGE-05 扩充）：正文已落盘但
+      //      书目写失败 / 书目被删 / 书架根被换过，同样给「另存 / 复制」出口。
       // 其余失败照旧只写状态栏 + 一条 toast；救稿出口自己弹完对话框后原样上抛失败结果。
       if (saveRescueUi.rescuePlanFor(err.code)) {
         return await saveRescueUi.handleSaveFailure(err, { silent, conflictBookPath: bookPath, conflictChapterId: chapterId });

@@ -140,8 +140,8 @@ test('A2-STORAGE-02：身份核对不通过时不许重建书文件夹（不留�
     await fs.rm(bookPath, { recursive: true, force: true });
     await assert.rejects(
       storage.writeBookMeta(bookPath, meta, { ensureDir: true, expectedStamp }),
-      (err) => err.code === 'META_CHANGED',
-      '书目不在 = META_CHANGED'
+      (err) => err.code === 'META_MISSING',
+      '书目不在 = META_MISSING（A3-STORAGE-05：缺失与「被改过」分开，指引指向修复入口）'
     );
     assert.equal(await exists(bookPath), false, '核对失败时不许把书文件夹建回来（影子目录）');
   } finally {

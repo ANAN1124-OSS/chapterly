@@ -38,7 +38,8 @@ const ALLOWED = [
   // 审计修复 #5（V301）/ #6（V302）：两个「保存被拦下」的选择型弹窗（不是确认），
   // 全都只给出口、不做破坏性动作；标题常量在 save-rescue-ui.js 顶部。
   // WP1（E-N1）：V302 的标题按错误码分支（META_CHANGED 用 META_CHANGED_TITLE），仍是同一处调用点。
-  ['save-rescue-ui.js', 'title: metaChanged ? META_CHANGED_TITLE : RESCUE_TITLE', '保存被阻断（V302）：另存 / 复制正文 / 留在这里（选择型）'],
+  // A3-STORAGE-05：书目被删（META_MISSING）单独一个标题 —— 正文已落盘、指引指向修复入口。
+  ['save-rescue-ui.js', 'title: metaMissing ? META_MISSING_TITLE : metaChanged ? META_CHANGED_TITLE : RESCUE_TITLE', '保存被阻断（V302）：另存 / 复制正文 / 留在这里（选择型）'],
   ['save-rescue-ui.js', 'title: CONFLICT_TITLE', '外部改动（V301）：覆盖 / 先另存一份 / 放弃我的修改并重载（选择型）'],
   // WP6（N2）：别的窗口换了书架根 → 本窗口的孤岛书收到一次性提示。同样只是「给出口」：
   // 留在这里 / 复制正文 / 另存这一章为 txt… / 回书架，不直接改书、不直接清脏。

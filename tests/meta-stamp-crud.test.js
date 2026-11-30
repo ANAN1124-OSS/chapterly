@@ -333,6 +333,28 @@ test('A3-STORAGE-04：同尺寸同 mtime 的外部改写也会被 META_CHANGED �
   assert.equal((await storage.readBookMeta(bookPath)).title, '墨迹');
 });
 
+// A3-STORAGE-05（第三轮审计·低）：写前核对里「书目被删 / 移走」与「书目被改过」共用 META_CHANGED，
+// 但两者的恢复路径完全不同：被改过 → 重读最新书目即可；被删掉 → 再按一次保存会撞 NO_BOOK（读侧
+// 根本没有书目可读），必须先用书架上的修复入口从 .bak 恢复 / 按目录重建。缺失单独回 META_MISSING，
+// 文案指向修复入口，也不许重建影子书目。
+test('A3-STORAGE-05：书目被外部删掉时回 META_MISSING（独立码 + 指向修复入口的文案）', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await makeBook(root);
+  const meta = await storage.readBookMeta(bookPath);
+  const stamp = storage.stampOfMeta(meta);
+  await fs.rm(path.join(bookPath, META_FILE));
+  const err = await storage
+    .writeBookMeta(bookPath, { ...meta, title: '改名' }, { expectedStamp: stamp })
+    .then(() => null, (e) => e);
+  assert.ok(err, '书目不在时必须拒绝写盘');
+  assert.equal(err.code, 'META_MISSING', '「被删掉」要有独立错误码，不能混进 META_CHANGED');
+  assert.match(err.message, /修复/, '文案要指向书架上的修复入口');
+  assert.match(err.message, /\.bak/, '要点明可以从 .bak 恢复');
+  assert.equal(/再按一次保存/.test(err.message), false, '缺失场景不许再让人「再按一次保存」（第二次会撞 NO_BOOK）');
+  assert.equal(await storage.exists(path.join(bookPath, META_FILE)), false, '拒绝时不许重建影子书目');
+  assert.equal(await storage.exists(bookPath), true, '书文件夹在：拒绝时也不许删它');
+});
+
 // 机器清单（T7 方向）：单条 CRUD 的写盘只许走 writeBookMetaChecked（stampOfMeta → expectedStamp）；
 // 批量 / 整本类继续在自己的长流程里显式传 expectedStamp。新增单条写入口漏用就红。
 test('I2 机器清单：单条 CRUD 一律走 writeBookMetaChecked，批量类显式传 expectedStamp', () => {
