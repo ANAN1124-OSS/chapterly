@@ -2879,9 +2879,13 @@ async function createWindow({ bookPath = null, cascade = false, runAutomationFlo
   // CROSS_WINDOW_BUSY 拒掉，切过去只有书架。重载（非首次加载）即视为回到书架：释放登记 + 清书 id
   // + 标题栏配色回全局主题。渲染层若随后真的重新进书（崩溃草稿恢复等）会再走 book:open 重新登记。
   let didLoadOnce = false;
+  // A3U-03：reload() 是异步的 —— 只有真的发起过恢复重载，did-fail-load 才值得弹「界面重载失败」；
+  // 首次加载失败 / 正常导航打断不套用这个出口。
+  let recoveryReloadPending = false;
   browserWin.webContents.on('did-finish-load', () => {
     const reloaded = didLoadOnce;
     didLoadOnce = true;
+    recoveryReloadPending = false;
     session.dirty = false;
     session.dirtyAt = 0;
     if (reloaded) {
@@ -2955,30 +2959,43 @@ async function createWindow({ bookPath = null, cascade = false, runAutomationFlo
   // 自检同样走 reload（原生对话框会把自动化挂住）；生产里对话框默认停在最安全的选项。
   // CGRD-04：只剩「上次自动重载时刻」——防环按 60 秒时间窗，不再维护从不参与判定的 reloadCount。
   const crashState = { lastReloadAtMs: 0 };
+  // 重载失败出口：同步 throw 与 did-fail-load 异步失败共用同一套「打开日志 / 关闭窗口」。
+  const offerReloadFailureExit = (message) => {
+    if (browserWin.isDestroyed()) return;
+    const plan = crashRecovery.reloadFailureDialog({ message });
+    void showMessageBox(plan, browserWin)
+      .then((response) => {
+        const action = plan.actions[response.response];
+        if (action === 'logs') void openLogFolderForRecovery();
+        // V221-CRASH-01：重载失败的窗口渲染进程不会再来 close-ready，关闭必须直接销毁。
+        else if (action === 'close' && !browserWin.isDestroyed()) {
+          session.forceClose = true;
+          browserWin.destroy();
+        }
+      })
+      .catch(() => {});
+  };
   const reloadWindow = () => {
     if (browserWin.isDestroyed()) return false;
     try {
+      recoveryReloadPending = true;
       browserWin.webContents.reload();
       return true;
     } catch (err) {
+      recoveryReloadPending = false;
       logError('reload-failed', err);
-      if (!browserWin.isDestroyed()) {
-        const plan = crashRecovery.reloadFailureDialog({ message: (err && err.message) || String(err) });
-        void showMessageBox(plan, browserWin)
-          .then((response) => {
-            const action = plan.actions[response.response];
-            if (action === 'logs') void openLogFolderForRecovery();
-            // V221-CRASH-01：重载失败的窗口渲染进程不会再来 close-ready，关闭必须直接销毁。
-            else if (action === 'close' && !browserWin.isDestroyed()) {
-              session.forceClose = true;
-              browserWin.destroy();
-            }
-          })
-          .catch(() => {});
-      }
+      offerReloadFailureExit((err && err.message) || String(err));
       return false;
     }
   };
+  // A3U-03：reload() 的异步失败（页面没加载出来）以前没人接 —— 窗口停在空白页等看门狗。
+  // 判定走 core/crash-recovery 的纯函数（主框架 / 排除 ERR_ABORTED / 只认恢复重载在途）。
+  browserWin.webContents.on('did-fail-load', (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+    if (!crashRecovery.shouldReportReloadFailure({ reloading: recoveryReloadPending, errorCode, isMainFrame })) return;
+    recoveryReloadPending = false;
+    logError('reload-failed-async', { code: errorCode, message: String(errorDescription || '') });
+    offerReloadFailureExit(errorDescription);
+  });
   browserWin.webContents.on('render-process-gone', (_event, details) => {
     const reason = (details && details.reason) || 'unknown';
     logError('render-process-gone', {

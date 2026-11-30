@@ -528,6 +528,9 @@ test('接线：renderer.js / index.html / 装配清单 / preload / main / E2E �
   assert.match(main, /crashRecovery\.decideRenderCrash\(/, 'render-process-gone 要走纯决策');
   assert.match(main, /crashRecovery\.unresponsivePlan\(/, 'unresponsive 要给出口');
   assert.match(main, /reloadFailureDialog\(/, 'reload 失败要有对话框出口');
+  // A3U-03：reload 的异步失败（did-fail-load）也要接上同一个出口；判定走纯函数，主框架 / -3 由单测钉住
+  assert.match(main, /on\('did-fail-load'/, 'A3U-03：reload 的异步失败要接 did-fail-load');
+  assert.match(main, /crashRecovery\.shouldReportReloadFailure\(/, 'A3U-03：异步失败要走纯判定');
   assert.match(main, /endSession\(\)/, '退出要结束崩溃草稿会话');
 
   const groupFile = path.join(ROOT, 'scripts', 'e2e', 'groups', '83-crash-recovery.js');
