@@ -879,3 +879,26 @@ test('五-M9（ES-2）：关窗撞上保存在途 → 先等它落定再判定�
   assert.equal(rt.counts.askUnsaved, 0, '保存已落定且干净 → 不用再问三选一');
   assert.equal(rt.counts.saveCalls.length, 1, '在途那笔保存只写一次');
 });
+
+// A3-SAVE-02（2026-11-30 第三轮审计）：成功回包缺 mtimeMs（旧主进程 / 注入 / 坏回包）时，旧实现
+// 直接把 loadedMtimeMs 写成 undefined —— 下一次 expectedMtimeMs 不再是正数，主进程按覆盖保存
+// 哨兵跳过比对，该章外部改动不再被拦。现在与失败路径同口径（saveLogic.retryMtimeMs）：坏回包
+// 保留原基线，宁可误报一次 EXTERNAL_CHANGE 也不静默关掉外部改动检查。
+test('A3-SAVE-02：成功回包缺 mtimeMs 时保留原基线，下次保存仍按正数 mtime 比对', async () => {
+  const seen = [];
+  const rt = makeHost({
+    testSaveChapter: async (fn, bookPath, chapterId, text, expectedMtimeMs) => {
+      seen.push(expectedMtimeMs);
+      return { ok: true, data: { chars: 7 } };
+    }
+  });
+  rt.state.dirty = true;
+  rt.editorEl.value = '第一版正文';
+  const first = await rt.ui.saveCurrent();
+  assert.equal(first.ok, true);
+  assert.equal(rt.state.loadedMtimeMs, 111, '坏回包不许把基线改成 undefined / 0');
+  rt.state.dirty = true;
+  rt.editorEl.value = '第二版正文';
+  await rt.ui.saveCurrent();
+  assert.deepEqual(seen, [111, 111], '下一次保存仍用正数 mtime 比对（不落到覆盖保存哨兵）');
+});

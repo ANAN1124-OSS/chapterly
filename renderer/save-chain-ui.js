@@ -357,7 +357,9 @@
         return { ok: true, data };
       }
       state.baseText = text;
-      state.loadedMtimeMs = data.mtimeMs;
+      // A3-SAVE-02（2026-11-30 第三轮审计）：成功回包与失败回执同口径 —— 坏回包（缺 mtimeMs / 0 /
+      // 负数）保留原基线，绝不把外部改动检查静默关掉（0 是主进程的覆盖保存哨兵）。
+      state.loadedMtimeMs = saveLogic.retryMtimeMs(data && data.mtimeMs, state.loadedMtimeMs);
       state.savedAt = new Date();
       state.saveError = null;
       // 保存期间作者又敲了字：磁盘里只有快照，编辑区多出来的内容必须保持未保存（C1 的核心）
