@@ -166,8 +166,10 @@ function filterBookDisplayPatch(patch, options = {}) {
 // E1（审计 E1）：config:set 里的 patch.bookDisplay 是一整张按书显示设置 map，filterPathPatch 会把
 // 不认识的顶层键原样透传——其中每本书的 editorCustomFontPath 也会被 font:read 整份 base64 读回渲染层，
 // 等于绕过了 font:pick 的来源闸门（book:set-display 那条路已经逐书过滤，只有 config:set 漏了）。
-// 这里对 map 逐书套用同一个 filterBookDisplayPatch：放行的字段并回该书原条目（被拒的字体路径保留
-// 原值，绝不整条替换掉这本书的其它显示项），返回「只含放行条目」的 map 交给调用方合并。
+// 这里对 map 逐书套用同一个 filterBookDisplayPatch，返回「只含放行字段」的 map：被拒的字体路径
+// 不进 patch，由调用方（configStore.set）按书写队列内 current 逐字段合并时保留原值。
+// A3-CONFIG-01（2026-11-30 第三轮审计）：以前这里把快照里的完整条目回填进 patch，set() 又整条目
+// 覆盖 —— 快照之后别的窗口刚写进同一本书的字段会被静默回退。回填已删除（合并交给写队列）。
 // 形状不对（不是对象 / 条目不是对象 / 书 id 不合法）整项不生效：patch 回 null，调用方丢弃这个键、
 // 保留原配置，不能因为一次坏 patch 把整份 bookDisplay 抹掉。
 function filterBookDisplayMapPatch(raw, options = {}) {
@@ -199,7 +201,7 @@ function filterBookDisplayMapPatch(raw, options = {}) {
         : {};
     const gated = filterBookDisplayPatch(entry, { current: existing, global: current, picked });
     if (gated.rejected.length) rejected = true;
-    entries.push([key, { ...existing, ...gated.patch }]);
+    entries.push([key, gated.patch]);
   }
   // Object.fromEntries 用的是 CreateDataProperty：书 id 写成 __proto__ 也不会改原型链。
   return { patch: Object.fromEntries(entries), rejected: rejected ? ['bookDisplay'] : [] };

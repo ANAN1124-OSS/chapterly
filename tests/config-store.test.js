@@ -856,6 +856,49 @@ test('C29/WP-26：bookDisplay 的 __proto__ 键写成自有属性（不丢覆盖
   assert.deepEqual(await store.getBookDisplay('__proto__'), {});
 });
 
+// A3-CONFIG-01（2026-11-30 第三轮审计）：config-gate 把「快照里的完整条目」回填进 patch，set() 又
+// 整条目覆盖 —— 快照之后别的窗口刚写进同一本书的字段会被静默回退。现在 gate 只返回放行字段、
+// set() 按书写队列内 current 逐字段合并：双方字段都在。
+test('A3-CONFIG-01：config:set 的按书补丁按字段合并，不覆盖快照之后别的窗口写入的字段', async () => {
+  const configGate = require('../core/config-gate');
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  await store.set({ bookDisplay: { 'book-1': { editorFontSize: 18, editorLineHeight: 1.5 } } });
+
+  // 窗口 A 拿到快照后，窗口 B 先改了同一本书的行距
+  const snapshot = await store.get();
+  const gated = configGate.filterBookDisplayMapPatch({ 'book-1': { editorFontSize: 20 } }, { current: snapshot });
+  await store.setBookDisplay('book-1', { editorLineHeight: 1.9 });
+
+  // A 的 config:set 才落进写队列：只应改字号，不许把 B 刚写的行距回退成快照里的 1.5
+  const cfg = await store.set({}, { bookDisplayPatch: gated.patch });
+  assert.equal(cfg.bookDisplay['book-1'].editorFontSize, 20, 'A 改的字号要生效');
+  assert.equal(cfg.bookDisplay['book-1'].editorLineHeight, 1.9, 'B 刚写的行距不许被 A 的旧快照回退');
+});
+
+// A3-CONFIG-02（2026-11-30 第三轮审计）：bookDisplay 满 2000 条时 sanitize 按插入序截断，新书条目
+// 在末尾被丢，set() 却照旧回成功 + 广播 changed。现在写盘后核对该书条目是否真的存活，被截断就
+// 抛 BOOK_DISPLAY_FULL 软错误（与 T-18 的 setBookDisplay 同口径）。
+test('A3-CONFIG-02：bookDisplay 满额时 config:set 新书不再静默成功（BOOK_DISPLAY_FULL）', async () => {
+  const configGate = require('../core/config-gate');
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  const full = {};
+  for (let i = 0; i < BOOK_DISPLAY_MAX; i += 1) full[`book-${i}`] = { editorFontSize: 18 };
+  await store.set({ bookDisplay: full });
+  const snapshot = await store.get();
+  assert.equal(Object.keys(snapshot.bookDisplay).length, BOOK_DISPLAY_MAX, '前置：已满额');
+
+  const gated = configGate.filterBookDisplayMapPatch({ 'book-new': { editorFontSize: 20 } }, { current: snapshot });
+  await assert.rejects(
+    store.set({}, { bookDisplayPatch: gated.patch }),
+    (err) => err && err.code === 'BOOK_DISPLAY_FULL',
+    '新书条目被上限截断时必须报 BOOK_DISPLAY_FULL，不能静默成功'
+  );
+  const cfg = await store.get();
+  assert.equal(cfg.bookDisplay['book-new'], undefined, '新条目确实没有落盘（如实报错）');
+});
+
 // RNDS-03（低）：bookGroups 的增量写。旧接口只接整表 —— 两个窗口各自「读快照 → 追加 → 整表写回」
 // 时，后写者会用自己那份旧快照把先写者刚加的空分组静默盖掉。现在 add / remove 进配置写队列，
 // 用队列内刚读到的 current 重算（改名 / 合并 = remove 旧名 + add 新名）。

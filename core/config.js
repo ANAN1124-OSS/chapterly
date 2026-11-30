@@ -251,6 +251,25 @@ function setOwnEntry(target, key, value) {
   return target;
 }
 
+// A3-CONFIG-01（2026-11-30 第三轮审计）：config:set 的按书补丁（options.bookDisplayPatch）必须
+// 逐字段并进写队列内 current 的最新条目 —— 旧实现整条目覆盖，快照之后别的窗口刚写进同一本书的
+// 字段会被静默回退。touched 只收「合并后真有字段」的书，供写盘后核对是否被 BOOK_DISPLAY_MAX 截断。
+function mergeBookDisplayPatch(currentMap, patch) {
+  const base =
+    currentMap && typeof currentMap === 'object' && !Array.isArray(currentMap) ? currentMap : {};
+  const map = { ...base };
+  const touched = [];
+  for (const [bookId, entry] of Object.entries(patch || {})) {
+    const key = typeof bookId === 'string' ? bookId.trim() : '';
+    if (!key || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const existing = map[key] && typeof map[key] === 'object' && !Array.isArray(map[key]) ? map[key] : {};
+    const merged = { ...existing, ...entry };
+    setOwnEntry(map, key, merged);
+    if (Object.keys(merged).length) touched.push(key);
+  }
+  return { map, touched };
+}
+
 // C28（v1.8.0 WP-26）：最近书去重窗口。打开书时 open + set-last 会连着报同一个位置，
 // 5 秒内不重复写盘（换章照常更新）；判断在 configStore 的写队列里做（见 rememberLastBook）。
 const RECENT_BOOK_DEDUPE_MS = 5000;
@@ -934,15 +953,16 @@ function createConfigStore(userDataDir, deps = {}) {
       //      patch 带 999999 不能把本版配置「升」到 D-7 的前向兼容通道；
       //   ② 未知顶层键只看 current（磁盘上已经存在的高版本键），patch 新带进来的未知键一律丢弃。
       // 这样渲染层无论传什么，config.json 都不会多出本版不认识的键，也不会留下假版本号。
+      const mergedBookDisplay = bookDisplayPatch
+        ? mergeBookDisplayPatch(current.bookDisplay, bookDisplayPatch)
+        : null;
       const next = sanitize(
         {
           ...current,
           ...(basePatch || {}),
           ...(groupsPatch ? { bookGroups: mergeBookGroups(current.bookGroups, groupsPatch) } : {}),
           configVersion: current.configVersion,
-          ...(bookDisplayPatch
-            ? { bookDisplay: { ...(current.bookDisplay || {}), ...bookDisplayPatch } }
-            : {})
+          ...(mergedBookDisplay ? { bookDisplay: mergedBookDisplay.map } : {})
         },
         { unknownKeysFrom: current }
       );
@@ -950,6 +970,22 @@ function createConfigStore(userDataDir, deps = {}) {
       // 先写盘：失败就抛出，cache 保持旧值（内存不再「假装已保存」）
       await writeJson(file, next);
       cache = next;
+      // A3-CONFIG-02（2026-11-30 第三轮审计）：bookDisplay 满额时 sanitize 按插入序截断，新书条目
+      // 在末尾被静默丢掉。写盘后核对该书条目是否真的存活；被截断就如实抛软错误（与 T-18 的
+      // setBookDisplay 同口径），不再回成功 + 广播 changed。
+      if (mergedBookDisplay && mergedBookDisplay.touched.length) {
+        const missing = mergedBookDisplay.touched.filter(
+          (key) => !cache.bookDisplay || !Object.prototype.hasOwnProperty.call(cache.bookDisplay, key)
+        );
+        if (missing.length) {
+          const err = new Error(
+            `按书显示设置的条目已达上限（${BOOK_DISPLAY_MAX} 本），这次保存的按书显示设置没有落盘；` +
+              '可以先清理不再打开的书的显示覆盖后重试。'
+          );
+          err.code = 'BOOK_DISPLAY_FULL';
+          throw err;
+        }
+      }
       return cloneConfig(cache);
     });
   }

@@ -384,7 +384,7 @@ test('字体路径来源校验：伪造路径被忽略，原值 / 全局 / 刚�
 // E1（审计 E1）：config:set 里的 bookDisplay 是一整张按书显示设置 map——它不能被「顶层字段原样透传」
 // 放过，否则被注入的渲染层能把当前书的 editorCustomFontPath 指到任意 .ttf/otf/ttc，再由 font:read
 // 整份 base64 读回。这里锁逐书过滤 + 按书合并的口径（book:set-display 用的是同一个单条目判定）。
-test('按书显示 map 来源校验：config:set 夹带的字体路径被拒，原条目保留、别的书不在这份 patch 里（E1）', () => {
+test('按书显示 map 来源校验：config:set 夹带的字体路径被拒、只回放行字段，别的书不在这份 patch 里（E1）', () => {
   const fonts = path.join(ROOT, '字体-map');
   const bookFont = path.join(fonts, 'book.ttf');
   const pickedFont = path.join(fonts, 'picked.ttf');
@@ -398,13 +398,17 @@ test('按书显示 map 来源校验：config:set 夹带的字体路径被拒，�
     }
   };
 
-  // 伪造路径：只摘掉 editorCustomFontPath，其它显示项照旧生效；被拒的字体路径保留原条目里的值
+  // 伪造路径：只摘掉 editorCustomFontPath，其它显示项照旧生效。
+  // A3-CONFIG-01（2026-11-30 第三轮审计）：gate 不再回填快照里的完整条目（那会让 set() 整条目
+  // 覆盖，把快照之后别的窗口写进同一本书的字段静默回退）；只回放行字段，被拒的字体路径由
+  // configStore.set 在写队列内按字段合并时保留原值（tests/config-store.test.js 的 A3-CONFIG-01
+  // 用例锁该端到端契约）。这里同时删掉旧断言期望的 editorCustomFontPath —— 审计报告明示回填是 bug。
   const forgedResult = configGate.filterBookDisplayMapPatch(
     { bookA: { editorFont: 'custom', editorFontSize: 24, editorCustomFontPath: forged } },
     { current }
   );
   assert.deepEqual(forgedResult.patch, {
-    bookA: { editorFont: 'custom', editorFontSize: 24, editorCustomFontPath: bookFont }
+    bookA: { editorFont: 'custom', editorFontSize: 24 }
   });
   assert.deepEqual(forgedResult.rejected, ['bookDisplay']);
   // 只回「patch 里点到的书」：bookB 的覆盖不在这份 patch 里（调用方按书合并，不会把它抹掉）
