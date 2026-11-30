@@ -659,7 +659,14 @@ function createConfigStore(userDataDir, deps = {}) {
   const enqueue = writeQueue.enqueue;
 
   function defaults() {
-    return { ...DEFAULTS, windowBounds: { ...DEFAULTS.windowBounds }, bookDisplay: {}, findBookmarks: [] };
+    return {
+      ...DEFAULTS,
+      windowBounds: { ...DEFAULTS.windowBounds },
+      bookDisplay: {},
+      findBookmarks: [],
+      // A3U-08：数组字段逐份复制，读失败回落的默认值不许和 DEFAULTS 共享引用
+      bookGroups: []
+    };
   }
 
   // 审计修复 #52（E25）：损坏配置的归档名与归档动作。errorCode 非空 = 改名失败：
@@ -812,6 +819,8 @@ function createConfigStore(userDataDir, deps = {}) {
     copy.proofreadWordlists = Array.isArray(cfg.proofreadWordlists)
       ? cfg.proofreadWordlists.slice()
       : cfg.proofreadWordlists;
+    // A3U-08：bookGroups 与上面几项同口径 —— get() 的返回值不许和 cache / DEFAULTS 共享数组
+    copy.bookGroups = Array.isArray(cfg.bookGroups) ? cfg.bookGroups.slice() : cfg.bookGroups;
     copy.findBookmarks = (Array.isArray(cfg.findBookmarks) ? cfg.findBookmarks : []).map((item) => ({ ...item }));
     const bookDisplay = {};
     for (const [bookId, entry] of Object.entries(cfg.bookDisplay || {})) {

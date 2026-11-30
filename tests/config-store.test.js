@@ -952,3 +952,26 @@ test('RNDS-03：两个窗口并发建空分组不丢，remove / rename 同样在
   assert.equal('bookGroups' in JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8')), false);
   assert.deepEqual((await store.get()).bookGroups || [], []);
 });
+
+// A3U-08（第三轮审计·待确认）：cloneConfig 逐层复制了 windowBounds / formatOptions / bookDisplay /
+// findBookmarks 等，唯独漏了 bookGroups —— get() 的返回值与 cache（读失败时是 DEFAULTS）共享同一个
+// 数组。当前调用方都只读，属潜在污染；但「调用方就地改配置快照」一旦出现就会变成「没写盘却生效」。
+test('A3U-08：get() 的 bookGroups 是独立数组，就地改不污染缓存 / 默认值', async () => {
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  await store.set({ bookGroups: ['甲组'] });
+  const first = await store.get();
+  assert.deepEqual(first.bookGroups, ['甲组']);
+  first.bookGroups.push('调用方就地改进去的组');
+  assert.deepEqual((await store.get()).bookGroups, ['甲组'], '缓存不许被调用方就地改污染');
+
+  // 读失败回落默认值时，defaults() 里的数组也不许和 DEFAULTS 共享
+  const brokenDir = await mkTmp();
+  await fs.writeFile(path.join(brokenDir, 'config.json'), '{ 坏掉的配置', 'utf8');
+  const fallback = await createConfigStore(brokenDir).get();
+  assert.deepEqual(fallback.bookGroups || [], []);
+  if (Array.isArray(fallback.bookGroups)) fallback.bookGroups.push('污染默认值');
+  else fallback.bookGroups = ['污染默认值'];
+  const fresh = createConfigStore(await mkTmp());
+  assert.deepEqual((await fresh.get()).bookGroups || [], [], 'DEFAULTS.bookGroups 不许被就地修改污染');
+});
