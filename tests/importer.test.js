@@ -1497,7 +1497,7 @@ test('N2：超长文件名导入 → 书名截到唯一上限并回报 titleTrun
 
 test('T-03：导入提交段的 BAD_PATH 原样上抛，不被改写成「复制失败」IMPORT_FAILED', () => {
   // 行为侧「撞名重试耗尽 → BAD_PATH」由 import-concurrency.test.js 的 X-N2 C3 覆盖；
-  // 这里钉住上层 catch 的放行清单：BAD_PATH 来自 commitStagedFolder / uniqueFolderName 的原子提交段，
+  // 这里钉住上层 catch 的放行口径：BAD_PATH 来自 commitStagedFolder / uniqueFolderName 的原子提交段，
   // 那时复制早已完成 —— 包成 IMPORT_FAILED 会把排障方向误指向复制环节。
   const source = require('node:fs').readFileSync(path.join(__dirname, '..', 'core', 'importer.js'), 'utf8');
   const start = source.indexOf('async function importBookFolder');
@@ -1506,11 +1506,55 @@ test('T-03：导入提交段的 BAD_PATH 原样上抛，不被改写成「复制
   const catchAt = block.lastIndexOf('} catch (err) {');
   assert.ok(catchAt > 0, '提交段必须有 catch 兜底（复制失败要转成 IMPORT_FAILED）');
   const catchBlock = block.slice(catchAt, catchAt + 900);
-  assert.match(catchBlock, /err\.code === 'BAD_PATH'/, 'BAD_PATH 必须在放行清单里');
+  // A3-IMPORT-05（第三轮审计·低）：放行清单不再是手写码表，统一查 import 错误码分类表。
+  assert.match(catchBlock, /if \(classifyImportError\(err && err\.code\)\) throw err;/, '已知码原样放行（查唯一分类表）');
+  assert.match(source, /BAD_PATH: 'skipped'/, 'BAD_PATH 必须归「跳过」：提交段重试耗尽不是复制环节失败');
   for (const code of ['FILE_TOO_LARGE', 'SOURCE_LINK', 'IMPORT_FAILED']) {
-    assert.match(catchBlock, new RegExp("code === '" + code + "'"), '既有放行项 ' + code + ' 不许丢');
+    assert.match(source, new RegExp(code + ": '"), '既有分类项 ' + code + ' 不许丢');
   }
   assert.match(catchBlock, /new storage\.StorageError\('IMPORT_FAILED'/, '真正的复制失败仍包成 IMPORT_FAILED');
+});
+
+// A3-IMPORT-05（第三轮审计·低）：内层「不重复包成 IMPORT_FAILED」的放行清单与外层「哪些码算跳过」的
+// 码表以前各维护一份，分类必然漂移 —— RESERVED_NAME / INVALID_META 先被内层包成「复制失败：…」，
+// 外层按原码分类的分支永远不可达（命名被拒却说成复制失败）。现在只有一张表：
+// import 错误码 → skipped / failed，两处都查它。
+test('A3-IMPORT-05：导入错误码只有一张分类表，RESERVED_NAME 保留原文案且仍归 failed', async () => {
+  assert.equal(typeof importer.classifyImportError, 'function', '分类表要有唯一出口（两处 catch 共用）');
+  for (const code of ['FILE_TOO_LARGE', 'SOURCE_LINK', 'IMPORT_INVALID', 'INVALID_META', 'BAD_PATH', 'TEXT_TOO_LARGE']) {
+    assert.equal(importer.classifyImportError(code), 'skipped', `${code} 是「这一份来源跳过」`);
+  }
+  for (const code of ['RESERVED_NAME', 'IMPORT_FAILED']) {
+    assert.equal(importer.classifyImportError(code), 'failed', `${code} 仍是失败（要作者改名 / 重试）`);
+  }
+  for (const code of ['EPERM', '', null, undefined]) {
+    assert.equal(importer.classifyImportError(code), null, `${String(code)} 是未知码（内层才包 IMPORT_FAILED）`);
+  }
+
+  // 行为：书名以 _ 开头的来源仍归 failed（作者要看到具体原因），文案保留原文、不再被包成「复制失败：」
+  const base = await mkTmp();
+  const src = path.join(base, '_废稿');
+  await fs.mkdir(src);
+  await fs.writeFile(path.join(src, '001-甲.txt'), '甲的正文', 'utf8');
+  const res = await importer.importFolders(path.join(base, '书架'), [src]);
+  assert.equal(res.imported.length, 0);
+  assert.equal(res.failed.length, 1, JSON.stringify(res));
+  assert.equal(res.skipped.length, 0, '命名被拒不是「跳过」：要留在失败里让作者改名');
+  assert.ok(!res.failed[0].message.startsWith('复制失败：'), `别把命名问题说成复制环节失败：${res.failed[0].message}`);
+  assert.match(res.failed[0].message, /以 _ 或 \. 开头/, '原始可操作文案必须保留');
+
+  // 静态：内外两处 catch 都只走这张表（不许再各写一份手写码表）
+  const source = require('node:fs').readFileSync(path.join(__dirname, '..', 'core', 'importer.js'), 'utf8');
+  const uses = source.match(/classifyImportError\(/g) || [];
+  assert.ok(uses.length >= 3, `内外层都要查同一张表（实际 ${uses.length} 处）`);
+  const innerStart = source.indexOf('async function importBookFolder');
+  const innerEnd = source.indexOf('async function importNovelFile', innerStart);
+  assert.ok(innerStart > 0 && innerEnd > innerStart, '找不到 importBookFolder 本体');
+  assert.equal(
+    source.slice(innerStart, innerEnd).includes("err.code === 'SOURCE_LINK'"),
+    false,
+    '内层不许再留一份手写放行清单（只查分类表）'
+  );
 });
 
 test('#8：导入章名与书目其它入口同一口径（limitChapterName）', async () => {

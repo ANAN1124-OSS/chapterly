@@ -89,12 +89,16 @@ test('S7 静态闸门：复制前先扫链接；SOURCE_LINK 按「跳过」记�
   assert.ok(gateAt > 0, 'importBookFolder 必须先扫符号链接');
   assert.ok(copyAt > gateAt, '链接闸门要排在 fs.cp 整目录复制之前');
   // 2026-11-26：来源书目形态问题（IMPORT_INVALID）与重建闸门（INVALID_META）也按「跳过」记 ——
-  // 这段是同一个 catch 分支的四码清单，改任何一个都要在这里同步（A2-IMPORT-01 / V221-IMPORT-01）。
+  // A3-IMPORT-05（第三轮审计·低）：这段判定不再是内联在手写清单里的四码，而是统一查
+  // import 错误码分类表（IMPORT_ERROR_CLASS）；这里钉「这两处都走同一张表」+ 关键码归类不丢。
   assert.match(
     source,
-    /err\.code === 'FILE_TOO_LARGE' \|\|\s*err\.code === 'SOURCE_LINK' \|\|\s*err\.code === 'IMPORT_INVALID' \|\|\s*err\.code === 'INVALID_META'/,
-    'importFolders 要把 SOURCE_LINK / IMPORT_INVALID / INVALID_META 记进 skipped'
+    /if \(classifyImportError\(err && err\.code\) === 'skipped'\) \{/,
+    'importFolders 要把跳过语义的码记进 skipped（查唯一分类表）'
   );
+  for (const code of ['SOURCE_LINK', 'IMPORT_INVALID', 'INVALID_META', 'FILE_TOO_LARGE']) {
+    assert.match(source, new RegExp(code + ": 'skipped'"), `${code} 在分类表里要归 skipped`);
+  }
   assert.match(source, /tooLarge: err\.code === 'FILE_TOO_LARGE'/, 'SOURCE_LINK 不能算「体量超限」');
 });
 

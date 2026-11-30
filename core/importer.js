@@ -69,6 +69,29 @@ function relativeSourceLabel(sourceDir) {
   return path.basename(String(sourceDir || '')) || '…';
 }
 
+// A3-IMPORT-05（第三轮审计·低）：导入错误码的唯一分类表。以前「内层不要把跳过语义的码包成
+// IMPORT_FAILED」的放行清单和「外层哪些码记 skipped」的码表各维护一份，A2-IMPORT-01 只更新了外层，
+// 于是 RESERVED_NAME / INVALID_META 先被内层包成「复制失败：…」，外层按原码分类的分支永远不可达
+//（命名被拒却提示复制失败；形态问题记成 failed 而不是 skipped）。
+//   · skipped：这一份来源不能这样导入（体量 / 位置 / 形态 / 命名冲突以外的跳过语义），如实进 skipped；
+//   · failed：真的要作者处理或重试（名字以 _ / . 开头要改名；内部异常包成 IMPORT_FAILED）；
+//   · 不在表里的码 = 未知错误，内层包成 IMPORT_FAILED、外层记 failed。
+const IMPORT_ERROR_CLASS = {
+  FILE_TOO_LARGE: 'skipped',
+  SOURCE_LINK: 'skipped',
+  IMPORT_INVALID: 'skipped',
+  INVALID_META: 'skipped',
+  BAD_PATH: 'skipped',
+  TEXT_TOO_LARGE: 'skipped',
+  RESERVED_NAME: 'failed',
+  IMPORT_FAILED: 'failed'
+};
+
+function classifyImportError(code) {
+  const key = String(code == null ? '' : code);
+  return Object.prototype.hasOwnProperty.call(IMPORT_ERROR_CLASS, key) ? IMPORT_ERROR_CLASS[key] : null;
+}
+
 async function isDirectory(p) {
   try {
     return (await fs.stat(p)).isDirectory();
@@ -736,18 +759,9 @@ async function importBookFolder(booksRoot, sourceDir, analysis, options = {}) {
     // 审计修复 #56（S7）：含符号链接的来源同理（SOURCE_LINK 也是「跳过」），不是复制失败。
     // T-03（三审）：BAD_PATH 来自 commitStagedFolder 的同名重试耗尽 / uniqueFolderName 的路径闸门 ——
     // 那时复制早已完成、失败发生在原子提交段，包成「复制失败：」会误导排障方向。原码放行。
-    if (
-      err &&
-      (err.code === 'FILE_TOO_LARGE' ||
-        err.code === 'SOURCE_LINK' ||
-        err.code === 'IMPORT_INVALID' ||
-        err.code === 'IMPORT_FAILED' ||
-        err.code === 'BAD_PATH' ||
-        // A3-IMPORT-01：字数超单章上限也是「跳过」语义，包成 IMPORT_FAILED 会变成「复制失败」
-        err.code === 'TEXT_TOO_LARGE')
-    ) {
-      throw err;
-    }
+    // A3-IMPORT-05：放行清单不再手写 —— 已知码（无论归 skipped 还是 failed）都原样上抛，保留原始
+    // 文案与错误码，分类交给外层查同一张表；只有未知码才包成 IMPORT_FAILED。
+    if (classifyImportError(err && err.code)) throw err;
     throw new storage.StorageError('IMPORT_FAILED', `复制失败：${errorText.describeForUi(err).message}`);
   } finally {
     // 只清自己的暂存根：成功时里面已经空了（书目录被 rename 走），失败时连半成品一起清。
@@ -1299,16 +1313,10 @@ async function importFolders(booksRoot, sources, options = {}) {
       } catch (err) {
         const source = relativeSourceLabel(plan.sourceDir);
         const described = errorText.describeForUi(err);
-        if (
-          err &&
-          (err.code === 'FILE_TOO_LARGE' ||
-            err.code === 'SOURCE_LINK' ||
-            err.code === 'IMPORT_INVALID' ||
-            err.code === 'INVALID_META' ||
-            // A3-IMPORT-01：整源都超单章字数上限同样记 skipped（code 保留 TEXT_TOO_LARGE），
-            // 不混进 failed 的「复制失败」。
-            err.code === 'TEXT_TOO_LARGE')
-        ) {
+        // A3-IMPORT-05：与 importBookFolder 内层放行清单共用同一张分类表（IMPORT_ERROR_CLASS）。
+        // 以前这里是第二份手写码表，内层先包成 IMPORT_FAILED 的码（RESERVED_NAME / INVALID_META）
+        // 到这里永远走 else，按原码分类的分支不可达。
+        if (classifyImportError(err && err.code) === 'skipped') {
           // V50：「一个能导入的文件都不剩」是跳过，不是复制失败 —— 错误码保留、文案留在「已跳过」，
           // 界面汇总显示「跳过 N 个（…）」而不是红色「N 个失败（复制失败：…）」。
           // 审计修复 #56（S7）：含符号链接的来源也按「跳过」记录（tooLarge 只给体量超限的 txt）。
@@ -1341,6 +1349,8 @@ module.exports = {
   importFolders,
   importNovelFile,
   MAX_IMPORT_BYTES,
+  // A3-IMPORT-05：导入错误码分类表（skipped / failed）的唯一出口 —— 内外层共用，单测直接钉。
+  classifyImportError,
   // V106（WP-21）：导入文件夹撞名后缀上限 + 探测入口（单测注入小上限验证「撞满就报错」）
   MAX_FOLDER_SUFFIX,
   uniqueFolderName,
