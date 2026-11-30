@@ -659,6 +659,55 @@ test('P2：旧版本单文件草稿（text 在 JSON 里）仍能读；chars 与�
   assert.equal((await store.readDraft(rewritten.draftId)).draft.text, '新正文😀');
 });
 
+// A3-CRASH-03（第三轮审计·低）：v1 旧文件是在 V221-LIMIT-01 之前按**码点**上限写入的，读侧却改成了
+// 码元上限 —— 「码点 ≤ 上限、码元 > 上限」的跨版本大草稿（含 emoji / 扩展 B 汉字）会永远不可见：
+// scan 当非法跳过（文件还占着草稿位）、readDraft 报「内容不完整」。这里用注入的小上限（10）把同一条
+// 边界压到可测规模：8 个 BMP + 2 个 emoji = 码点 10 / 码元 12；v2 正文（.txt）仍是码元口径。
+test('A3-CRASH-03：v1 旧草稿按码点上限放行（码元超限但码点合规的能列出 / 读回）', async () => {
+  const root = await newRoot();
+  const store = storeAt(root, { maxTextChars: 10 });
+  const atLimit = '字'.repeat(8) + '😀😀'; // 码点 10、码元 12
+  const overLimit = '字'.repeat(9) + '😀😀'; // 码点 11、码元 13
+  const legacyId = 'eeee000000000001';
+  const overId = 'eeee000000000002';
+  const bodyId = 'eeee000000000003';
+  await fsp.mkdir(store.dir, { recursive: true });
+  const writeLegacy = (id, text) =>
+    fsp.writeFile(
+      path.join(store.dir, `draft-${id}.json`),
+      JSON.stringify({ version: 1, draftId: id, bookPath: BOOK, chapterId: `ch_${id.slice(-4)}`, at: '2026-11-17T20:00:00.000Z', text })
+    );
+  await writeLegacy(legacyId, atLimit);
+  await writeLegacy(overId, overLimit);
+
+  const list = await store.listDrafts();
+  assert.deepEqual(
+    list.map((entry) => entry.draftId),
+    [legacyId],
+    '码点合规的 v1 草稿必须列出；真超过码点上限的仍跳过'
+  );
+  const full = await store.readDraft(legacyId);
+  assert.equal(full.ok, true, '读回不许再报「内容不完整」');
+  assert.equal(full.draft.text, atLimit, '原文一个字不差');
+  assert.equal(full.draft.chars, 12, 'chars 仍是显示口径（码元、去空白）');
+  assert.equal((await store.readDraft(overId)).code, 'DRAFT_MISSING', '真超过码点上限的 v1 草稿仍判不可用');
+
+  // v2 正文（独立 .txt）继续按码元上限：同一段 12 码元正文照样读不出来（新写入不许放宽）。
+  await fsp.writeFile(
+    path.join(store.dir, `draft-${bodyId}.json`),
+    JSON.stringify({
+      version: 2,
+      draftId: bodyId,
+      bookPath: BOOK,
+      chapterId: 'ch_body',
+      at: '2026-11-17T20:00:00.000Z',
+      body: `draft-${bodyId}.txt`
+    })
+  );
+  await fsp.writeFile(path.join(store.dir, `draft-${bodyId}.txt`), 'x'.repeat(12));
+  assert.equal((await store.readDraft(bodyId)).code, 'DRAFT_UNREADABLE', 'v2 正文仍按码元上限拒超限');
+});
+
 // A2-CRASH-01（2026-11-26 审计）：1MB 元数据闸门把 v1「正文内嵌 JSON」大草稿判成非草稿 ——
 // 升级前（≤2.0.0）的大草稿会既列不出来、又在 7 天后被 prune 静默删掉。现在元数据闸门与正文同
 // 一条线（32MB）：v1 大草稿照常列出 / 读回；>32MB 的记 oversized 并在 info() 上报（不读进内存）。

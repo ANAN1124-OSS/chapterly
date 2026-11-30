@@ -199,6 +199,28 @@ function sanitizeDraftInput(raw, options = {}) {
   };
 }
 
+// A3-CRASH-03（第三轮审计·低）：v1 旧文件的正文是 V221-LIMIT-01 之前按**码点**上限写入的（见文件头
+// 「旧版本把正文写在 JSON 的 text 字段」）。读侧不能改用码元上限判它超限 ——「码点 ≤ 上限、码元 > 上限」
+// 的跨版本大草稿（含 emoji / 扩展 B 汉字）在磁盘上好好的，却会被 scan 当非法跳过、readDraft 报内容
+// 不完整，永远看不到也恢复不了。码元最多是码点的 2 倍：先在码元口径快速放行 / 快速拒绝，只有落在
+// 两倍带内才真数一遍码点。新写入（sanitizeDraftInput）仍按码元上限，不收宽。
+function legacyTextWithinLimit(text, maxTextChars) {
+  if (text.length <= maxTextChars) return true;
+  if (text.length > maxTextChars * 2) return false;
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    // 高代理 + 紧随的低代理 = 一个码点（两个码元）；落单的代理按一个码点算（与 Array.from 一致）。
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+    }
+    count += 1;
+    if (count > maxTextChars) return false;
+  }
+  return true;
+}
+
 // 从磁盘读回一条草稿的**元数据**（P2 起列表 / 清理只碰这个形状，不读正文）。
 // 坏形状 / 缺字段 / 正文超上限一律当不存在（跳过），不删文件。
 // v2 元数据带 body 文件名；v1 旧文件带 text 正文（仍可读，readDraft 直接用它）。
@@ -210,8 +232,8 @@ function storedEntryFrom(raw, draftId, maxTextChars) {
   const expectedBody = `${FILE_PREFIX}${draftId}${BODY_SUFFIX}`;
   const body = typeof raw.body === 'string' && raw.body === expectedBody ? raw.body : '';
   if (!legacyText && !body) return null;
-  // V221-LIMIT-01：读侧上限与 sanitation / chapter:save 同口径（码元数）。
-  if (legacyText && legacyText.length > maxTextChars) return null;
+  // V221-LIMIT-01：v2 正文按码元口径；v1 旧正文按它被写下时的码点口径（A3-CRASH-03）。
+  if (legacyText && !legacyTextWithinLimit(legacyText, maxTextChars)) return null;
   const declaredChars = Math.round(Number(raw.chars));
   const chars = Number.isFinite(declaredChars) && declaredChars >= 0
     ? declaredChars
