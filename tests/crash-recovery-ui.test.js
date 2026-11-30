@@ -689,6 +689,19 @@ test('S2 / T6 接线闸门：归属由主进程注入、crash:* 只对本窗口�
     /if \(target\.consumed === true\) \{\s*\n\s*crashConsumed\.set\(target\.draftId, windowId\);[\s\S]{0,500}?store\.releaseKeep\(target\.draftId\)/,
     '恢复（consumed）后清掉保留标记，让同章周期草稿重新可写'
   );
+  // A3-CRASH-02：render-process-gone 之后要标记「本次会话不干净」，否则从崩溃对话框关窗
+  // （destroy → app.quit → will-quit → endSession）会把崩溃现场草稿当干净退出删掉。
+  assert.match(
+    mainSrc,
+    /render-process-gone'[\s\S]{0,1200}?store\.markUnclean\(\)/,
+    '渲染进程崩溃后给草稿仓库打「本次会话不干净」标记'
+  );
+  // 关开关走 forceClear：默认关 = 不留数据，即使本次会话崩溃过也要清干净。
+  assert.match(
+    mainSrc,
+    /await store\.endSession\(\{ forceClear: true \}\)/,
+    '关掉崩溃草稿开关时 forceClear 清干净草稿与运行标记'
+  );
   // #5（待修清单）：按「书 + 章」删除的分支也要校验归属 —— 以前任何窗口都能删掉别的窗口写的草稿位。
   assert.match(
     mainSrc,

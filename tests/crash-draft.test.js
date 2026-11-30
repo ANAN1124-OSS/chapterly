@@ -1112,3 +1112,63 @@ test('A3-CRASH-01：keep 草稿不被同章后续写入 / 保存回执覆盖或�
   assert.equal((await next.readDraft(written.draftId)).ok, false);
 });
 
+// A3-CRASH-02（第三轮审计·中）：渲染进程崩溃后，窗口 X / 崩溃对话框「关闭这个窗口」都会直接
+// destroy 最后一扇窗 → will-quit → endSession。这不是「干净退出」：崩溃现场的未保存正文只有草稿
+// 里那一份（编辑区已随渲染进程没了），按 ownerToken 删掉 = 下次启动不再提示、唯一副本消失。
+// 主进程在 render-process-gone 后调 markUnclean()；endSession 见标记就保留本进程草稿与运行标记
+// （下次启动据此判「上次没走完退出流程」），普通干净退出仍照旧清。
+test('A3-CRASH-02：崩溃会话（unclean）退出不删本进程草稿；干净退出照旧清', async () => {
+  const root = await newRoot();
+  const store = storeAt(root, { pid: 8008, ownerToken: 'token-crash' });
+  assert.equal((await store.beginSession()).ok, true);
+  const crashed = await store.writeDraft(draft({ text: '崩溃现场唯一正文' }), { ownerToken: 'token-crash' });
+  assert.equal(crashed.ok, true);
+
+  // 渲染进程崩溃 → 主进程给仓库打「本次会话不干净」标记 → 从崩溃对话框关窗走到 will-quit。
+  store.markUnclean();
+  const closed = await store.endSession();
+  assert.equal(closed.ok, true);
+  assert.equal(closed.cleared, 0, 'unclean 会话的退出不许把崩溃现场当干净退出清掉');
+  const keptRead = await store.readDraft(crashed.draftId);
+  assert.equal(keptRead.ok, true);
+  assert.equal(keptRead.draft.text, '崩溃现场唯一正文');
+  assert.equal(
+    fsSync.existsSync(path.join(store.dir, draftLib.SESSION_FILE_NAME)),
+    true,
+    '运行标记也留着：下次启动据此判上次没走完退出流程'
+  );
+
+  // 下次启动：草稿仍在列表里，作者还能选恢复。
+  const next = storeAt(root, { pid: 9009, ownerToken: 'token-next' });
+  const began = await next.beginSession();
+  assert.equal(began.abnormal, true, '崩溃后的退出不算干净退出');
+  assert.equal(began.drafts.some((entry) => entry.draftId === crashed.draftId), true);
+  const readBack = await next.readDraft(crashed.draftId);
+  assert.equal(readBack.ok, true);
+  assert.equal(readBack.draft.text, '崩溃现场唯一正文');
+  await next.endSession();
+
+  // 对照：没崩溃过的普通干净退出仍按旧口径清本进程草稿。
+  const cleanRoot = await newRoot();
+  const clean = storeAt(cleanRoot, { pid: 1010, ownerToken: 'token-clean' });
+  await clean.beginSession();
+  const normal = await clean.writeDraft(draft({ chapterId: 'ch_clean', text: '正常写' }), { ownerToken: 'token-clean' });
+  const normalClosed = await clean.endSession();
+  assert.equal(normalClosed.cleared, 1, '没崩溃过：干净退出照旧清本进程草稿');
+  assert.equal((await clean.readDraft(normal.draftId)).ok, false);
+
+  // 关掉崩溃草稿开关时走 forceClear：即使本次会话崩溃过，也要把草稿目录清干净（默认关 = 不留数据）。
+  const forceRoot = await newRoot();
+  const forced = storeAt(forceRoot, { pid: 1111, ownerToken: 'token-force' });
+  await forced.beginSession();
+  const forcedDraft = await forced.writeDraft(
+    draft({ chapterId: 'ch_force', text: '关开关前写的' }),
+    { ownerToken: 'token-force' }
+  );
+  forced.markUnclean();
+  const purged = await forced.endSession({ forceClear: true });
+  assert.equal(purged.ok, true);
+  assert.equal(purged.cleared, 1, 'forceClear：关掉开关要清掉草稿');
+  assert.equal((await forced.readDraft(forcedDraft.draftId)).ok, false);
+});
+

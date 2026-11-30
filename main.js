@@ -814,7 +814,9 @@ async function syncCrashDraftSession() {
     crashSessionStarted = Boolean(started && started.ok);
     crashPreviousAbnormal = Boolean(started && started.abnormal);
   } else if (!enabled && crashSessionStarted) {
-    await store.endSession();
+    // A3-CRASH-02：关开关 = 不留数据。带上 forceClear，即使本次会话崩溃过（endSession 默认会
+    // 保留本进程草稿），也要把草稿与运行标记清干净。
+    await store.endSession({ forceClear: true });
     crashSessionStarted = false;
     crashPreviousAbnormal = false;
   }
@@ -2961,6 +2963,14 @@ async function createWindow({ bookPath = null, cascade = false, runAutomationFlo
       code: reason,
       message: `渲染进程退出：${reason}（exitCode ${details && details.exitCode}，appCrashed ${Boolean(details && details.appCrashed)}）`
     });
+    // A3-CRASH-02：真的崩了渲染进程（不是导航 / 重载造成的 clean-exit，也不是应用自己在退出）——
+    // 从这一刻起本次会话不再是「干净退出」。崩溃对话框「关闭这个窗口」/窗口 X 都会直接 destroy
+    // 最后一扇窗走到 will-quit，endSession 不能再按「干净退出 = 没有未保存内容」清掉本进程草稿：
+    // 编辑区已经随渲染进程没了，那段未保存正文只有草稿里这一份。
+    if (reason !== 'clean-exit' && !appQuitting) {
+      const store = getCrashDraftStore();
+      if (store) store.markUnclean();
+    }
     const plan = crashRecovery.decideRenderCrash({
       reason,
       nowMs: Date.now(),

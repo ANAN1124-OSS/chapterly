@@ -269,6 +269,10 @@ function createCrashDraftStore(baseDir, options = {}) {
   // 作者在恢复提示里选「先留着」的草稿必须跨退出保留，否则干净退出会把那段未保存正文的唯一
   // 磁盘兜底删掉。主进程 createCrashDraftStore 时注入（与 writeDraft 的 ownerToken 同源）。
   const ownerToken = normalizeOwnerToken(options.ownerToken);
+  // A3-CRASH-02：本次会话是否发生过渲染进程崩溃（主进程在 render-process-gone 后调 markUnclean）。
+  // 一旦为 true，endSession 就不能再按「干净退出 = 没有未保存内容」清本进程草稿：渲染进程崩掉时
+  // 编辑区已经没了，那段未保存正文只有草稿里这一份，清掉 = 下次启动不再提示、唯一副本消失。
+  let unclean = false;
   const maxDrafts = Number.isFinite(Number(options.maxDrafts))
     ? Math.max(1, Math.min(64, Math.round(Number(options.maxDrafts))))
     : MAX_DRAFTS;
@@ -663,6 +667,12 @@ function createCrashDraftStore(baseDir, options = {}) {
       return { ok: true, abnormal, previous, drafts };
     },
 
+    // A3-CRASH-02：渲染进程崩溃后由主进程调用。只记一个进程内标记，不写盘 —— 「这次会话不干净」
+    // 是本次运行的事实；下次启动靠运行标记（session.json）还在来判「上次没走完退出流程」。
+    markUnclean() {
+      unclean = true;
+    },
+
     // 干净退出：删本进程标记 + **本进程 ownerToken 写的**草稿（只删自己命名的文件）。尽力而为，不抛。
     // CRASH-02（方案 a）：上次运行留下的草稿（ownerToken 不是本进程）一律保留——它可能是作者在
     // 恢复提示里选「先留着，下次再恢复」的那份，是那段未保存正文的唯一磁盘兜底。旧实现无条件
@@ -670,20 +680,29 @@ function createCrashDraftStore(baseDir, options = {}) {
     // CRASH-03（中）：本次运行（渲染进程崩溃重载后）写的草稿带的是**本进程**令牌，作者同样可能选
     // 「先留着」——那条路径以前没有留任何标记，干净退出照删。现在 markKeep 会在元数据上写显式
     // keep 标记，这里放行：选了「先留着」的草稿，跨干净退出保留，下次启动继续提示。
-    async endSession() {
+    // A3-CRASH-02（中）：本次会话崩过渲染进程（markUnclean）时整段不清理 —— 崩溃对话框「关闭这个
+    // 窗口」/ 窗口 X 都走 destroy → app.quit → will-quit → 这里，按「干净退出」删掉就是可恢复失败
+    // 变不可恢复。运行标记也留着（下次启动判「上次没走完退出流程」）。作者在设置里关掉崩溃草稿时
+    // 主进程传 forceClear：关开关 = 不留数据，此时照旧清干净。
+    async endSession(options = {}) {
+      const forceClear = Boolean(options && options.forceClear === true);
       let cleared = 0;
-      const entries = await scan();
-      for (const entry of entries) {
-        if (entry.ownerToken !== ownerToken) continue;
-        if (entry.keep === true) continue;
-        if (await unlinkDraft(entry.draftId)) cleared += 1;
+      if (!unclean || forceClear) {
+        const entries = await scan();
+        for (const entry of entries) {
+          if (entry.ownerToken !== ownerToken) continue;
+          if (entry.keep === true) continue;
+          if (await unlinkDraft(entry.draftId)) cleared += 1;
+        }
       }
       let markerCleared = false;
-      try {
-        await io.unlink(markerPath);
-        markerCleared = true;
-      } catch {
-        /* 标记删不掉（被占用 / 没权限）不影响退出；下次启动最多多一次「异常退出」判定 */
+      if (!unclean || forceClear) {
+        try {
+          await io.unlink(markerPath);
+          markerCleared = true;
+        } catch {
+          /* 标记删不掉（被占用 / 没权限）不影响退出；下次启动最多多一次「异常退出」判定 */
+        }
       }
       return { ok: true, cleared, markerCleared };
     },
