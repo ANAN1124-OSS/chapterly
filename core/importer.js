@@ -42,7 +42,13 @@ function isInside(parent, child) {
   const p = pathUtils.normalizePath(parent);
   const c = pathUtils.normalizePath(child);
   if (!p || !c) return false;
-  return c === p || c.startsWith(`${p}${path.sep}`);
+  if (c === p) return true;
+  // A3-IMPORT-03（第三轮审计·低）：父路径是盘符根时 normalizePath 会保留尾反斜杠（`d:\`），旧实现
+  // 拼出 `d:\\` 前缀 —— `d:\书架` 不以它开头，盘根书架 / 盘根来源的两道导入守卫恒假（同一本书被
+  // 重复导入；上级目录守卫也失守）。先去尾分隔符再拼：盘根 `d:\` → `d:` → 拼回 `d:\`，与普通父路径
+  // 同一口径；POSIX 根 `/` 去尾后为空串，用分隔符兜底（`/book` 仍判在内）。
+  const base = p.replace(/[\\/]+$/, '') || path.sep;
+  return c.startsWith(base.endsWith(path.sep) ? base : `${base}${path.sep}`);
 }
 
 // V57（1.7.2 D3）：章节文件与超限文件都按「相对书目录的路径」比较 —— 用 basename 会把

@@ -210,6 +210,19 @@ test('C30/WP-26：isInside 大小写不敏感（书架根守卫与 storage.asser
   assert.equal(importer.isInside(path.resolve('书架'), path.resolve(path.join('书架', '书'))), true);
 });
 
+// A3-IMPORT-03（第三轮审计·低）：父路径是盘符根时 normalizePath 会保留尾反斜杠（`d:\`），旧实现拼成
+// `d:\\` 前缀 —— `d:\书架` 不以它开头，于是「盘根书架 / 盘根来源」的两道导入守卫恒假（同一本书被
+// 重复复制进来，且上级目录守卫失守）。盘根是唯一保留尾分隔符的路径形态，必须按同一口径归一。
+test('A3-IMPORT-03：盘符根作为父路径时包含判定仍然成立', () => {
+  const root = path.parse(os.tmpdir()).root; // 形如 `C:\`（保留尾分隔符）
+  assert.ok(/[\\/]$/.test(root), '前置：盘符根确实带尾分隔符');
+  assert.equal(importer.isInside(root, path.join(root, '书架')), true, '盘根书架里的书必须判「已在书架目录」');
+  assert.equal(importer.isInside(root, root), true, '根包含自身');
+  assert.equal(importer.isInside(path.join(root, '书架'), path.join(root, '书架', '书')), true, '普通父路径同样成立');
+  assert.equal(importer.isInside(path.join(root, 'x'), path.join(root, 'y')), false, '不同目录不算包含');
+  assert.equal(importer.isInside(root, path.join(root, '书架', '子')), true, '更深层同样成立');
+});
+
 test('没有书也没有 txt 的文件夹被跳过', async () => {
   const base = await mkTmp();
   const src = path.join(base, '空文件夹');
