@@ -899,6 +899,18 @@ test('A3-CONFIG-02：bookDisplay 满额时 config:set 新书不再静默成功�
   assert.equal(cfg.bookDisplay['book-new'], undefined, '新条目确实没有落盘（如实报错）');
 });
 
+// A3-CONFIG-02 回归（2026-11-30 收尾轮 E2E 58d/E1 抓出）：来源闸门拒掉伪造字体路径后，补丁里只剩
+// editorFont:'custom'，sanitizeBookDisplayEntry 会把「自定义字体但没路径」回落成空条目（不落盘）。
+// 旧实现只按「合并后非空」记 touched，于是写盘后核对找不到这本书 → 误报 BOOK_DISPLAY_FULL——
+// 明明没满额、条目本来也不该存在。touched 必须按「清洗后仍有字段」判。
+test('A3-CONFIG-02 回归：补丁清洗后为空的书不算被截断，不许误报 BOOK_DISPLAY_FULL', async () => {
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  const cfg = await store.set({}, { bookDisplayPatch: { 'book-empty': { editorFont: 'custom' } } });
+  assert.equal(cfg.bookDisplay['book-empty'], undefined, '没有字体路径的自定义字体不该落成空条目');
+  assert.deepEqual(await store.getBookDisplay('book-empty'), {}, '按书显示读回也是空（跟随全局）');
+});
+
 // A3-IPC-01（2026-11-30 第三轮审计）：校对词表「添加」以前在 ipc 层拿队列外快照拼整份数组写回，
 // 两个窗口同时添加时后者会盖掉前者。现在读-改-写在配置写队列内（addProofreadWordlist），
 // 并发两份都保留；重复 / 上限 / 点击时份数对不上都在队列内判定并回软错误码。

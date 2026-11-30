@@ -253,7 +253,8 @@ function setOwnEntry(target, key, value) {
 
 // A3-CONFIG-01（2026-11-30 第三轮审计）：config:set 的按书补丁（options.bookDisplayPatch）必须
 // 逐字段并进写队列内 current 的最新条目 —— 旧实现整条目覆盖，快照之后别的窗口刚写进同一本书的
-// 字段会被静默回退。touched 只收「合并后真有字段」的书，供写盘后核对是否被 BOOK_DISPLAY_MAX 截断。
+// 字段会被静默回退。touched 只收「清洗后仍有字段」的书，供写盘后核对是否被 BOOK_DISPLAY_MAX 截断
+// （清洗会丢掉「自定义字体但没路径」这类空条目；按合并后的原始键判会把它误当成被截断 → 假 BOOK_DISPLAY_FULL）。
 function mergeBookDisplayPatch(currentMap, patch) {
   const base =
     currentMap && typeof currentMap === 'object' && !Array.isArray(currentMap) ? currentMap : {};
@@ -265,7 +266,7 @@ function mergeBookDisplayPatch(currentMap, patch) {
     const existing = map[key] && typeof map[key] === 'object' && !Array.isArray(map[key]) ? map[key] : {};
     const merged = { ...existing, ...entry };
     setOwnEntry(map, key, merged);
-    if (Object.keys(merged).length) touched.push(key);
+    if (Object.keys(sanitizeBookDisplayEntry(merged)).length) touched.push(key);
   }
   return { map, touched };
 }
