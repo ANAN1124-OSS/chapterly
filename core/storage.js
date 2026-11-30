@@ -1879,7 +1879,11 @@ async function moveToTrash(bookPath, file, options = {}) {
   // 校验放在 ensureDir 之前：被拒时连 _trash 目录都不会建（零副作用）。
   const source = assertChapterFile(bookPath, file);
   const trashDir = path.join(bookPath, TRASH_DIR);
-  await ensureDir(trashDir);
+  // A3-STORAGE-02（第三轮审计·低）：这里曾经直接 ensureDir，递归 mkdir 会把「已被外部移走 / 改名
+  // 的书文件夹」整条重建回来（书库根留下只含 _trash 的同名影子目录），随后 rename ENOENT 又被
+  // deleteChapter 当成「章节文件不见了」继续写书目 —— 诊断被误导成「这一章的 txt 没了」。与整本
+  // 替换 / 整理的备份目录同一道闸：书不在 → BOOK_MISSING，连 _trash 都不建。
+  await ensureBookTrashDir(bookPath, trashDir);
   const stamp = timestampForFile(options && options.now instanceof Date ? options.now : new Date());
   let destName = `${stamp}-${file}`;
   let i = 2;
@@ -1932,6 +1936,9 @@ async function deleteChapter(bookPath, chapterId, options = {}) {
   try {
     trashPath = await moveToTrash(bookPath, target.file, options);
   } catch (err) {
+    // A3-STORAGE-02：整本书被外部移走时 moveToTrash 抛 BOOK_MISSING（零副作用），原样上抛 ——
+    // 不能裹成 TRASH_FAILED，否则界面把「书没了」说成「这一章移不进回收目录」。
+    if (err && err.code === 'BOOK_MISSING') throw err;
     if (err && err.code === 'ENOENT') {
       sourceMissing = true;
     } else {
