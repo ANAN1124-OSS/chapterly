@@ -48,7 +48,7 @@ function makeHost(options = {}) {
     path,
     pathUtils,
     app: { getPath: () => path.join(os.tmpdir(), 'cw-documents') },
-    fs,
+    fs: options.fsOverride || fs,
     fsSync: require('node:fs'),
     getConfig: async () => ({ lastExportDir: '', booksRoot: options.booksRoot || '' }),
     getClipboard: () => ({
@@ -116,6 +116,43 @@ test('N-16：救稿落点落在书库内 → 软错误拒绝，不写盘、不�
   );
   assert.deepEqual(calls.exportDirs, [], '拒绝后不许记导出目录');
   await assert.rejects(() => fs.stat(target), /ENOENT/, '拒绝时一个字节都不写');
+});
+
+// A3-EXPORT-01（第三轮审计·中）：救稿最容易「顺手存回书库」—— 共享别名（映射盘 / UNC）下 realpath
+// 认不出落点在书库内，补一层文件身份（dev/ino）判定同样要挡住它。
+test('A3-EXPORT-01：救稿落点经共享别名指向书库 → 按文件身份拒绝、不写盘', async () => {
+  const dir = await mkTmp();
+  const booksRoot = path.join(dir, '书库');
+  await fs.mkdir(booksRoot, { recursive: true });
+  const rootStat = await fs.stat(booksRoot);
+  const aliasDir = path.join(dir, '别名落点');
+  await fs.mkdir(aliasDir, { recursive: true });
+  // 注入「别名目录 stat 回报书库根的 dev/ino」—— 同形于映射盘 / UNC 指向同一共享、realpath 归并不了。
+  const aliasingFs = {
+    ...fs,
+    stat: async (target, ...rest) => {
+      if (path.resolve(String(target)) === path.resolve(aliasDir)) {
+        return {
+          dev: rootStat.dev,
+          ino: rootStat.ino,
+          isDirectory: () => true,
+          isFile: () => false,
+          size: 0,
+          mtimeMs: 0
+        };
+      }
+      return fs.stat(target, ...rest);
+    }
+  };
+  const target = path.join(aliasDir, '救稿.txt');
+  const { channels, calls } = makeHost({ filePath: target, booksRoot, fsOverride: aliasingFs });
+  await assert.rejects(
+    () => channels.get('chapter:rescue')('还没落盘的正文', 'save', '第1章'),
+    (err) => err && err.code === 'EXPORT_TARGET_IN_LIBRARY' && /书库/.test(err.message)
+  );
+  assert.deepEqual(calls.exportDirs, [], '拒绝后不许记导出目录');
+  await assert.rejects(() => fs.stat(target), /ENOENT/, '拒绝时一个字节都不写');
+  assert.deepEqual(await fs.readdir(aliasDir), [], '别名落点目录里不许写出救稿文件');
 });
 
 test('chapter:rescue（save）：对话框取消 → 不写盘、不记目录', async () => {

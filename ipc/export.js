@@ -186,26 +186,82 @@ function registerExportIpc(host) {
     return typeof outcome.value === 'string' ? outcome.value : '';
   }
 
+  // A3-EXPORT-01（第三轮审计·中）：映射盘 / UNC / \\localhost\D$ 这类共享别名下，realpath 只解
+  // 目录联接与符号链接，不归并卷 / 共享的别名 —— 字符串与真实路径两层都可能判不出落点在书库内，
+  // 保存对话框经别名选中已有章节 txt 并确认替换，就能用整本导出内容覆盖章节正文（章节没有自动备份）。
+  // 补一层文件身份判定：从落点本身（可能是还不存在的文件名）逐级上溯到已存在的祖先，任一级的
+  // (dev, ino) 与书库根 / 本书目录相同，就说明它是同一个目录的另一种拼法 → 拒绝。
+  // stat 失败（目录还没建 / 断开的网络盘）一律放弃，保持现有判定，绝不误拦普通外部目录。
+  const EXPORT_IDENTITY_MAX_HOPS = 48;
+
+  function sameFileIdentity(left, right) {
+    if (!left || !right) return false;
+    const leftDev = Number(left.dev);
+    const leftIno = Number(left.ino);
+    const rightDev = Number(right.dev);
+    const rightIno = Number(right.ino);
+    if (!Number.isFinite(leftDev) || !Number.isFinite(leftIno)) return false;
+    if (!Number.isFinite(rightDev) || !Number.isFinite(rightIno)) return false;
+    // ino=0 在部分文件系统上表示「拿不到」，不能当身份依据（否则任意两份都可能相等）。
+    if (!leftIno || !rightIno) return false;
+    return leftDev === rightDev && leftIno === rightIno;
+  }
+
+  async function targetSharesIdentityWithDir(targetPath, dir) {
+    let rootStat = null;
+    try {
+      rootStat = await fs.stat(dir);
+    } catch {
+      return false;
+    }
+    const isDir = (stat) => typeof stat.isDirectory !== 'function' || stat.isDirectory();
+    if (!rootStat || !isDir(rootStat)) return false;
+    let current = path.resolve(String(targetPath == null ? '' : targetPath));
+    for (let hop = 0; hop < EXPORT_IDENTITY_MAX_HOPS; hop += 1) {
+      let currentStat = null;
+      try {
+        currentStat = await fs.stat(current);
+      } catch {
+        currentStat = null;
+      }
+      if (currentStat && isDir(currentStat) && sameFileIdentity(currentStat, rootStat)) return true;
+      const parent = path.dirname(current);
+      if (parent === current) return false;
+      current = parent;
+    }
+    return false;
+  }
+
   async function assertExportTargetOutsideLibraryBounded(filePath, cfg, bookPath) {
     // 字面判定先挡（旧行为与文案一字不变），再做真实路径复核。
     assertExportTargetOutsideLibrary(filePath, cfg, bookPath);
-    const parent = path.dirname(filePath);
-    const realParent = await realpathWithinDeadline(parent);
-    if (!realParent) return; // 父目录解析不出来：保持字面判定，绝不误拦
-    const realTarget = path.join(realParent, path.basename(filePath));
     const literalRoots = [];
     if (cfg && cfg.booksRoot) literalRoots.push(cfg.booksRoot);
     if (bookPath) literalRoots.push(bookPath);
-    const roots = [...literalRoots];
-    for (const root of literalRoots) {
-      const realRoot = await realpathWithinDeadline(root);
-      if (realRoot) roots.push(realRoot);
+    const parent = path.dirname(filePath);
+    const realParent = await realpathWithinDeadline(parent);
+    if (realParent) {
+      const realTarget = path.join(realParent, path.basename(filePath));
+      const roots = [...literalRoots];
+      for (const root of literalRoots) {
+        const realRoot = await realpathWithinDeadline(root);
+        if (realRoot) roots.push(realRoot);
+      }
+      for (const root of roots) {
+        if (!isPathInside(realTarget, root)) continue;
+        throw new storage.StorageError(
+          'EXPORT_TARGET_IN_LIBRARY',
+          '这个位置（按真实路径解析后）在书库里，保存会覆盖章节正文；请换一个书库外的目录'
+        );
+      }
     }
-    for (const root of roots) {
-      if (!isPathInside(realTarget, root)) continue;
+    // A3-EXPORT-01：真实路径归并不了共享别名（映射盘 / UNC）时，用文件身份兜底。放在真实路径复核
+    // 之后：能靠 realpath 认出来的（目录联接 / 符号链接）仍走上面那条既有提示，判定顺序与文案不变。
+    for (const root of literalRoots) {
+      if (!(await targetSharesIdentityWithDir(filePath, root))) continue;
       throw new storage.StorageError(
         'EXPORT_TARGET_IN_LIBRARY',
-        '这个位置（按真实路径解析后）在书库里，保存会覆盖章节正文；请换一个书库外的目录'
+        '这个位置（按文件身份识别）在书库里，保存会覆盖章节正文；请换一个书库外的目录'
       );
     }
   }

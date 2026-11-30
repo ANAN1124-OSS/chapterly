@@ -25,7 +25,7 @@ const tmpCleanup = require('./tmp-cleanup');
 // TB-02：临时目录统一经 tests/tmp-cleanup.js 的 mkTmp（mkdtemp + 登记回收）。
 const mkTmp = (prefix = 'cw-export-shared-') => tmpCleanup.mkTmp(prefix);
 
-function makeHost({ targetPath, canceled = false, readHook = null, docxLib: docxLibOverride = null, epubLib: epubLibOverride = null, booksRoot = '', config = {} } = {}) {
+function makeHost({ targetPath, canceled = false, readHook = null, docxLib: docxLibOverride = null, epubLib: epubLibOverride = null, booksRoot = '', config = {}, fsOverride = null } = {}) {
   const channels = new Map();
   const calls = { dialogs: [], exportDirs: [], reads: 0 };
   const host = {
@@ -54,7 +54,7 @@ function makeHost({ targetPath, canceled = false, readHook = null, docxLib: docx
     path,
     pathUtils,
     app: { getPath: () => path.join(os.tmpdir(), 'cw-documents') },
-    fs,
+    fs: fsOverride || fs,
     fsSync: require('node:fs'),
     getConfig: async () => ({ exportConversion: '', lastExportDir: '', booksRoot, ...config }),
     getClipboard: () => ({ writeText: async () => {} }),
@@ -222,6 +222,59 @@ test('N-16：导出落点落在书库内 / 等于章节 txt → 软错误拒绝�
   const ok = await okHost.channels.get('book:export')(bookPath, null, null);
   assert.equal(ok.canceled, false, '书库外落点照常导出');
   assert.equal(ok.filePath, outside);
+});
+
+// A3-EXPORT-01（第三轮审计·中）：realpath 只解目录联接 / 符号链接，不归并「映射盘 / UNC / \\localhost\D$」
+// 这类共享别名 —— 字符串与真实路径两层都可能判不出落点在书库内：保存对话框经别名选中已有章节 txt 并
+// 确认替换，整本导出内容就把章节正文静默覆盖（章节没有自动备份）。补一层文件身份（dev/ino）判定：
+// 从落点最深已存在祖先逐级上溯，任一级与书库根同一文件身份就拒绝。这里注入「别名目录 stat 回报书库
+// 根的 dev/ino」模拟 realpath 认不出的别名。
+test('A3-EXPORT-01：共享别名（realpath 认不出）经文件身份识别出书库落点 → 三个导出都拒绝且不写盘', async () => {
+  const dir = await mkTmp();
+  const root = path.join(dir, '书库');
+  await fs.mkdir(root, { recursive: true });
+  const bookPath = await makeBook(root);
+  const meta = await storage.readBookMeta(bookPath);
+  const chapterPath = path.join(bookPath, meta.chapters[0].file);
+  const beforeChapter = await fs.readFile(chapterPath);
+
+  // 别名落点：盘上是一个库外目录，但它的文件身份就是书库根（同形于 Windows 上映射盘 / UNC 指向同一共享）。
+  const aliasDir = path.join(dir, '别名落点');
+  await fs.mkdir(aliasDir, { recursive: true });
+  const rootStat = await fs.stat(root);
+  const aliasingFs = {
+    ...fs,
+    stat: async (target, ...rest) => {
+      if (path.resolve(String(target)) === path.resolve(aliasDir)) {
+        return {
+          dev: rootStat.dev,
+          ino: rootStat.ino,
+          isDirectory: () => true,
+          isFile: () => false,
+          size: 0,
+          mtimeMs: 0
+        };
+      }
+      return fs.stat(target, ...rest);
+    }
+  };
+
+  for (const [channel, target] of [
+    ['book:export', path.join(aliasDir, '导出.txt')],
+    ['book:export-epub', path.join(aliasDir, '导出.epub')],
+    ['book:export-docx', path.join(aliasDir, '导出.docx')]
+  ]) {
+    const { channels, calls } = makeHost({ targetPath: target, booksRoot: root, fsOverride: aliasingFs });
+    await assert.rejects(
+      () => channels.get(channel)(bookPath, null, null),
+      (err) => err && err.code === 'EXPORT_TARGET_IN_LIBRARY' && /书库/.test(err.message),
+      `${channel}：共享别名落点必须拒绝`
+    );
+    assert.equal(calls.reads, 0, `${channel}：拒绝发生在读正文之前`);
+    assert.deepEqual(calls.exportDirs, [], `${channel}：拒绝不记导出目录`);
+  }
+  assert.deepEqual(await fs.readFile(chapterPath), beforeChapter, '章节正文一个字节不动');
+  assert.deepEqual(await fs.readdir(aliasDir), [], '别名落点目录里不许写出导出产物');
 });
 
 // 五-M33（IE-02）：导出 / 整本复制是只读长流程 —— 不拿书写锁（会阻塞同书正常保存），但同窗口
