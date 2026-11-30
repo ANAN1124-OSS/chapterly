@@ -454,3 +454,37 @@ test('EXPORT-01：落点经联接指进书库 → 按真实路径拒绝，章节
   assert.equal((await fs.readFile(path.join(outside, '导出.txt'), 'utf8')).includes('第一段正文'), true);
   assert.deepEqual(await fs.readFile(chapterPath), before, '导出外部目录不影响章节');
 });
+
+// A3-EXPORT-03（2026-11-30 第三轮审计）：override 的 5M 正文闸以前在「范围解析之前」统一过 ——
+// 老版 raw 导入 / 外部换入的 5M–30M 字章处于未保存状态时，导出任意范围（甚至另一卷）与整本复制
+// 都会被 TEXT_TOO_LARGE 封死，而错误只说「正文太长」。现在先解析范围：override 章不在本次范围内
+// 就整个忽略（includedUnsaved:false），只有真要用它拼正文时才过 5M 闸。
+test('A3-EXPORT-03：override 章不在导出范围时不再被 5M 闸封死（includedUnsaved:false）', async () => {
+  const dir = await mkTmp();
+  const root = path.join(dir, '书库');
+  await fs.mkdir(root, { recursive: true });
+  const bookPath = await makeBook(root);
+  await storage.createChapterWithText(bookPath, { insertIndex: 1, name: '第二章', text: '第二章正文。' });
+  const meta = await storage.readBookMeta(bookPath);
+  const huge = '字'.repeat(6000000);
+  const { channels } = makeHost({ targetPath: path.join(dir, '范围外.txt') });
+  const range = { mode: 'range', from: 1, to: 1 };
+  // 选第 1 章，override 是第 2 章的 600 万字未保存正文：范围外 → 不参与、也不报错
+  const plan = await channels.get('book:export-plan')(bookPath, { chapterId: meta.chapters[1].id, text: huge }, range);
+  assert.equal(plan.chapterCount, 1);
+  assert.equal(plan.includedUnsaved, false, '范围外那章的未保存正文不该被算进来');
+  // 整本导出的准备 / 复制选中章同样不再被范围外的大 override 封死
+  const exported = await channels.get('book:export')(bookPath, { chapterId: meta.chapters[1].id, text: huge }, range);
+  assert.equal(exported.canceled, false);
+  assert.equal(exported.includedUnsaved, false, '导出照常完成，范围外 override 被忽略');
+  assert.ok(exported.chars > 0, '范围内的正文照常导出（字数按磁盘正文计）');
+  const copied = await channels.get('book:copy')(bookPath, { chapterId: meta.chapters[1].id, text: huge }, [0]);
+  assert.equal(copied.chapterCount, 1);
+  assert.equal(copied.includedUnsaved, false, '复制选中章同样忽略范围外 override');
+  // 反向：override 就是范围内那一章 → 仍按 5M 闸拒绝（不许绕过正文上限）
+  await assert.rejects(
+    () => channels.get('book:export-plan')(bookPath, { chapterId: meta.chapters[0].id, text: huge }, range),
+    (err) => err && err.code === 'TEXT_TOO_LARGE',
+    '范围内的超大未保存正文仍必须报 TEXT_TOO_LARGE'
+  );
+});

@@ -134,14 +134,26 @@ function registerExportIpc(host) {
   // N-11（二次审查）：缓存缺失的章不再在对话框出现前读盘现算（旧实现 8 路 loadChapterText 读整本），
   // 否则「点导出」会先读完缺缓存的大书才弹框，与「确认后才读正文」的纪律冲突、网络盘上像假死。
   // 缺缓存的章回 charsPending，界面标「另有 N 章字数待统计」；正式导出仍在确认后读全文。
+  // A3-EXPORT-03（2026-11-30 第三轮审计）：override 的正文闸要在「范围解析之后」才判 —— 旧实现
+  // 先 sanitizeOverride（>500 万字直接 TEXT_TOO_LARGE）再解析范围，选另一卷导出 / 复制整本时
+  // 当前卷里那章 5M–30M 的未保存正文会把整次操作封死（错误只说正文太长，用户不知道换范围就能导）。
+  // 现在先算 override 章在不在本次范围内：不在就整个忽略（回 includedUnsaved:false），只有真要
+  // 用它拼正文时才过 5M 闸（范围内超限仍按 TEXT_TOO_LARGE 拒绝，不许绕过正文上限）。
+  function gateOverrideForPlan(meta, override, indexes) {
+    const index = exporter.chapterIndexOf(meta, override);
+    if (index < 0 || !indexes.includes(index)) return { index: -1, override: null };
+    return { index, override: ipcLimits.sanitizeOverride(override) };
+  }
+
   // v0.9 C-5：override / range 先过 core/ipc-limits.js——正文超过 500 万字报 TEXT_TOO_LARGE，
   // 坏形状按旧行为降级（override 当没有、range 当全书 / 越界收紧）。
   handleBook('book:export-plan', async (bookPath, override, range) => {
     const meta = await storage.readBookMeta(bookPath);
-    const safeOverride = ipcLimits.sanitizeOverride(override);
     const safeRange = ipcLimits.sanitizeRange(range);
     const plan = exporter.resolveExportRange(meta, safeRange);
-    const overrideIndex = exporter.chapterIndexOf(meta, safeOverride);
+    const gatedOverride = gateOverrideForPlan(meta, override, plan.indexes);
+    const safeOverride = gatedOverride.override;
+    const overrideIndex = gatedOverride.index;
     let chars = 0;
     let charsPending = 0;
     for (const index of plan.indexes) {
@@ -323,9 +335,9 @@ function registerExportIpc(host) {
   // 三个导出与下面的复制 / 校对 / 敏感词预检共用同一套口径，避免某个入口漏掉。
   async function prepareExport(bookPath, override, range) {
     const meta = await storage.readBookMeta(bookPath);
-    const safeOverride = ipcLimits.sanitizeOverride(override);
     const safeRange = ipcLimits.sanitizeRange(range);
     const plan = exporter.resolveExportRange(meta, safeRange);
+    const safeOverride = gateOverrideForPlan(meta, override, plan.indexes).override;
     if (!plan.count) {
       throw new storage.StorageError(
         'EMPTY_EXPORT_RANGE',
@@ -543,7 +555,6 @@ function registerExportIpc(host) {
         '这本书还没有章节：先点「＋ 新建章节」写第一章，再复制 / 导出'
       );
     }
-    const safeOverride = ipcLimits.sanitizeOverride(override);
     // 1.5.0 功能-1：可选第三参数 = 只复制这些章（章节多选「复制选中章」）。
     // 没传 = 整本复制，行为与 1.4.0 逐字节一致；传了空数组 = 什么都不写（不拿空数组当整本）。
     const selected = ipcLimits.sanitizeChapterIndexes(indexes, { total: meta.chapters.length });
@@ -554,6 +565,9 @@ function registerExportIpc(host) {
     const releaseLease = beginReadLease(bookPath);
     let collected;
     try {
+      // A3-EXPORT-03：先确定要复制的章集合，再决定 override 要不要参与 / 过 5M 闸。
+      const copyIndexes = selected || meta.chapters.map((_, index) => index);
+      const safeOverride = gateOverrideForPlan(meta, override, copyIndexes).override;
       // N-12：逐块拼装（读一章 → 拼一块 → 丢正文），不再先物化整本 texts 数组
       collected = await collectCopyBlocks(bookPath, meta, safeOverride, selected);
     } finally {
