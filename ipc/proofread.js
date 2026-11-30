@@ -41,7 +41,6 @@ const REQUIRED_HOST = [
   'WORDLIST_MAX',
   'path',
   'fs',
-  'pathUtils',
   'getConfig',
   'getConfigStore',
   'applyConfig',
@@ -55,7 +54,7 @@ function registerProofreadIpc(host) {
     handle, handleBook, storage, exporter,
     proofreadLib, glossaryLib, sensitiveLib, ipcLimits,
     assertText, mapLimit, CHAPTER_READ_CONCURRENCY, CHAPTER_BATCH_SIZE,
-    WORDLIST_MAX, path, fs, pathUtils,
+    WORDLIST_MAX, path, fs,
     getConfig, getConfigStore, applyConfig, showOpenDialog,
     rememberPickedConfigPath
   } = host;
@@ -141,7 +140,7 @@ function registerProofreadIpc(host) {
   // 1.7.2 D4（V53）：先校验（stat / 重复 / 上限）再读词表；picked 是 path.resolve 的结果、恒为绝对
   // 路径，原来那条 path.isAbsolute 死分支已删。拒绝分支仍回最新 info（渲染层据此重画列表），
   // 但读取都发生在校验之后，不再先把全部词表读一遍才发现路径不能用。
-  handle('proofread:wordlists-add', async () => {
+  handle('proofread:wordlists-add', async (expectedCount) => {
     const { canceled, filePaths } = await showOpenDialog({
       title: '添加校对词表（每行一个词，可写「错词 → 建议」）',
       buttonLabel: '添加这份词表',
@@ -153,25 +152,29 @@ function registerProofreadIpc(host) {
     });
     if (canceled || !filePaths || !filePaths.length) return { canceled: true };
     const picked = path.resolve(filePaths[0]);
-    const cfg = await getConfig();
-    const current = Array.isArray(cfg.proofreadWordlists) ? cfg.proofreadWordlists.slice() : [];
+    // V53：先 stat 再读词表；不存在直接拒，不先把全部词表读一遍才发现路径不能用。
     const stat = await fs.stat(picked).catch(() => null);
     if (!stat || !stat.isFile()) {
       // IPC-01：info 自带 ok / message（配置里只要有一份可读词表，info.ok 就是 true），必须放在
       // softFailure 之前 —— 包络的 ok / code / message 只能由 softFailure 给，否则失败会被盖成成功。
       return { ...(await proofreadWordlistInfoNow()), canceled: false, added: false, ...softFailure('WORDLIST_MISSING', '这个词表文件不存在（可能被移动或删除了）') };
     }
-    if (current.some((item) => pathUtils.pathKey(item) === pathUtils.pathKey(picked))) {
-      return { ...(await proofreadWordlistInfoNow()), canceled: false, added: false, ...softFailure('WORDLIST_DUPLICATE', '这份词表已经在列表里了') };
+    // A3-IPC-01（2026-11-30 第三轮审计）：读-改-写进配置写队列 —— 旧实现拿队列外快照拼
+    // [...current, picked] 整份覆盖，两个窗口同时添加时后者会把前者刚写进的路径静默盖掉。
+    // 重复 / 上限 / expectedCount 全部在队列内用刚读到的 current 判定，被拒时回最新列表。
+    const added = await getConfigStore().addProofreadWordlist(picked, { expectedCount });
+    if (!added.ok) {
+      const messages = {
+        WORDLIST_DUPLICATE: '这份词表已经在列表里了',
+        WORDLIST_LIMIT: `最多 ${WORDLIST_MAX} 份校对词表`,
+        WORDLIST_CHANGED: '词表列表已经变了（可能在另一个窗口改过），请确认后再添加',
+        WORDLIST_MISSING: '这个词表文件不存在（可能被移动或删除了）'
+      };
+      return { ...(await proofreadWordlistInfoNow()), canceled: false, added: false, ...softFailure(added.code, messages[added.code] || '这份词表没有添加成功') };
     }
-    if (current.length >= WORDLIST_MAX) {
-      return { ...(await proofreadWordlistInfoNow()), canceled: false, added: false, ...softFailure('WORDLIST_LIMIT', `最多 ${WORDLIST_MAX} 份校对词表`) };
-    }
-    const next = await getConfigStore().set({ proofreadWordlists: [...current, picked] });
-    applyConfig(next);
+    applyConfig(added.config);
     return { canceled: false, added: true, ...(await proofreadWordlistInfoNow()) };
   });
-
   handle('proofread:wordlists-remove', async (index, expectedCount) => {
     const cfg = await getConfig();
     const current = Array.isArray(cfg.proofreadWordlists) ? cfg.proofreadWordlists.slice() : [];

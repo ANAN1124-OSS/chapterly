@@ -1042,6 +1042,38 @@ function createConfigStore(userDataDir, deps = {}) {
     });
   }
 
+  // A3-IPC-01（2026-11-30 第三轮审计）：校对词表「添加」的读-改-写必须在写队列内完成 —— 旧实现
+  // 在 ipc 层拿队列外快照拼 [...current, picked] 整份写回，两个窗口同时添加时后者会把前者刚写进
+  // 的路径静默盖掉。这里用队列内刚读到的 current 判重复 / 上限 / expectedCount（点击时看到的份数，
+  // 对不上说明列表已在别处变过），返回软结果由 IPC 层映射成 WORDLIST_* 文案；不抛错，避免把一次
+  // 可解释的拒绝变成通用内部错误。
+  async function addProofreadWordlist(filePath, options = {}) {
+    return enqueue(async () => {
+      await gateWrite(false);
+      const cfg = await get();
+      const current = Array.isArray(cfg.proofreadWordlists) ? cfg.proofreadWordlists.slice() : [];
+      const expected = options && options.expectedCount;
+      if (Number.isInteger(expected) && expected >= 0 && expected !== current.length) {
+        return { ok: false, code: 'WORDLIST_CHANGED', list: current.slice() };
+      }
+      const target = typeof filePath === 'string' ? filePath.trim() : '';
+      if (!target || target.length > 1000 || !path.isAbsolute(target)) {
+        return { ok: false, code: 'WORDLIST_MISSING', list: current.slice() };
+      }
+      const key = pathUtils.pathKey(target);
+      if (current.some((item) => pathUtils.pathKey(item) === key)) {
+        return { ok: false, code: 'WORDLIST_DUPLICATE', list: current.slice() };
+      }
+      if (current.length >= WORDLIST_MAX) {
+        return { ok: false, code: 'WORDLIST_LIMIT', list: current.slice() };
+      }
+      const next = sanitize({ ...cfg, proofreadWordlists: [...current, target] });
+      await writeJson(file, next);
+      cache = next;
+      return { ok: true, config: cloneConfig(cache), list: (cache.proofreadWordlists || []).slice() };
+    });
+  }
+
   // ---------- 查找书签（v0.8-11b，提案 N11b）----------
   // 按「书 + 章」原子增 / 删；不在渲染层整份覆盖数组，两个窗口各存各的书签也不会互相吞掉。
   // 只写 userData/config.json，绝不碰书库 / 书目 / 章节文件。
@@ -1155,6 +1187,7 @@ function createConfigStore(userDataDir, deps = {}) {
     getBookDisplay,
     setBookDisplay,
     resetBookDisplay,
+    addProofreadWordlist,
     listFindBookmarks,
     upsertFindBookmark,
     removeFindBookmark,

@@ -439,7 +439,9 @@
 
   async function addProofreadWordlist() {
     try {
-      const res = await call(api.addProofreadWordlist);
+      // A3-IPC-01：把点击时看到的份数一起发去核对（列表在别处变过就明确拒绝，不按旧快照追加）
+      const expectedCount = proofreadListsOf(state.proofreadWordList).length;
+      const res = await call(api.addProofreadWordlist, expectedCount);
       if (!res || res.canceled) return { canceled: true };
       if (res.added === false) {
         toast(res.message || '这份词表不能添加', 'warn');

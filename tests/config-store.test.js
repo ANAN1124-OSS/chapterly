@@ -899,6 +899,29 @@ test('A3-CONFIG-02：bookDisplay 满额时 config:set 新书不再静默成功�
   assert.equal(cfg.bookDisplay['book-new'], undefined, '新条目确实没有落盘（如实报错）');
 });
 
+// A3-IPC-01（2026-11-30 第三轮审计）：校对词表「添加」以前在 ipc 层拿队列外快照拼整份数组写回，
+// 两个窗口同时添加时后者会盖掉前者。现在读-改-写在配置写队列内（addProofreadWordlist），
+// 并发两份都保留；重复 / 上限 / 点击时份数对不上都在队列内判定并回软错误码。
+test('A3-IPC-01：两个窗口并发添加校对词表，两份都保留（读-改-写在写队列内）', async () => {
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  await store.set({ proofreadWordlists: [] });
+  const [first, second] = await Promise.all([
+    store.addProofreadWordlist('D:\\词表\\甲.txt'),
+    store.addProofreadWordlist('D:\\词表\\乙.txt')
+  ]);
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+  const cfg = await store.get();
+  assert.deepEqual(cfg.proofreadWordlists, ['D:\\词表\\甲.txt', 'D:\\词表\\乙.txt'], '并发添加不许互相覆盖');
+
+  // 重复 / 点击时份数对不上：队列内判定，回软错误码且不写配置
+  assert.equal((await store.addProofreadWordlist('D:\\词表\\甲.txt')).code, 'WORDLIST_DUPLICATE');
+  const changed = await store.addProofreadWordlist('D:\\词表\\丙.txt', { expectedCount: 1 });
+  assert.equal(changed.code, 'WORDLIST_CHANGED', '点击时看到 1 份、实际 2 份 → 明确拒绝');
+  assert.deepEqual((await store.get()).proofreadWordlists, ['D:\\词表\\甲.txt', 'D:\\词表\\乙.txt']);
+});
+
 // RNDS-03（低）：bookGroups 的增量写。旧接口只接整表 —— 两个窗口各自「读快照 → 追加 → 整表写回」
 // 时，后写者会用自己那份旧快照把先写者刚加的空分组静默盖掉。现在 add / remove 进配置写队列，
 // 用队列内刚读到的 current 重算（改名 / 合并 = remove 旧名 + add 新名）。
