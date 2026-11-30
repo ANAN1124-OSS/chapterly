@@ -387,6 +387,23 @@ test('A3U-06：按书作用域下 bookId 丢失时中止保存，不许静默改
   assert.deepEqual(ctx.calls.setBookDisplay[0][0], 'id-1');
 });
 
+// A3U-05（第三轮审计·待确认）：全局保存里 setConfig 回执落地之后的重绘 / 关层仍在主 try 里 ——
+// 重绘同步抛错会走「保存设置失败」catch（弹层不关），作者再点取消就把旧值写回 state，与磁盘相反。
+test('A3U-05：全局配置已落盘后的重绘失败，不许误报「保存设置失败」', async () => {
+  const ctx = build({ applyEditorStyleThrows: true });
+  await ctx.ui.openSettings({ scope: 'global' });
+  await ctx.ui.saveSettings();
+  const texts = ctx.calls.toast.map(([message]) => String(message));
+  assert.equal(ctx.calls.setConfig.length, 1, '配置确实已经写进磁盘');
+  assert.equal(texts.some((message) => message.startsWith('保存设置失败')), false, '已落盘就不许说保存失败');
+  assert.equal(
+    texts.filter((message) => message.includes('设置已保存，但界面刷新失败：重绘失败')).length,
+    1,
+    '如实说「已保存，但界面刷新失败」'
+  );
+  assert.equal(ctx.dom.map.get('settings-backdrop').classList.contains('hidden'), true, '已落盘就把弹层关掉（取消不许再还原旧值）');
+});
+
 test('saveSettings（全局）：关闭写作时长前 flush、setConfig payload 逐字段、刷新书架与两个词表', async () => {
   const ctx = build({ writeDurationEnabled: true });
   ctx.state.settingsScope = 'global';

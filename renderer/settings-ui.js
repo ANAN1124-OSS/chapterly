@@ -1094,13 +1094,28 @@
         // 判定优先 words-info 的 multi（主进程按配置算），没读到时回落全局配置的数组长度。
         ...(proofreadSettingsMulti() ? {} : { proofreadWordsPath: (state.proofreadWordsDraft || '').trim() })
       });
-      state.globalConfig = cfg;
-      state.config = effectiveConfig();
-      applyEditorStyle();
-      syncCaretParagraphFromConfig();
-      applyWriteTimerConfig();
-      closeSettings({ restore: false });
-      toast('设置已保存（全局默认）');
+      // A3U-05：setConfig 回执落地 = 配置真的写进磁盘了。从这里往后的状态更新 / 重绘 / 关层
+      // 另起 try —— 以前它们在主 try 里，同步重绘抛错会走「保存设置失败」catch（弹层不关），
+      // 作者再点取消就把旧值写回 state，提示与磁盘真实状态相反。
+      let refreshError = null;
+      try {
+        state.globalConfig = cfg;
+        state.config = effectiveConfig();
+        applyEditorStyle();
+        syncCaretParagraphFromConfig();
+        applyWriteTimerConfig();
+      } catch (err) {
+        refreshError = err;
+      }
+      try {
+        closeSettings({ restore: false });
+      } catch (err) {
+        if (!refreshError) refreshError = err;
+      }
+      toast(
+        refreshError ? `设置已保存，但界面刷新失败：${refreshError.message}` : '设置已保存（全局默认）',
+        refreshError ? 'error' : undefined
+      );
       // RSHE-A-03：setConfig 回执落地 = 配置真的写进磁盘了。收尾刷新另起 try ——
       // 以前它们在主 try 里，收尾同步渲染抛错会走到 catch 报「保存设置失败」，
       // 而弹层已关、配置已落盘，提示与磁盘真实状态相反（按书链路 1021-1033 行早就这么分流了）。
