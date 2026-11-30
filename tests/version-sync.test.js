@@ -325,6 +325,84 @@ test('A2-GATE-02：门禁命令把实测计数落盘（npm test / e2e / lint-gat
   assert.equal(parseUnitCount('没有摘要'), null);
 });
 
+// A3-GATE-02（2026-11-30 第三轮审计）：计数记录以前只写 {kind,value,at}、read() 丢弃 at，任何
+// pattern 的 run-tests 都无条件覆盖 unit 锚 —— 部分运行 / 切分支后的陈旧记录都会被当成「本次全量
+// 实测」。现在记录带 {full, at, commit}：部分运行不覆盖全量锚；--check 拒绝非全量记录、陈旧
+//（>24h）记录只告警不比对、HEAD 不同明确告警。
+test('A3-GATE-02：部分运行不覆盖全量计数锚；--check 拒绝非全量、陈旧记录不比对、HEAD 不同告警', () => {
+  const gateCounts = require('../scripts/gate-counts.js');
+  const probeKind = `unit-probe-${process.pid}`;
+  try {
+    assert.equal(gateCounts.record(probeKind, 100, { full: true, commit: 'commit-a', at: '2026-11-30T10:00:00.000Z' }), 100);
+    // 部分运行（只跑了几个测试文件）不能覆盖全量锚
+    gateCounts.record(probeKind, 7, { full: false, commit: 'commit-a' });
+    assert.equal(gateCounts.read(probeKind), 100, '部分运行的计数不得覆盖全量锚');
+    const entry = gateCounts.readEntry(probeKind);
+    assert.equal(entry.full, true, '全量记录要带 full 标记');
+    assert.equal(entry.commit, 'commit-a', '记录要带 commit provenance');
+    assert.equal(entry.at, '2026-11-30T10:00:00.000Z', '记录要带时间');
+    // 部分记录单独留痕（诊断用），不会被当成实测
+    const partial = gateCounts.readEntry(`${probeKind}-partial`);
+    assert.equal(partial && partial.value, 7, '部分运行要留下诊断记录');
+    assert.equal(gateCounts.read(`${probeKind}-partial`), null, '部分记录不得被读成计数锚');
+  } finally {
+    for (const kind of [probeKind, `${probeKind}-partial`]) {
+      try {
+        fs.unlinkSync(gateCounts.fileFor(kind));
+      } catch {
+        /* 已不存在 */
+      }
+    }
+  }
+
+  const base = { readme: readmeSample(), checklist: checklistSample(), indexHtml: '', version: '1.7.2' };
+  const now = new Date().toISOString();
+  const countProblems = (options) =>
+    versionSync.checkDocs({ ...base, ...options }).filter((problem) => /计数/.test(problem));
+  // 部分运行的记录：明确拒绝，不能拿来比对文档
+  assert.match(
+    countProblems({ recordedEntries: { unitCount: { value: 2235, full: false, at: now }, e2eCount: null } }).join('\n'),
+    /没有「全量运行」标记/,
+    '部分运行的计数记录必须被拒绝'
+  );
+  // 陈旧（>24h）记录：不拿它比对，但要有明确告警
+  const staleWarnings = [];
+  assert.deepEqual(
+    countProblems({
+      recordedEntries: {
+        unitCount: { value: 9999, full: true, at: new Date(Date.now() - 25 * 3600 * 1000).toISOString() },
+        e2eCount: null
+      },
+      warnings: staleWarnings
+    }),
+    [],
+    '超过 24 小时的记录不得被当成本次实测（切分支 / 隔天后旧数字会误红或误绿）'
+  );
+  assert.match(staleWarnings.join('\n'), /超过 24 小时/, '陈旧记录必须有明确告警');
+  // HEAD 不同：告警，但同一份文档计数仍按记录比对（这里文档 2235 = 记录 2235 → 无计数问题）
+  const headWarnings = [];
+  assert.deepEqual(
+    countProblems({
+      recordedEntries: { unitCount: { value: 2235, full: true, at: now, commit: 'deadbeef' }, e2eCount: null },
+      headCommit: 'cafebabe',
+      warnings: headWarnings
+    }),
+    []
+  );
+  assert.match(headWarnings.join('\n'), /HEAD/, '记录来自别的 commit 时要告警');
+  // 全量 + 新鲜：照旧参与比对（9999 ≠ 2235 必须红）
+  assert.match(
+    countProblems({ recordedEntries: { unitCount: { value: 9999, full: true, at: now }, e2eCount: null } }).join('\n'),
+    /2235.*9999/,
+    '全量新鲜记录必须照旧参与比对'
+  );
+  // run-tests 只把默认全量 glob 记为 full
+  const { isFullRun } = require('../scripts/run-tests.js');
+  assert.equal(isFullRun([]), true);
+  assert.equal(isFullRun(['tests/**/*.test.js']), true);
+  assert.equal(isFullRun(['tests/version-sync.test.js']), false, '只跑部分文件时不能标全量');
+});
+
 // V221-DOC-03（2026-11-26 复核）：README 平台行的「· 当前 vX.Y.Z」是第四条版本锚点 —— 旧 --check
 // 只在 --write 时同步它，漂移不会被门禁发现。现在缺失 / 与 package.json 不一致都报红。
 test('V221-DOC-03：README 平台行的「当前 vX.Y.Z」进 --check（第四条版本锚点）', () => {

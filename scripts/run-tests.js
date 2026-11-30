@@ -23,6 +23,12 @@ function parseUnitCount(output) {
   return match ? Number(match[1]) : null;
 }
 
+// A3-GATE-02（2026-11-30 第三轮审计）：只有默认全量 glob 才算「全量实测」；`node scripts/run-tests.js
+// tests/foo.test.js` 这种部分运行不能覆盖门禁计数锚（记录到 *-partial 文件留诊断）。
+function isFullRun(patterns) {
+  return patterns.length === 0 || (patterns.length === 1 && patterns[0] === 'tests/**/*.test.js');
+}
+
 function main(argv) {
   // A2-GATE-04：只删 os.tmpdir() 直接子目录里 cw-* 且超 24 小时的；失败静默，绝不阻塞本次测试。
   try {
@@ -31,6 +37,7 @@ function main(argv) {
     /* 清理失败不影响测试 */
   }
   const patterns = argv.length ? argv : ['tests/**/*.test.js'];
+  const full = isFullRun(patterns);
   const result = spawnSync(process.execPath, ['--test', '--test-reporter=spec', ...patterns], {
     cwd: ROOT,
     encoding: 'utf8',
@@ -48,7 +55,7 @@ function main(argv) {
   if (count == null) {
     console.error('[test] 没在输出里找到「ℹ tests N」，本次不记录计数锚（门禁按退出码判断）');
   } else {
-    gateCounts.record('unit', count);
+    gateCounts.record('unit', count, { full });
   }
   return result.status == null ? 1 : result.status;
 }
@@ -57,4 +64,4 @@ if (require.main === module) {
   process.exit(main(process.argv.slice(2)));
 }
 
-module.exports = { parseUnitCount, main };
+module.exports = { parseUnitCount, isFullRun, main };

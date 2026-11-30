@@ -153,7 +153,8 @@ child.on('close', (code) => {
   // `version-sync --check` 默认读它逐项核对；这里仍不改文档 —— 同步只能由维护者跑 --write。
   const measured = Number(result.checks) || details.length;
   if (measured > 0) {
-    gateCounts.record('e2e', measured);
+    // A3-GATE-02：--skip-visual 会少跑视觉检查，条数不是全量实测 —— 只留诊断，不覆盖全量锚。
+    gateCounts.record('e2e', measured, { full: !skipVisual });
     try {
       const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
       const anchor = /真实启动 Electron 走 (\d+) 项主流程/.exec(readme);

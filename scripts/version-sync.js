@@ -481,11 +481,33 @@ function checkDocs(options) {
   // 临时计数文件（scripts/gate-counts.js）；默认 --check 与它比对 —— 不再只靠人记得传 --unit /
   // --e2e。显式传值时以显式值为准；没有记录文件（例如 CI 还没在本地跑过）时跳过，不能因为
   // 「没跑过」判红。
-  const recordedCounts = options.recordedCounts === undefined ? gateCounts.readAll() : options.recordedCounts;
+  // A3-GATE-02（2026-11-30 第三轮审计）：记录带 provenance —— 部分运行不再覆盖全量锚（写
+  // *-partial 文件），这里默认读完整记录并逐项判定：
+  //   · full === false（历史遗留的部分运行记录）→ 报红，不能当计数锚；
+  //   · 超过 24 小时 → 只告警、本次不拿它比对（切分支 / 隔天后旧数字不能误红或误绿）；
+  //   · commit 与当前 HEAD 不同 → 告警（仍比对；本地「跑完测试再提交」是常态）。
+  const warnings = options.warnings || null;
+  const recordedEntries =
+    options.recordedEntries !== undefined
+      ? options.recordedEntries
+      : options.recordedCounts === undefined
+        ? gateCounts.readAllEntries()
+        : null;
+  const recordedCounts = options.recordedCounts;
+  const headCommit = options.headCommit || null;
   for (const key of Object.keys(COUNT_LABELS)) {
     const label = COUNT_LABELS[key];
     const inReadme = readmeCounts[key];
     const inChecklist = checklistCounts[key];
+    const compareRecorded = (recorded) => {
+      const hint = `（实测值来自 npm test / npm run e2e 的计数文件，用 --write 同步）`;
+      if (inReadme != null && inReadme !== recorded) {
+        problems.push(`README.md 的${label}是 ${inReadme}，本次实测 ${recorded}${hint}`);
+      }
+      if (inChecklist != null && inChecklist !== recorded) {
+        problems.push(`验收清单.md 的${label}是 ${inChecklist}，本次实测 ${recorded}${hint}`);
+      }
+    };
     if (inReadme == null) problems.push(`README.md 找不到${label}`);
     if (inChecklist == null) problems.push(`验收清单.md 找不到${label}`);
     if (inReadme != null && inChecklist != null && inReadme !== inChecklist) {
@@ -499,17 +521,38 @@ function checkDocs(options) {
       if (inChecklist != null && inChecklist !== expected) {
         problems.push(`验收清单.md 的${label}是 ${inChecklist}，本次期望 ${expected}`);
       }
-    } else if (recordedCounts && recordedCounts[key] != null) {
-      const recorded = Math.round(Number(recordedCounts[key]));
-      if (Number.isFinite(recorded)) {
-        const hint = `（实测值来自 npm test / npm run e2e 的计数文件，用 --write 同步）`;
-        if (inReadme != null && inReadme !== recorded) {
-          problems.push(`README.md 的${label}是 ${inReadme}，本次实测 ${recorded}${hint}`);
+      continue;
+    }
+    const entry = recordedEntries ? recordedEntries[key] : null;
+    if (entry && entry.full === false) {
+      problems.push(
+        `${label}的实测记录没有「全量运行」标记（只跑了部分测试文件），不能作为计数锚；请重跑 npm test / npm run e2e 后再核对`
+      );
+      continue;
+    }
+    if (entry && Number.isFinite(Math.round(Number(entry.value)))) {
+      const recorded = Math.round(Number(entry.value));
+      const recordedAt = entry.at ? Date.parse(entry.at) : NaN;
+      const ageMs = Number.isFinite(recordedAt) ? Date.now() - recordedAt : 0;
+      if (ageMs > 24 * 60 * 60 * 1000) {
+        if (warnings) {
+          warnings.push(
+            `${label}的实测记录已超过 24 小时（${entry.at}），本次不拿它比对；请重跑门禁刷新后再核对`
+          );
         }
-        if (inChecklist != null && inChecklist !== recorded) {
-          problems.push(`验收清单.md 的${label}是 ${inChecklist}，本次实测 ${recorded}${hint}`);
-        }
+        continue;
       }
+      if (warnings && headCommit && entry.commit && entry.commit !== headCommit) {
+        warnings.push(
+          `${label}的实测记录来自 commit ${String(entry.commit).slice(0, 12)}，当前 HEAD 是 ${String(headCommit).slice(0, 12)}；请确认是同一份代码`
+        );
+      }
+      compareRecorded(recorded);
+      continue;
+    }
+    if (recordedCounts && recordedCounts[key] != null) {
+      const recorded = Math.round(Number(recordedCounts[key]));
+      if (Number.isFinite(recorded)) compareRecorded(recorded);
     }
   }
 
@@ -547,6 +590,9 @@ function main(argv) {
   const dateAt = argv.indexOf('--date');
   const date = dateAt < 0 ? undefined : normalizeDate(argv[dateAt + 1]);
   const counts = unitCount != null || e2eCount != null ? { unitCount, e2eCount } : {};
+  // A3-GATE-02：--write 只同步显式 --unit / --e2e（维护者全量跑完手工传入），从不读计数记录，
+  // 部分运行的诊断记录永远进不了文档。
+  const warnings = [];
 
   if (wantWrite) {
     const beforeReadme = fs.readFileSync(README, 'utf8');
@@ -577,8 +623,12 @@ function main(argv) {
     version,
     unitCount,
     e2eCount,
-    packageJson: pkg
+    packageJson: pkg,
+    // A3-GATE-02：记录 provenance 由 main 补齐（纯函数不自己起子进程，单测可注入）。
+    headCommit: gateCounts.gitHead(),
+    warnings
   });
+  for (const warning of warnings) console.warn(`⚠ ${warning}`);
   if (problems.length) {
     for (const problem of problems) console.error(`- ${problem}`);
     console.error('版本单一事实来源校验失败：改完跑 node scripts/version-sync.js --write');
