@@ -534,8 +534,20 @@ test('静态闸门：文本 / 导出 / 查找替换频道都接上了 core/ipc-l
   );
   // 导出 / 复制 / 整本检查：override 走 sanitizeOverride，导出 range 走 sanitizeRange
   for (const channel of ['book:copy', 'chapter:copy-platform', 'book:proofread', 'book:sensitive-check']) {
-    assert.ok(bodyOf(channel).includes('sanitizeOverride('), `${channel} 必须清洗 override / ref`);
+    // A3-EXPORT-03（2026-11-30 第三轮审计）：book:copy 改成范围感知的 gateOverrideForPlan（先解析
+    // 范围、范围外忽略 override），清洗仍在它内部完成 —— 断言接受这两种入口，但下面单独钉住
+    // gateOverrideForPlan 内部必须真的调 sanitizeOverride（不许只做范围判定）。
+    const body = bodyOf(channel);
+    assert.ok(
+      body.includes('sanitizeOverride(') || body.includes('gateOverrideForPlan('),
+      `${channel} 必须清洗 override / ref`
+    );
   }
+  assert.match(
+    IPC_SOURCE,
+    /function gateOverrideForPlan\(meta, override, indexes\) \{[\s\S]{0,400}?ipcLimits\.sanitizeOverride\(override\)/,
+    'gateOverrideForPlan 内部必须真的过 sanitizeOverride（book:copy 的清洗不许被范围判定绕过）'
+  );
   // 1.5.0 功能-1：book:copy 的可选第三参数（复制选中章的下标）必须过 sanitizeChapterIndexes，
   // 且空数组要直接回 empty（不能把空选择当整本复制）
   assert.ok(
@@ -563,6 +575,11 @@ test('静态闸门：文本 / 导出 / 查找替换频道都接上了 core/ipc-l
     exportSource.indexOf('async function prepareExport('),
     exportSource.indexOf('function archiveExportResult(')
   );
-  assert.ok(prepare.includes('sanitizeOverride(') && prepare.includes('sanitizeRange('), '三个导出共用 prepareExport 的清洗');
+  // A3-EXPORT-03：prepareExport 的 override 清洗改走范围感知的 gateOverrideForPlan（内部仍过 sanitizeOverride）。
+  assert.ok(
+    (prepare.includes('sanitizeOverride(') || prepare.includes('gateOverrideForPlan(')) &&
+      prepare.includes('sanitizeRange('),
+    '三个导出共用 prepareExport 的清洗'
+  );
   assert.ok(/range:\s*safeRange/.test(prepare), 'prepareExport 要把清洗后的 range 交给调用方');
 });
