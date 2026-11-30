@@ -2868,9 +2868,25 @@ async function createWindow({ bookPath = null, cascade = false, runAutomationFlo
   // 主进程却按 CLOSE_DIRTY 静默拦下，窗口再也关不掉（作者只能强杀进程）。
   // 文档加载完成（首次加载 / 崩溃重载 / 无响应重载都会走）就把脏状态归零：旧文档内存里那点未保存
   // 内容此刻已经不存在了；崩溃草稿另有恢复入口，恢复会走真实输入链重新标脏并重新上报。
+  // A3-MAIN-02（第三轮审计·低）：崩溃 / 无响应后的自动 reload 让新文档从书架起步（渲染层状态没了），
+  // 但「打开中的书」登记还挂在主进程上 —— 别的窗口随后对它改名 / 删除 / 新窗口打开都会被
+  // CROSS_WINDOW_BUSY 拒掉，切过去只有书架。重载（非首次加载）即视为回到书架：释放登记 + 清书 id
+  // + 标题栏配色回全局主题。渲染层若随后真的重新进书（崩溃草稿恢复等）会再走 book:open 重新登记。
+  let didLoadOnce = false;
   browserWin.webContents.on('did-finish-load', () => {
+    const reloaded = didLoadOnce;
+    didLoadOnce = true;
     session.dirty = false;
     session.dirtyAt = 0;
+    if (reloaded) {
+      try {
+        storage.releaseOpenBook(session.id);
+      } catch {
+        /* 登记表清理失败不影响重载后的渲染 */
+      }
+      session.bookId = '';
+      applyWindowChrome(session);
+    }
   });
 
   browserWin.on('closed', () => {

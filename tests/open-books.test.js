@@ -395,3 +395,20 @@ test('KNOWN-SINGLE：第二个实例的处置（有窗口聚焦 / 启动建窗�
     'second-instance 建窗共用在途标记'
   );
 });
+
+// A3-MAIN-02（第三轮审计·低）：崩溃 / 无响应后的自动 reload 让新文档从书架起步（渲染层状态没了），
+// 但主进程的「打开登记」还挂着这本书 —— 别的窗口对它改名 / 删除 / 新窗口打开都被 CROSS_WINDOW_BUSY
+// 拒掉，切过去只有书架。重载（非首次加载）即视为回到书架：释放登记 + 清书 id + 标题栏配色回全局主题；
+// 脏状态归零的既有语义（CLOSE-02）不变。
+test('A3-MAIN-02：崩溃自动重载回书架后释放打开登记', () => {
+  const fs = require('node:fs');
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const at = main.indexOf("webContents.on('did-finish-load'");
+  assert.ok(at > 0, '找不到 did-finish-load 处理器');
+  const block = main.slice(at, at + 1400);
+  assert.match(block, /session\.dirty = false;/, '脏状态归零的既有语义不变（CLOSE-02）');
+  assert.match(block, /reloaded|didLoadOnce|loadedOnce/, '必须区分首次加载与崩溃重载（首次加载不能释放）');
+  assert.match(block, /storage\.releaseOpenBook\(session\.id\)/, '重载回书架必须释放打开登记');
+  assert.match(block, /session\.bookId = ''/, '书 id 一起清掉（标题栏配色回全局主题）');
+  assert.match(block, /applyWindowChrome\(session\)/, '标题栏配色跟着刷新');
+});
