@@ -235,19 +235,20 @@ async function analyzeSource(sourceDir) {
       return { kind: 'nothing' };
     }
     // 只有冲突副本：沿用「整源复制后 rebuild 报 NO_FILES」的既有路径与「只有同步冲突副本」提示
-    if (!importable.length) return { kind: 'chapter-folder', txtFiles, nestedTxt };
+    // A3-IMPORT-02：冲突副本清单跟着形态结果走 —— 章节目录分支要把它们逐条记进 skipped，不再静默漏导。
+    if (!importable.length) return { kind: 'chapter-folder', txtFiles, nestedTxt, excludedConflicts };
     if (importable.length === 1) {
       // 只有一个可导入 txt：文件名像章节（001-xxx.txt）就当「一本书的章节目录」，
       // 否则当成一本完整的独立小说（例如「书名 - 作者.txt」）
       return looksLikeChapterFile(importable[0])
-        ? { kind: 'chapter-folder', txtFiles, nestedTxt }
-        : { kind: 'novels', files: importable, excludedConflicts };
+        ? { kind: 'chapter-folder', txtFiles, nestedTxt, excludedConflicts }
+        : { kind: 'novels', files: importable, excludedConflicts, nestedTxt };
     }
     const chapterLike = importable.filter(looksLikeChapterFile).length;
     if (chapterLike >= Math.ceil(importable.length * 0.6)) {
-      return { kind: 'chapter-folder', txtFiles, nestedTxt };
+      return { kind: 'chapter-folder', txtFiles, nestedTxt, excludedConflicts };
     }
-    return { kind: 'novels', files: importable, excludedConflicts };
+    return { kind: 'novels', files: importable, excludedConflicts, nestedTxt };
   }
 }
 
@@ -679,6 +680,14 @@ async function importBookFolder(booksRoot, sourceDir, analysis, options = {}) {
       message: '在子目录里：章节目录导入只复制顶层 txt，这个文件没有导入（源文件原样保留）',
       tooLarge: false
     }));
+    // A3-IMPORT-02：章节目录里的同步冲突副本既不复制、也不参与重建（copyAsTexts 过滤），但必须进
+    // skipped —— 以前只有 novels 形态记了这份清单，章节目录形态静默漏导（回包看起来全导进来了）。
+    const conflictSkipped = (analysis.excludedConflicts || []).map((file) => ({
+      file,
+      code: 'CONFLICT_COPY',
+      message: '同步冲突副本不是章节，没有导入（源文件原样保留）',
+      tooLarge: false
+    }));
     if (copyFiles.length && skippedEntries.length >= copyFiles.length) {
       // 复制后复核发现一个能导入的文件都不剩：与「全部超限」同语义，整源跳过、不留空书。
       // A3-IMPORT-01：全是「字数超单章上限」时说成 TEXT_TOO_LARGE —— 作者才知道该拆卷；仍按
@@ -713,7 +722,7 @@ async function importBookFolder(booksRoot, sourceDir, analysis, options = {}) {
         title,
         chapters: rebuilt.meta.chapters.length
       },
-      skippedEntries.concat(nestedSkipped)
+      skippedEntries.concat(nestedSkipped, conflictSkipped)
     );
   } catch (err) {
     // V50：「一个能导入的文件都不剩」是跳过，不是复制失败 —— 包成 IMPORT_FAILED 会把界面文案
@@ -1221,6 +1230,18 @@ async function importFolders(booksRoot, sources, options = {}) {
     // 一本重复书，也不静默消失（源文件原样保留）。形态判定只数「可导入」的文件。
     for (const file of analysis.excludedConflicts || []) {
       skipped.push({ source: file, reason: '同步冲突副本不是章节，已跳过（源文件原样保留）' });
+    }
+    // A3-IMPORT-02：novels 形态里子目录的 txt 不会被逐个导入（每本只导顶层小说），以前既不导也不报。
+    // 章节目录形态的同一份清单由 importBookFolder 逐条并进该书回包的 skipped，这里只补 novels。
+    if (analysis.kind === 'novels') {
+      for (const file of analysis.nestedTxt || []) {
+        skipped.push({
+          source: file,
+          reason: '在子目录里：小说收藏夹导入只导顶层 txt，这个文件没有导入（源文件原样保留）',
+          code: 'NESTED_TXT',
+          tooLarge: false
+        });
+      }
     }
     const items = analysis.kind === 'novels' ? analysis.files.length : 1;
     plans.push({ source, sourceDir, analysis, items });

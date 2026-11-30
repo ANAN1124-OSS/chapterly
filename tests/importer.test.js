@@ -1703,6 +1703,58 @@ test('A2-IMPORT-01：章节目录导入不再静默吞掉子目录 txt（整源�
   await fs.access(path.join(mixed, '第二卷', '002-夜雨.txt'));
 });
 
+// A3-IMPORT-02（第三轮审计·中）：「未导入项绝不静默消失」只做了一半 —— 章节目录形态的同步冲突副本、
+// novels 来源子目录里的 txt 既不导入、也不进 skipped，回包看起来「选中的内容都进来了」。
+// 两处都必须如实记 skipped（CONFLICT_COPY / NESTED_TXT），与 A2-IMPORT-01 同一口径。
+test('A3-IMPORT-02：章节目录里的同步冲突副本进 skipped（CONFLICT_COPY），不静默漏导', async () => {
+  const base = await mkTmp();
+  const src = path.join(base, '带冲突副本');
+  await fs.mkdir(src);
+  await fs.writeFile(path.join(src, '001-甲.txt'), '甲的正文章节。', 'utf8');
+  await fs.writeFile(path.join(src, '002-乙.txt'), '乙的正文章节。', 'utf8');
+  await fs.writeFile(path.join(src, '002-乙-冲突副本.txt'), '乙的冲突版本。', 'utf8');
+
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [src]);
+
+  assert.equal(res.imported.length, 1, JSON.stringify(res));
+  assert.equal(res.imported[0].kind, 'chapter-folder');
+  assert.equal(res.failed.length, 0, JSON.stringify(res.failed));
+  const conflict = res.skipped.find((entry) => entry.code === 'CONFLICT_COPY');
+  assert.ok(conflict, `冲突副本必须进 skipped（回包与磁盘一致）：${JSON.stringify(res.skipped)}`);
+  assert.equal(conflict.source, '002-乙-冲突副本.txt');
+  assert.match(conflict.reason, /冲突副本/);
+  assert.equal(conflict.tooLarge, false, '冲突副本不是体量超限');
+  // 冲突副本不复制进新书、真章节照常导入
+  const files = (await storage.listTxtFiles(res.imported[0].path)).sort();
+  assert.deepEqual(files, ['001-甲.txt', '002-乙.txt']);
+  assert.equal(res.imported[0].chapters, 2);
+  // 源文件原样保留
+  await fs.access(path.join(src, '002-乙-冲突副本.txt'));
+});
+
+test('A3-IMPORT-02：novels 来源子目录里的 txt 进 skipped（NESTED_TXT），顶层小说照常导入', async () => {
+  const base = await mkTmp();
+  const src = path.join(base, '小说收藏夹');
+  await fs.mkdir(path.join(src, '旧版'), { recursive: true });
+  await fs.writeFile(path.join(src, '长夜.txt'), '第一章 起点\n\n正文一。\n', 'utf8');
+  await fs.writeFile(path.join(src, '旧版', '别的.txt'), '第一章 别的\n\n正文二。\n', 'utf8');
+
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [src]);
+
+  assert.equal(res.imported.length, 1, JSON.stringify(res));
+  assert.equal(res.imported[0].kind, 'novel');
+  assert.equal(res.failed.length, 0, JSON.stringify(res.failed));
+  const nested = res.skipped.find((entry) => entry.code === 'NESTED_TXT');
+  assert.ok(nested, `子目录 txt 必须进 skipped：${JSON.stringify(res.skipped)}`);
+  assert.equal(nested.source, path.join('旧版', '别的.txt'));
+  assert.match(nested.reason, /子目录/);
+  assert.equal(nested.tooLarge, false);
+  // 子目录文件不导入、源文件原样保留
+  await fs.access(path.join(src, '旧版', '别的.txt'));
+});
+
 // V221-IMPORT-01（上一轮 verdicts，partial）：现成书来源的书目里带着读侧会拒绝的章节文件名
 //（子目录路径 / CON.txt / 非 .txt）时，旧实现照常复制并报导入成功 —— 书架卡立刻 corrupt
 //（bookStats → assertChapterFile 抛 BAD_PATH，chapterCount:0）。修法：复制后在暂存里过同一道
