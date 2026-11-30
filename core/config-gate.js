@@ -19,7 +19,12 @@
 // 归反斜杠。这里不再自留 pathLib / pathKey —— 判「是不是同一个路径」的实现在全仓只有一份。
 const { pathKey } = require('./path-utils');
 // 五-M28（CI-5）：bookDisplay 的条目数上限与 core/config.js 共用同一个常量（那里是唯一声明处）。
-const { BOOK_DISPLAY_MAX } = require('./config');
+const { BOOK_DISPLAY_MAX, WORDLIST_MAX } = require('./config');
+
+// A3-CONFIG-03（2026-11-30 第三轮审计）：patch 的键数上限。正常设置表单一次只带固定几十个键
+// （bookDisplay 是一整个键、bookGroups 的增量是数组），几百个键只可能来自被注入的渲染层；
+// 超限整份拒绝，避免 filterPathPatch 逐键构造结果、以及后续 sanitize / 深拷贝白做。
+const MAX_PATCH_KEYS = 200;
 
 // 需要来源校验的字段（审计结论本身：以后往 config 里加「路径」字段必须加到这里）
 // C1（审计 S1）：补上自定义字体路径。原来它不在白名单里，config:set / book:set-display 原样透传，
@@ -64,6 +69,9 @@ function pickedPaths(value) {
 // 伪造条目丢掉；只要丢过条目就回字段名（不放行整段死字段）；一条都不剩时整个字段不生效（保留旧值）。
 function filterWordlistPatch(value, currentValue, pickedValue) {
   if (!Array.isArray(value)) return { value: null, rejected: true };
+  // A3-CONFIG-03：先看长度再展开 —— 50 万项输入不该让主进程逐项 path.resolve。
+  // 正常 UI 最多 WORDLIST_MAX 条；超限整字段不生效（保留原值），与「坏条目全被拒」同口径。
+  if (value.length > WORDLIST_MAX) return { value: null, rejected: true };
   const current = Array.isArray(currentValue) ? currentValue : [];
   const picked = pickedPaths(pickedValue);
   const out = [];
@@ -96,9 +104,12 @@ function filterPathPatch(patch, options = {}) {
   const source = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
   const current = options.current && typeof options.current === 'object' ? options.current : {};
   const picked = options.picked && typeof options.picked === 'object' ? options.picked : {};
+  const keys = Object.keys(source);
+  // A3-CONFIG-03：键数体量闸 —— 几十万未知键的 patch 整份不生效（只回一条标记，不逐键记日志）。
+  if (keys.length > MAX_PATCH_KEYS) return { patch: {}, rejected: ['patch（键数超限）'] };
   const result = {};
   const rejected = [];
-  for (const key of Object.keys(source)) {
+  for (const key of keys) {
     if (!GUARDED_PATH_FIELDS.includes(key)) {
       result[key] = source[key];
       continue;

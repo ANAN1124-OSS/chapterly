@@ -506,6 +506,40 @@ test('按书显示 map：条目数超过 BOOK_DISPLAY_MAX 的整份 patch 直接
   assert.deepEqual(ok.rejected, []);
 });
 
+// A3-CONFIG-03（2026-11-30 第三轮审计）：词表数组 / 未知键 patch 以前没有体量闸 —— 被注入的渲染层
+// 传 50 万项词表或几十万未知键，主进程会逐项 path.resolve / 构造结果，CPU / 内存峰值可重复触发。
+// 现在先看长度就拒：词表超过 WORDLIST_MAX 整字段不生效；patch 键数超上限整份不生效。
+test('A3-CONFIG-03：超大词表数组 / 超大键数 patch 在展开前就拒绝', () => {
+  // 词表：10 万项 —— 必须看长度就拒，不能逐项 path.resolve（用 Proxy 数实际读了几项）
+  let reads = 0;
+  const hugeWordlists = new Proxy(new Array(100000).fill('C:\\x'), {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && /^\d+$/.test(prop)) reads += 1;
+      return Reflect.get(target, prop, receiver);
+    }
+  });
+  const word = configGate.filterPathPatch(
+    { proofreadWordlists: hugeWordlists },
+    { current: { proofreadWordlists: [] } }
+  );
+  assert.deepEqual(word.rejected, ['proofreadWordlists'], '超量词表整字段拒绝');
+  assert.equal(word.patch.proofreadWordlists, undefined, '超量词表不生效');
+  assert.ok(reads <= 1, `体量闸必须在展开前拒绝（实际逐项读了 ${reads} 次）`);
+
+  // 未知键：10 万键 —— 整份 patch 拒绝，不构造十万条结果、也不逐键写日志
+  const hugePatch = {};
+  for (let i = 0; i < 100000; i += 1) hugePatch[`unknown-${i}`] = i;
+  const res = configGate.filterPathPatch(hugePatch, { current: {} });
+  assert.deepEqual(res.patch, {}, '超量 patch 整份不生效');
+  assert.deepEqual(res.rejected, ['patch（键数超限）'], '只回一条标记');
+
+  // 正常规模照旧（闸门只挡无界增长，不误伤正常 patch）
+  assert.deepEqual(configGate.filterPathPatch({ editorFontSize: 20 }, { current: {} }), {
+    patch: { editorFontSize: 20 },
+    rejected: []
+  });
+});
+
 test('静态闸门：book:set-display 过 filterBookDisplayPatch；字体对话框把路径记进来源登记（C1）', () => {
   assert.ok(
     (MAIN_SOURCE.match(/configGate\.filterBookDisplayPatch\(/g) || []).length === 1,
