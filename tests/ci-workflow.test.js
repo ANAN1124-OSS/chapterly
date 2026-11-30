@@ -164,6 +164,7 @@ test('步骤按序齐全：checkout → pnpm 12.11.2（run_install: false）→ 
     'node --check "$f"',
     'git ls-files',
     'npm test',
+    'node scripts/version-sync.js --check',
     'npx eslint .',
     'node scripts/a11y-gate.js --static',
   ];
@@ -174,6 +175,25 @@ test('步骤按序齐全：checkout → pnpm 12.11.2（run_install: false）→ 
     assert.ok(at > last, '步骤顺序不对：' + token + ' 出现在上一段之前');
     last = at;
   }
+});
+
+// A3-GATE-01（中）：计数锚的唯一合并门禁必须自己核对实测计数。npm test 经 run-tests.js 在
+// 子进程结束后才写计数文件，所以 version-sync --check 必须排在「单测」之后、独立成步、失败即红；
+// 不许挂 continue-on-error（那等于退回静默误绿）。CI runner 上没有 e2e 记录，脚本按设计跳过
+// 缺失记录（不能因为 CI 不跑 E2E 判红），核对的是本次刚跑出的 unit 计数。
+test('A3-GATE-01：verify.yml 在单测之后跑 version-sync --check（计数锚接进合并门禁）', () => {
+  const text = readVerify().replace(/\r\n/g, '\n');
+  assert.match(
+    text,
+    /\n {6}- name: [^\n]*\n {8}run: node scripts\/version-sync\.js --check\n/,
+    'verify.yml 必须有独立一步 run: node scripts/version-sync.js --check'
+  );
+  const commands = commandsOf(text);
+  const testAt = commands.indexOf('npm test');
+  const checkAt = commands.indexOf('node scripts/version-sync.js --check');
+  assert.ok(testAt >= 0, 'verify.yml 缺 npm test 步骤');
+  assert.ok(checkAt > testAt, '计数核对必须排在 npm test 之后（计数文件在子进程结束后才写）');
+  assert.equal(/continue-on-error/.test(text), false, '计数核对失败必须让 CI 红，不许 continue-on-error');
 });
 
 test('REPO-01：三个工作流都缓存 pnpm store，E2E 两个再按版本缓存 Electron zip', () => {

@@ -82,6 +82,15 @@ jobs:
         env:
           TZ: Asia/Shanghai
 
+      # A3-GATE-01（2026-11-30 第三轮审计，中）：计数锚以前只写不读 —— npm test 经 run-tests.js
+      # 把实测单测数落进临时计数文件（scripts/gate-counts.js），但合并门禁上没有消费端，README /
+      # 验收清单的头条数字可以在 verify 全绿的前提下静默失真。这一步必须排在「单测」之后：计数
+      # 文件是子进程结束后才写的，排在前面只会读不到记录。矩阵两档各跑各的临时目录，互不影响。
+      # CI runner 上没有 e2e 记录（E2E 在 e2e-weekly / e2e-pr），脚本对缺失记录按设计跳过，
+      # 所以这里核对的是本次刚跑出的 unit 计数，不会因为 CI 不跑 E2E 判红。
+      - name: 计数锚核对（README / 验收清单的实测条数与本次单测一致）
+        run: node scripts/version-sync.js --check
+
       - name: eslint（no-undef / no-unused-vars 均为 error）
         run: npx eslint .
 
