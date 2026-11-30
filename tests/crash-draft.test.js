@@ -708,6 +708,53 @@ test('A3-CRASH-03：v1 旧草稿按码点上限放行（码元超限但码点合
   assert.equal((await store.readDraft(bodyId)).code, 'DRAFT_UNREADABLE', 'v2 正文仍按码元上限拒超限');
 });
 
+// A3-CRASH-04（第三轮审计·低）：32MB 元数据闸以前只罩 scan / metaEntries；按 id 的出口
+// （readDraft / markKeep / releaseKeep / draftOwner）仍会 readFile + JSON.parse 整份文件 —— 与
+// info().oversized 声称的「>32MB 不读进内存」不一致，markKeep 还会把整份重写一遍。
+test('A3-CRASH-04：>32MB 元数据在按 id 的出口也不读进内存、不重写', async () => {
+  const root = await newRoot();
+  const reads = [];
+  const io = {
+    mkdir: (...args) => fsp.mkdir(...args),
+    writeFile: (...args) => fsp.writeFile(...args),
+    rename: (...args) => fsp.rename(...args),
+    readdir: (...args) => fsp.readdir(...args),
+    readFile: (file, ...rest) => {
+      reads.push(String(file));
+      return fsp.readFile(file, ...rest);
+    },
+    stat: (...args) => fsp.stat(...args),
+    unlink: (...args) => fsp.unlink(...args)
+  };
+  const store = storeAt(root, { fs: io });
+  const bigId = 'ffff000000000001';
+  await fsp.mkdir(store.dir, { recursive: true });
+  const bigPath = path.join(store.dir, `draft-${bigId}.json`);
+  // 33MB 的坏 JSON：内容不重要，只需要越过 32MB 闸门（真实场景：v1 正文内嵌 JSON 的元数据）。
+  await fsp.writeFile(bigPath, Buffer.alloc(33 * 1024 * 1024, 0x78));
+  reads.length = 0;
+
+  const info = await store.info();
+  assert.equal(info.oversized, 1, 'scan 口径：>32MB 的元数据记 oversized');
+  assert.equal(reads.includes(bigPath), false, 'scan 不读 >32MB 元数据（既有口径）');
+
+  reads.length = 0;
+  const read = await store.readDraft(bigId);
+  assert.equal(read.code, 'DRAFT_UNREADABLE', '按 id 读 >32MB 元数据：直接判读不出来');
+  assert.equal(reads.includes(bigPath), false, 'readDraft 不许把 >32MB 元数据 readFile 进内存');
+
+  reads.length = 0;
+  const kept = await store.markKeep(bigId);
+  assert.equal(kept.code, 'DRAFT_UNREADABLE', 'markKeep 也要走同一道闸');
+  assert.equal(kept.kept, 0);
+  assert.equal(reads.includes(bigPath), false, 'markKeep 不许整份读出再重写');
+
+  reads.length = 0;
+  assert.equal(await store.draftOwner(bigId), null, '归属查询同样不读超限文件');
+  assert.equal(reads.includes(bigPath), false);
+  assert.equal((await fsp.stat(bigPath)).size, 33 * 1024 * 1024, '超限文件一个字节都不动');
+});
+
 // A2-CRASH-01（2026-11-26 审计）：1MB 元数据闸门把 v1「正文内嵌 JSON」大草稿判成非草稿 ——
 // 升级前（≤2.0.0）的大草稿会既列不出来、又在 7 天后被 prune 静默删掉。现在元数据闸门与正文同
 // 一条线（32MB）：v1 大草稿照常列出 / 读回；>32MB 的记 oversized 并在 info() 上报（不读进内存）。

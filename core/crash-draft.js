@@ -624,12 +624,31 @@ function createCrashDraftStore(baseDir, options = {}) {
     return remove;
   }
 
+  // A3-CRASH-04（第三轮审计·低）：32MB 元数据闸以前只罩 scan / metaEntries；按 id 的出口
+  // （readDraft / markKeep / releaseKeep / draftOwner）仍会 readFile + JSON.parse 整份文件 —— 与
+  // info().oversized 声称的「>32MB 不读进内存」不一致，markKeep 还会把整份重写一遍。统一先 stat：
+  // 超限直接当读不出来（不 parse、不重写）；stat 说「不是文件」按 ENOENT 语义交给调用方的 catch，
+  // 与既有「文件不在」分支同一口径。
+  async function readMetaWithinGate(draftId) {
+    const file = draftPath(draftId);
+    const stat = await io.stat(file);
+    if (!stat || (typeof stat.isFile === 'function' && !stat.isFile())) {
+      throw Object.assign(new Error('草稿元数据不在了'), { code: 'ENOENT' });
+    }
+    if (Number.isFinite(Number(stat.size)) && Number(stat.size) > MAX_STORED_BYTES) {
+      return { ok: false, oversized: true };
+    }
+    return { ok: true, raw: JSON.parse(await io.readFile(file, 'utf8')) };
+  }
+
   // #5（待修清单）：按 draftId 读归属元数据（draftOwner / ownerFor 共用，不返回正文）。
   async function readOwnerMeta(draftId) {
     const id = parseDraftFileName(`${FILE_PREFIX}${draftId}.json`);
     if (!id || id !== String(draftId == null ? '' : draftId)) return null;
     try {
-      const raw = JSON.parse(await io.readFile(draftPath(id), 'utf8'));
+      const meta = await readMetaWithinGate(id);
+      if (!meta.ok) return null;
+      const raw = meta.raw;
       if (!raw || typeof raw !== 'object') return null;
       return {
         draftId: id,
@@ -838,7 +857,9 @@ function createCrashDraftStore(baseDir, options = {}) {
         return { ok: false, code: 'DRAFT_MISSING', message: '草稿不在了（可能已被恢复或丢弃）' };
       }
       try {
-        const raw = JSON.parse(await io.readFile(draftPath(id), 'utf8'));
+        const meta = await readMetaWithinGate(id);
+        if (!meta.ok) return { ok: false, code: 'DRAFT_UNREADABLE', message: '草稿太大，读不出来' };
+        const raw = meta.raw;
         const entry = storedEntryFrom(raw, id, maxTextChars);
         if (!entry) return { ok: false, code: 'DRAFT_MISSING', message: '草稿内容不完整（已跳过）' };
         // v1 旧文件正文在 JSON 里；v2 读独立的 .txt（正文文件超 32MB 或超字数上限都当读不出来，
@@ -890,7 +911,11 @@ function createCrashDraftStore(baseDir, options = {}) {
       return withDraftLock(id, async () => {
         let raw;
         try {
-          raw = JSON.parse(await io.readFile(draftPath(id), 'utf8'));
+          const meta = await readMetaWithinGate(id);
+          if (!meta.ok) {
+            return { ok: false, code: 'DRAFT_UNREADABLE', message: '草稿太大，读不出来', kept: 0 };
+          }
+          raw = meta.raw;
         } catch (err) {
           if (err && err.code === 'ENOENT') {
             return { ok: false, code: 'DRAFT_MISSING', message: '草稿不在了（可能已被恢复或丢弃）', kept: 0 };
@@ -941,7 +966,9 @@ function createCrashDraftStore(baseDir, options = {}) {
       return withDraftLock(id, async () => {
         let raw;
         try {
-          raw = JSON.parse(await io.readFile(draftPath(id), 'utf8'));
+          const meta = await readMetaWithinGate(id);
+          if (!meta.ok) return { ok: true, released: 0 };
+          raw = meta.raw;
         } catch {
           return { ok: true, released: 0 };
         }
