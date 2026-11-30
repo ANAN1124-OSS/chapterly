@@ -819,8 +819,9 @@ function createConfigStore(userDataDir, deps = {}) {
     copy.proofreadWordlists = Array.isArray(cfg.proofreadWordlists)
       ? cfg.proofreadWordlists.slice()
       : cfg.proofreadWordlists;
-    // A3U-08：bookGroups 与上面几项同口径 —— get() 的返回值不许和 cache / DEFAULTS 共享数组
-    copy.bookGroups = Array.isArray(cfg.bookGroups) ? cfg.bookGroups.slice() : cfg.bookGroups;
+    // A3U-08：bookGroups 与上面几项同口径 —— get() 的返回值不许和 cache / DEFAULTS 共享数组。
+    // 注意空清单在 sanitize 里被删掉（「有分组才落盘」），所以只有源对象真的带这个键时才补一份。
+    if (Array.isArray(cfg.bookGroups)) copy.bookGroups = cfg.bookGroups.slice();
     copy.findBookmarks = (Array.isArray(cfg.findBookmarks) ? cfg.findBookmarks : []).map((item) => ({ ...item }));
     const bookDisplay = {};
     for (const [bookId, entry] of Object.entries(cfg.bookDisplay || {})) {
