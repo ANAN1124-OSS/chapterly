@@ -282,6 +282,57 @@ test('I2：撤销删章在间隙被外部改过 → 文件回滚 + RESTORE_FAILE
   assert.equal(await bakState(bookPath), bakBefore, '.bak 不许轮换');
 });
 
+// A3-STORAGE-04（第三轮审计·低）：expectedStamp 以前只有 size + mtimeMs —— 同尺寸 + 同时间戳刻度的
+// 外部改写（还原 mtime 的工具 / NTFS 约 15.6ms 刻度 / 同步盘保留时间戳）完全看不出来，内存快照会把
+// 外部那一版整份静默覆盖（正文不丢，但章节表 / 分卷 / 书籍信息的改动没了）。现在读时顺手算首尾采样
+// 指纹（与 core/chapter-fingerprint 同一口径），写前在同一个句柄上比对。
+test('A3-STORAGE-04：同尺寸同 mtime 的外部改写也会被 META_CHANGED 拦下', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await makeBook(root);
+  const metaPath = path.join(bookPath, META_FILE);
+  const original = await readRaw(metaPath);
+  assert.ok(original.includes('邮戳书'), '前置：书目里带着书名');
+  const t1 = original.replace('邮戳书', '邮戳言');
+  const t2 = original.replace('邮戳书', '邮戳星');
+  assert.equal(Buffer.byteLength(t1), Buffer.byteLength(t2), '用例前提：两份外部版本字节数完全相同');
+  // 定格到整秒，绕开 NTFS 亚毫秒刻度：读时与写前看到的 mtimeMs 完全一样。
+  const stampDate = new Date(Math.floor((await fs.stat(metaPath)).mtimeMs / 1000) * 1000);
+  await fs.writeFile(metaPath, t1, 'utf8');
+  await fs.utimes(metaPath, stampDate, stampDate);
+
+  const snap = await storage.readBookMeta(bookPath); // 读时拍身份（指纹 = t1）
+  const stamp = storage.stampOfMeta(snap);
+  assert.ok(stamp && stamp.fingerprint, '读侧身份必须带内容指纹（否则同 size + 同 mtime 只看 surface）');
+  const before = await fs.stat(metaPath);
+
+  // 间隙里外部等长改写，并把 mtime 还原成同一刻度
+  await fs.writeFile(metaPath, t2, 'utf8');
+  await fs.utimes(metaPath, stampDate, stampDate);
+  const after = await fs.stat(metaPath);
+  assert.equal(after.size, before.size, '用例前提：字节数不变');
+  assert.equal(after.mtimeMs, before.mtimeMs, '用例前提：mtime 同一刻度（旧口径完全看不出来）');
+
+  // ① 单条 CRUD / 保存链口径（不轮换 .bak）
+  await assert.rejects(
+    () => storage.writeBookMeta(bookPath, { ...snap, title: '墨迹' }, { expectedStamp: stamp }),
+    (err) => err.code === 'META_CHANGED',
+    '同尺寸同 mtime 的外部改写也必须拒绝回写'
+  );
+  assert.equal(await readRaw(metaPath), t2, '外部那一版逐字节保留（没有被静默覆盖）');
+
+  // ② 轮换 .bak 的保存分支同样要比指纹
+  await assert.rejects(
+    () => storage.writeBookMeta(bookPath, { ...snap, title: '墨迹' }, { expectedStamp: stamp, rotateBak: true }),
+    (err) => err.code === 'META_CHANGED',
+    '轮换分支也要拦'
+  );
+
+  // ③ 没有外部改写时同一份快照照常写盘（指纹比对不许误拦）
+  const clean = await storage.readBookMeta(bookPath);
+  await storage.writeBookMeta(bookPath, { ...clean, title: '墨迹' }, { expectedStamp: storage.stampOfMeta(clean) });
+  assert.equal((await storage.readBookMeta(bookPath)).title, '墨迹');
+});
+
 // 机器清单（T7 方向）：单条 CRUD 的写盘只许走 writeBookMetaChecked（stampOfMeta → expectedStamp）；
 // 批量 / 整本类继续在自己的长流程里显式传 expectedStamp。新增单条写入口漏用就红。
 test('I2 机器清单：单条 CRUD 一律走 writeBookMetaChecked，批量类显式传 expectedStamp', () => {

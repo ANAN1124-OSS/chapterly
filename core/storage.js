@@ -68,7 +68,21 @@ function stampOfMeta(meta) {
 }
 
 function stampMatchesStat(stamp, stat) {
-  return Boolean(stamp && stat && stat.size === stamp.size && stat.mtimeMs === stamp.mtimeMs);
+  if (!stamp || !stat) return false;
+  return stat.size === stamp.size && stat.mtimeMs === stamp.mtimeMs;
+}
+
+// A3-STORAGE-04（第三轮审计·低）：书目身份以前只有 size + mtimeMs —— 外部改写若字节数相同、mtime
+// 又落在同一刻度（还原时间戳的工具 / 同步盘保留 mtime / NTFS 约 15.6ms 的刻度），保存 / 单条 CRUD
+// 会拿内存快照整份静默覆盖外部那一版（正文不丢，章节表 / 分卷 / 书籍信息的改动没了）。
+// 现在身份多带一份首尾采样指纹（与正文守卫同一份 core/chapter-fingerprint，读 8 KB 封顶）：
+// 写前在同一句柄上读回同一份字节比对。bytes 只在「有指纹」时才需要；没有指纹的老身份 / 拿不到
+// 字节的调用方（锁内复用判断）退回旧口径，不改变既有语义。
+function stampMatchesMetaBytes(stamp, stat, bytes) {
+  if (!stampMatchesStat(stamp, stat)) return false;
+  if (!stamp.fingerprint) return true;
+  if (bytes == null) return true;
+  return fingerprintFromBuffer(bytes, stat.size) === stamp.fingerprint;
 }
 
 function metaStampMatches(meta, stat) {
@@ -676,10 +690,11 @@ async function readBookMeta(bookPath, options = {}) {
   const cleanMeta = bookInfoLib.cleanBookInfo(normalized);
   // 审计修复 #54（P8）：记下这份 meta 对应的文件身份（stat 在函数开头已取过），供补字数缓存时
   // 判断「锁内还用不用重读」。stat 读不到（ENOENT / EACCES）时 readFile 会按原错误路径抛出，
-  // 这里只在 stat 有效时挂。
+  // 这里只在 stat 有效时挂。A3-STORAGE-04：再带一份内容指纹（首尾采样，口径同正文守卫）——
+  // 同 size + 同 mtime 的外部改写只比 size + mtime 是看不出来的。
   if (stat && stat.isFile && stat.isFile()) {
     Object.defineProperty(cleanMeta, BOOK_META_STAMP, {
-      value: { size: stat.size, mtimeMs: stat.mtimeMs },
+      value: { size: stat.size, mtimeMs: stat.mtimeMs, fingerprint: fingerprintFromBuffer(raw, stat.size) },
       enumerable: false,
       configurable: true
     });
@@ -775,6 +790,8 @@ async function writeBookMeta(
   if (rotate && !structural) rotate = await shouldRotateBak(bakPath);
   let currentStat = null;
   let previousBytes = null;
+  // A3-STORAGE-04：身份带内容指纹时，写前要在同一个句柄上读回同一份字节再比（见 stampMatchesMetaBytes）。
+  let currentMetaBytes = null;
   if (rotate) {
     try {
       // 审计修复 #45（E19）：轮换前先过尺寸闸门（C17 的读闸门漏了这一处）—— 旧实现直接 fs.readFile，
@@ -800,6 +817,8 @@ async function writeBookMeta(
         } catch { /* 关不掉不影响已经读到的内容 */ }
       }
       previousBytes = old;
+      // 轮换分支本来就把整份文件读进了内存：指纹直接拿它算，不额外多读一次。
+      currentMetaBytes = old;
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
     }
@@ -810,6 +829,11 @@ async function writeBookMeta(
       const handle = await fs.open(metaPath, 'r');
       try {
         currentStat = await handle.stat();
+        // A3-STORAGE-04：尺寸与身份一致、且身份带指纹时才读回同一份字节（大小已 ≤ 32MB 才可能一致）；
+        // 大小不同 → 后面必然 META_CHANGED，不必多读。
+        if (currentStat && expectedStamp.fingerprint && currentStat.size === Number(expectedStamp.size)) {
+          currentMetaBytes = await handle.readFile('utf8');
+        }
       } finally {
         try {
           await handle.close();
@@ -827,10 +851,12 @@ async function writeBookMeta(
         `${BOOK_FILE} 在载入之后已经不在书文件夹里了（可能是同步盘 / 另一个窗口移走了它）。为避免重新生成影子书目，这次没有写盘；再按一次保存会读入最新书目后重试。`
       );
     }
-    if (!stampMatchesStat(expectedStamp, currentStat)) {
+    // A3-STORAGE-04：除了 size + mtime，有内容指纹时再比首尾采样 —— 同尺寸同时间戳刻度的外部改写
+    // 以前会被静默覆盖。文案把两种情况并成一句，不泄露额外信息。
+    if (!stampMatchesMetaBytes(expectedStamp, currentStat, currentMetaBytes)) {
       throw new StorageError(
         'META_CHANGED',
-        `${BOOK_FILE} 在载入之后被应用外的程序改过（大小或修改时间变了，可能是同步盘 / 记事本 / 另一个窗口）。为避免覆盖外部那一版书目，这次没有写盘；再按一次保存会读入最新书目后重试。`
+        `${BOOK_FILE} 在载入之后被应用外的程序改过（大小、修改时间或内容变了，可能是同步盘 / 记事本 / 另一个窗口）。为避免覆盖外部那一版书目，这次没有写盘；再按一次保存会读入最新书目后重试。`
       );
     }
   }
@@ -3544,6 +3570,9 @@ module.exports = {
   validateRestorableMeta,
   // A3-STORAGE-03：章节文件形态闸的唯一一份判定（repair 的两个写出口 + 读侧中断恢复共用）
   chapterFileShapesProblem,
+  // A3-STORAGE-04：书目身份（size + mtimeMs + 内容指纹）的读取出口 —— 调用方拍下身份、写前交给
+  // writeBookMeta 的 expectedStamp；单测用它模拟「读时拍身份 → 间隙外部改写 → 写前核对」。
+  stampOfMeta,
   // 审计修复 #55（M6）：三个底层写入口内置书锁 —— 新增写入口直接从 exports 取用时不会再漏锁。
   // withBookLock 已支持同书重入（见 heldBookLocks），所以 chapter:save 在锁内调用这几个入口不会死锁。
   writeBookMeta: lockedWriteEntry(writeBookMeta),
