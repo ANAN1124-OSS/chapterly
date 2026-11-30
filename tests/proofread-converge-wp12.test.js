@@ -747,3 +747,27 @@ test('I4（三审）：整本书在检查途中被删 → BOOK_GONE 整体失败
   );
   assert.equal(storage.isBookReadLeased(bookPath), false, '失败路径同样释放租约');
 });
+
+// A3-IPC-02（2026-11-30 第三轮审计）：本模块调用 storage.beginReadLease 却不在 REQUIRED_HOST 里，
+// 也没有 ipc/book-data.js 那样的 typeof 兜底 —— 没注入该成员的假宿主 / 二次装配要到点频道才炸
+// 「is not a function」，再被 fail() 包成通用内部错误。现在与 book-data 同口径：没注入就退化成
+// 空实现，两条整本只读频道照常跑完（租约只是「尽力登记」，不因缺成员让功能整体不可用）。
+test('A3-IPC-02：宿主没注入 beginReadLease 时整本检查照常跑（空实现兜底，与 book-data 同口径）', async () => {
+  const dir = await mkTmp();
+  try {
+    const bookPath = await makeBook(dir, '无租约 宿主', ['他做为见证人。']);
+    const channels = makeHost({ config: {}, storageOverrides: { beginReadLease: undefined } });
+    const proof = await channels.get('book:proofread')(bookPath, {}, null);
+    assert.equal(proof.scope, 'book', 'book:proofread 正常回包，不在频道里炸 is not a function');
+    const wordsPath = path.join(dir, '敏感词.txt');
+    await fs.writeFile(wordsPath, '色情\n', 'utf8');
+    const sensitiveChannels = makeHost({
+      config: { sensitiveWordsPath: wordsPath },
+      storageOverrides: { beginReadLease: undefined }
+    });
+    const sensitive = await sensitiveChannels.get('book:sensitive-check')(bookPath, {}, null);
+    assert.equal(sensitive.scope, 'book', 'book:sensitive-check 同样兜底');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

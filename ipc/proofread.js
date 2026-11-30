@@ -60,6 +60,13 @@ function registerProofreadIpc(host) {
     rememberPickedConfigPath
   } = host;
 
+  // A3-IPC-02（2026-11-30 第三轮审计）：整本检查的两条只读长流程会登记在途读租约，但本模块的
+  // REQUIRED_HOST 里没有 beginReadLease —— 没注入该成员的假宿主 / 二次装配要到点频道才炸
+  // 「is not a function」，再被 fail() 包成通用内部错误。这里与 ipc/book-data.js 同口径：没注入就
+  // 退化成空实现（租约是「尽力登记」，不该让整本校对 / 敏感词检查因缺成员整体不可用）。
+  const beginReadLease =
+    typeof storage.beginReadLease === 'function' ? storage.beginReadLease : () => () => {};
+
   // 校对（提案 5.1 / N6）：只报告、不改动。当前章正文由渲染层传上来（和查找一样，不读盘）；
   // 整本版走 book:proofread，逐章只读磁盘。index 是归一 CRLF 后的字符位置，可直接选中。
   // 校对词表（1.7.0 F3b2，可选）：配置里可以有多份（proofreadWordlists），空数组回落旧的单份路径。
@@ -271,7 +278,7 @@ function registerProofreadIpc(host) {
   // 期间同窗口「回书架 → 删同书」会被 storage.assertBookNotBusy(action=delete) 拒 READ_LEASE_BUSY，
   // 不再出现「删书后读到一半、面板给出 0 命中 + N 章跳过」的失真完成态。成功 / 失败都在 finally 释放。
   handleBook('book:proofread', async (bookPath, options, override) => {
-    const releaseLease = storage.beginReadLease(bookPath);
+    const releaseLease = beginReadLease(bookPath);
     try {
       const meta = await storage.readBookMeta(bookPath);
       // v0.9 C-5：当前章未保存内容（override）先过边界（坏形状当没有；正文超 500 万字拒绝）
@@ -368,7 +375,7 @@ function registerProofreadIpc(host) {
   // I4（三审·低）：与 book:proofread 同一份在途租约 —— 校对 / 敏感词都是逐章读整本的长流程，
   // 期间「回书架 → 删同书」必须被 book:delete 的 READ_LEASE_BUSY 闸门拦下。
   handleBook('book:sensitive-check', async (bookPath, options, override) => {
-    const releaseLease = storage.beginReadLease(bookPath);
+    const releaseLease = beginReadLease(bookPath);
     try {
       const cfg = await getConfig();
       const list = await sensitiveLib.readWordListFile(cfg.sensitiveWordsPath);
