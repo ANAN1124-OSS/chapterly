@@ -455,6 +455,48 @@ async function copyAsTexts(sourceDir, target, txtFiles, oversized, onFileProgres
   if (total && onFileProgress && done === total) report();
 }
 
+// A3-IMPORT-01（第三轮审计·中）：章节目录形态以前只按 128 MB 字节闸门复制 —— 约 20 MB 的中文合卷
+// txt（≈690 万字，远低于字节上限）会整本抄进书库当成一章：书能打开，但 chapter:save / 救稿出口永远
+// 回 TEXT_TOO_LARGE，作者对这一章的编辑无法落盘（正是单本 txt 导入 P1 已经拦掉的产物）。
+// 复制后按暂存副本复核**解码字数**：超过单章保存上限的删掉这一份、记 skipped(TEXT_TOO_LARGE)。
+// 只读字节数 > 上限的文件：任何编码解码出的 UTF-16 码元数都不会超过字节数（UTF-8 中文 3 字节 /
+// 1 码元、UTF-16 2 字节 / 1 码元、GBK 2 字节 / 1 码元），字节数本身不超限的文件不必整份读一遍。
+async function removeOversizedChapterCopies(target, files) {
+  const removed = [];
+  for (const file of files || []) {
+    const dest = path.join(target, file);
+    const stat = await fs.stat(dest).catch(() => null);
+    if (!stat || (typeof stat.isFile === 'function' && !stat.isFile())) continue;
+    if (!(Number(stat.size) > MAX_IMPORT_CHAPTER_CHARS)) continue;
+    let text;
+    try {
+      text = (await storage.loadChapterText(target, file)).text;
+    } catch (err) {
+      // CHAPTER_TOO_LARGE：连编辑器都载不进来（30M 码元上限），比保存上限更严重 —— 同样按超限跳过。
+      if (err && err.code === 'CHAPTER_TOO_LARGE') {
+        await fs.rm(dest, { force: true }).catch(() => {});
+        removed.push({
+          file,
+          code: 'TEXT_TOO_LARGE',
+          message: '这一章超过编辑器能打开的字数上限，没有导入；请在来源里拆成多章后再导入'
+        });
+      }
+      // 其它读盘 / 编码错误：不删、也不猜（源文件原样保留，打开时按既有路径如实报错）。
+      continue;
+    }
+    if (typeof text !== 'string' || !(text.length > MAX_IMPORT_CHAPTER_CHARS)) continue;
+    await fs.rm(dest, { force: true }).catch(() => {});
+    removed.push({
+      file,
+      code: 'TEXT_TOO_LARGE',
+      message:
+        `这一章有 ${formatCount(text.length)} 字，超过单章上限 ${formatCount(MAX_IMPORT_CHAPTER_CHARS)} 字，` +
+        '没有导入；请在来源里拆成多章后再导入'
+    });
+  }
+  return removed;
+}
+
 // 现成的书 / 一本书的章节目录
 async function importBookFolder(booksRoot, sourceDir, analysis, options = {}) {
   const desiredFolder = desiredFolderName(sourceDir, analysis);
@@ -625,7 +667,9 @@ async function importBookFolder(booksRoot, sourceDir, analysis, options = {}) {
     await copyAsTexts(sourceDir, staging, copyFiles, oversized, options.onFileProgress);
     // 五-M25（TC-7）：fs.copyFile 之后按暂存副本的实际字节复核，间隙里被换大的文件删掉并记 skipped
     const copiedOversized = await removeOversizedCopies(staging, copyFiles);
-    const skippedEntries = oversized.concat(copiedOversized);
+    // A3-IMPORT-01：字节闸门拦不住「能打开、永远保存不了」的合卷章 —— 复制后按解码字数再复核一次。
+    const copiedTooLong = await removeOversizedChapterCopies(staging, copyFiles);
+    const skippedEntries = oversized.concat(copiedOversized, copiedTooLong);
     // A2-IMPORT-01：子目录里的 txt 不在顶层清单里，copyAsTexts 不复制也不回包 —— 逐条记进
     // skipped，回包与磁盘一致（作者能看到「哪几个文件因为位置被跳过」）。注意不能混进上面
     // 「全部被跳过」的判定：它们是「位置不对」，不是体量超限，也不参与顶层复制完整性。
@@ -636,10 +680,17 @@ async function importBookFolder(booksRoot, sourceDir, analysis, options = {}) {
       tooLarge: false
     }));
     if (copyFiles.length && skippedEntries.length >= copyFiles.length) {
-      // 复制后复核发现一个能导入的文件都不剩：与「全部超限」同语义，整源跳过、不留空书
+      // 复制后复核发现一个能导入的文件都不剩：与「全部超限」同语义，整源跳过、不留空书。
+      // A3-IMPORT-01：全是「字数超单章上限」时说成 TEXT_TOO_LARGE —— 作者才知道该拆卷；仍按
+      // 128 MB 字节上限去查的提示在这个场景是错的（20 MB 的文件离 128 MB 很远）。
+      const allTextTooLarge = skippedEntries.every((entry) => entry.code === 'TEXT_TOO_LARGE');
       throw new storage.StorageError(
-        'FILE_TOO_LARGE',
-        `《${path.basename(sourceDir)}》里的文件全部超过单本导入上限 ${formatImportSize(MAX_IMPORT_BYTES)}，已跳过`
+        allTextTooLarge ? 'TEXT_TOO_LARGE' : 'FILE_TOO_LARGE',
+        allTextTooLarge
+          ? `《${path.basename(sourceDir)}》里的章节都超过单章上限 ${formatCount(
+              MAX_IMPORT_CHAPTER_CHARS
+            )} 字，没有导入；请先在来源里拆成多章再试`
+          : `《${path.basename(sourceDir)}》里的文件全部超过单本导入上限 ${formatImportSize(MAX_IMPORT_BYTES)}，已跳过`
       );
     }
     const rebuilt = await repair.rebuildFromFiles(staging);
@@ -676,7 +727,9 @@ async function importBookFolder(booksRoot, sourceDir, analysis, options = {}) {
         err.code === 'SOURCE_LINK' ||
         err.code === 'IMPORT_INVALID' ||
         err.code === 'IMPORT_FAILED' ||
-        err.code === 'BAD_PATH')
+        err.code === 'BAD_PATH' ||
+        // A3-IMPORT-01：字数超单章上限也是「跳过」语义，包成 IMPORT_FAILED 会变成「复制失败」
+        err.code === 'TEXT_TOO_LARGE')
     ) {
       throw err;
     }
@@ -1224,14 +1277,23 @@ async function importFolders(booksRoot, sources, options = {}) {
           (err.code === 'FILE_TOO_LARGE' ||
             err.code === 'SOURCE_LINK' ||
             err.code === 'IMPORT_INVALID' ||
-            err.code === 'INVALID_META')
+            err.code === 'INVALID_META' ||
+            // A3-IMPORT-01：整源都超单章字数上限同样记 skipped（code 保留 TEXT_TOO_LARGE），
+            // 不混进 failed 的「复制失败」。
+            err.code === 'TEXT_TOO_LARGE')
         ) {
           // V50：「一个能导入的文件都不剩」是跳过，不是复制失败 —— 错误码保留、文案留在「已跳过」，
           // 界面汇总显示「跳过 N 个（…）」而不是红色「N 个失败（复制失败：…）」。
           // 审计修复 #56（S7）：含符号链接的来源也按「跳过」记录（tooLarge 只给体量超限的 txt）。
           // 2026-11-26：来源书目 / 章节文件名过不了读侧形态闸（IMPORT_INVALID / INVALID_META）同样
           // 是「这份来源不能这样导入」，不是复制环节失败 —— 归 skipped 并给出可照做的原因。
-          skipped.push({ source, reason: described.message, code: err.code, tooLarge: err.code === 'FILE_TOO_LARGE' });
+          skipped.push({
+            source,
+            reason: described.message,
+            code: err.code,
+            // A3-IMPORT-01：TEXT_TOO_LARGE（整源都超单章字数上限）同样算体量超限。
+            tooLarge: err.code === 'FILE_TOO_LARGE' || err.code === 'TEXT_TOO_LARGE'
+          });
         } else {
           failed.push({ source, message: described.message });
         }

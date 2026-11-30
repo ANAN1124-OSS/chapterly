@@ -704,6 +704,63 @@ test('全部超限 → failed=0 / skipped=1 / code=FILE_TOO_LARGE / 文案含「
   assert.deepEqual(await fs.readdir(booksRoot), []);
 });
 
+// A3-IMPORT-01（第三轮审计·中）：章节目录形态以前只闸 128 MB 字节，不闸解码后的字数 —— 约 20 MB 的
+// 中文合卷 txt（≈690 万字）会被整本抄进书库当成一章：书能打开，但 chapter:save / 救稿永远
+// TEXT_TOO_LARGE，作者对这一章的编辑无法落盘。复制后按暂存副本复核解码字数（只读 >5,000,000 字节
+// 的文件：任何编码解码出的 UTF-16 码元数都不会超过字节数），超限的删掉这一份并记 skipped。
+test('A3-IMPORT-01：章节目录里超过 500 万字的 txt 跳过该章、记 TEXT_TOO_LARGE，其余章节照常导入', async () => {
+  const base = await mkTmp();
+  const src = path.join(base, '合卷目录');
+  await fs.mkdir(src);
+  await fs.writeFile(path.join(src, '001-单章.txt'), '第1章 单章\n\n正文一。', 'utf8');
+  const volume = `第2章 合卷\n\n${'字'.repeat(5000001)}`;
+  await fs.writeFile(path.join(src, '002-合卷.txt'), volume, 'utf8');
+
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [src]);
+
+  assert.equal(res.imported.length, 1, JSON.stringify(res));
+  assert.equal(res.imported[0].kind, 'chapter-folder');
+  assert.equal(res.failed.length, 0, JSON.stringify(res.failed));
+  assert.equal(res.skipped.length, 1, JSON.stringify(res.skipped));
+  assert.equal(res.skipped[0].code, 'TEXT_TOO_LARGE');
+  assert.equal(res.skipped[0].source, '002-合卷.txt');
+  assert.equal(res.skipped[0].tooLarge, true);
+  assert.match(res.skipped[0].reason, /单章上限/);
+  assert.match(res.skipped[0].reason, /5,000,000/);
+  assert.ok(!res.skipped[0].reason.includes(base), '提示里不该带本机目录');
+  assert.equal(res.skippedTooLarge, 1);
+
+  const importedPath = res.imported[0].path;
+  assert.equal(res.imported[0].chapters, 1, '只重建可保存的章节');
+  assert.deepEqual(await storage.listTxtFiles(importedPath), ['001-单章.txt'], '超字数的合卷章不许进书库');
+  // 导进来的章必须真能保存（不是「能打开但保存不了」）
+  const meta = await storage.readBookMeta(importedPath);
+  assert.equal(meta.chapters.length, 1);
+  await storage.saveChapterText(importedPath, meta.chapters[0].file, '第1章 单章\n\n正文一（改过）。');
+  assert.equal((await storage.loadChapterText(importedPath, meta.chapters[0].file)).text.includes('改过'), true);
+});
+
+test('A3-IMPORT-01：整个章节目录都超过 500 万字 → 不建书、skipped 记 TEXT_TOO_LARGE（不是 128 MB）', async () => {
+  const base = await mkTmp();
+  const src = path.join(base, '全是合卷');
+  await fs.mkdir(src);
+  await fs.writeFile(path.join(src, '001-合卷.txt'), '第1章 合卷\n\n' + '字'.repeat(5000001), 'utf8');
+
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [src]);
+
+  assert.equal(res.imported.length, 0, '不留一本永远保存不了的书');
+  assert.equal(res.failed.length, 0, JSON.stringify(res.failed));
+  assert.equal(res.skipped.length, 1, JSON.stringify(res.skipped));
+  assert.equal(res.skipped[0].code, 'TEXT_TOO_LARGE', '字数超限要说成字数超限，不能误导成 128 MB 字节超限');
+  assert.equal(res.skipped[0].tooLarge, true);
+  assert.match(res.skipped[0].reason, /单章上限/);
+  assert.ok(!res.skipped[0].reason.includes('128 MB'), res.skipped[0].reason);
+  assert.ok(!res.skipped[0].reason.includes('复制失败'), res.skipped[0].reason);
+  assert.deepEqual(await fs.readdir(booksRoot), [], '被拒绝的导入不该在书架里留下任何东西');
+});
+
 // V57（1.7.2 D3）：文件夹形态导入是 fs.cp 递归复制，子目录里的 txt 也在复制范围内 ——
 // 只按顶层 listTxtFiles 过闸门时，子目录里的 129 MB txt 会被整个抄进书库（绕过 128 MB 闸门）。
 test('子目录里的超限 txt 也被 128 MB 闸门拦下（V57）', async () => {
