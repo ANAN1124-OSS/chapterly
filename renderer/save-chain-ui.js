@@ -535,6 +535,26 @@
   async function handleCloseRequest() {
     // 关窗前先把写作计时里没上报的整秒记下（异步：统计写失败也不影响关窗判断）
     await flushWriteTimer();
+    // A3-REPLACE-02（低）：整本替换在途时主进程正在逐章写盘，10 秒撤销条要等回执才登记。
+    // 这时直接关窗会把书留在「替换到一半」的状态，作者也不知道替换备份在哪。先问一句；
+    // 「继续等待」不放行，「仍要退出」继续走下面的未保存拦截（有脏字仍会先问保存）。
+    if (state.replaceBookRunning) {
+      const stay = await openModal({
+        title: '整本替换还没完成',
+        message:
+          '整本书正在逐章替换，现在退出会停在替换到一半的状态（已经替换的章都有替换备份，' +
+          '下次可从书架的历史里还原）。建议等它跑完再退出。',
+        buttons: [
+          { label: '继续等待（不退出）', value: 'wait', kind: 'primary' },
+          { label: '仍要退出', value: 'quit', kind: 'danger' }
+        ],
+        cancelValue: 'wait'
+      });
+      if (!stay || stay.action !== 'quit') {
+        api.closeReady(false);
+        return;
+      }
+    }
     if (state.modal) {
       api.closeReady(false);
       return;

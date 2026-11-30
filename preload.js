@@ -234,6 +234,8 @@ const api = {
   onConfigChanged: (cb) => on('config:changed', cb),
   onImportProgress: (cb) => on('import:progress', cb),
   onFormatProgress: (cb) => on('format:progress', cb),
+  // A3-REPLACE-02：整本替换的逐章进度（与 format:progress 同形状：{ done, total, index, name }）
+  onReplaceProgress: (cb) => on('replace:progress', cb),
   // 全局快捷键 / 界面按钮触发捕获：主进程已读好剪贴板纯文本，渲染层只负责弹确认面板
   onCaptureTriggered: (cb) => on('capture:triggered', cb),
   // b8：后台监听发现「新复制的一段文字」——只带字数（派生信息），不带正文；渲染层只弹轻提示

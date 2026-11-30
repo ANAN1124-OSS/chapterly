@@ -2364,12 +2364,16 @@ async function searchBook(bookPath, options = {}) {
 
 // 全书替换：逐章字面量替换并写盘；写之前把原文件备份到书内 _trash/替换备份-时间戳/。
 // 这是作者显式点「全部替换」才发生的动作，和「打字不自动保存」不冲突。
-async function replaceInBook(bookPath, options = {}) {
+// A3-REPLACE-02（低）：第三参 onProgress 与 formatBook 同口径 —— 写入阶段按书目顺序逐章上报
+// { done, total, index, name }，done 从 1 连续走到 total（没命中的章也算处理过，进度条不会停在
+// 半路）；回调抛错不影响替换本身。
+async function replaceInBook(bookPath, options = {}, onProgress) {
   const query = String(options.query == null ? '' : options.query);
   const replacement = String(options.replacement == null ? '' : options.replacement);
   const caseSensitive = Boolean(options.caseSensitive);
   if (!query.trim()) throw new StorageError('EMPTY_QUERY', '查找内容不能为空');
   const meta = await readBookMeta(bookPath);
+  const total = meta.chapters.length;
   // 备份目录名带时间戳（精确到秒），同一秒内连做两次整本替换会撞名：老实现直接复用同名目录，
   // 第二次的「替换前原文」会盖掉第一次的，还原时就变成「两次替换的混合状态」——那在书里从未存在过。
   // 所以和「整理备份 / 还原前备份」一样走 uniqueTrashDir，撞名自动加 -2、-3（没撞名时名字和以前完全一样）。
@@ -2395,6 +2399,13 @@ async function replaceInBook(bookPath, options = {}) {
         for (let offset = 0; offset < loadedTexts.length; offset += 1) {
           const chapter = meta.chapters[start + offset];
           const loaded = loadedTexts[offset];
+          // A3-REPLACE-02：写盘阶段逐章上报（与 formatBook 同口径，放在「有没有命中」之前 ——
+          // 整本替换对每章都做过读 / 比对，进度要连续，否则千章书会看着停在半路）。
+          if (typeof onProgress === 'function') {
+            try {
+              onProgress({ done: start + offset + 1, total, index: start + offset, name: chapter.name || '' });
+            } catch { /* 进度回调出错不影响替换 */ }
+          }
           if (!loaded) continue;
           const res = findLib.replaceAllLiteral(loaded.text, query, replacement, { caseSensitive });
           if (!res.count) continue;

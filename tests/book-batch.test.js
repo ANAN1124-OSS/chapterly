@@ -105,6 +105,26 @@ test('全书替换：跨批全量替换、备份是替换前原文、字数缓�
   assert.equal(backupFiles.length, HIT_INDEXES.length, '没改动的章不进备份');
 });
 
+// A3-REPLACE-02（低）：整本替换逐章读 + 备份 + 写盘，千章书要几十秒到几分钟，以前连进度回调都没有
+//（book:format 有，替换没有）。与 formatBook 同口径补第三参 onProgress：写入阶段按书目顺序逐章上报，
+// done 从 1 连续走到 total（没命中的章也算处理过，进度条不会停在半路）；回调抛错不影响替换本体。
+test('A3-REPLACE-02：整本替换逐章上报进度，done 从 1 连续走到 total（回调抛错不影响替换）', async () => {
+  const hits = new Set(HIT_INDEXES);
+  const { bookPath, meta } = await makeBook((index) => (hits.has(index) ? hitText(index) : missText()));
+  const seen = [];
+  const res = await storage.replaceInBook(bookPath, { query: '阿明', replacement: '小明' }, (progress) => {
+    seen.push(progress);
+    if (progress.done === 2) throw new Error('进度回调故意抛错');
+  });
+  assert.equal(seen.length, meta.chapters.length, '每章一次进度（没命中的章也算处理过）');
+  assert.deepEqual(seen.map((item) => item.done), meta.chapters.map((_, index) => index + 1), 'done 从 1 连续走到 total');
+  assert.ok(seen.every((item) => item.total === meta.chapters.length), 'total 恒定 = 章数');
+  assert.ok(seen.every((item) => typeof item.index === 'number' && typeof item.name === 'string'), '带 index / name');
+  assert.equal(seen[0].index, 0);
+  assert.equal(res.chaptersChanged, HIT_INDEXES.length, '回调抛错不许把替换弄失败');
+  assert.equal(res.occurrences, HIT_INDEXES.length * 2);
+});
+
 // A3-REPLACE-01（第三轮审计·中）：整本替换以前没有输出规模闸 —— 查找词 1–2 字、替换词上千字时，
 // 一章命中几千处就能写出超过单章保存上限（再保存永远 TEXT_TOO_LARGE）甚至超过 30M 读取上限
 // （直接打不开）的章节，回包还报成功。结果超过保存上限的章必须一个字节都不动、如实计数，

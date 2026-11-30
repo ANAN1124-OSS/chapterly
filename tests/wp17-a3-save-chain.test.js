@@ -707,6 +707,35 @@ test('A3-A / B6：关窗三选——模态框打开先放行 false；保存失�
   assert.deepEqual(back.counts.closeReady, [false]);
 });
 
+// A3-REPLACE-02（低）：整本替换在途时主进程正在逐章写盘，撤销条还没登记（要等回执）。这时直接关窗
+// 等于把半替换的书留在磁盘上、作者还不知道有替换备份可用。关窗流程要先问一句；选「继续等待」
+// 不放行（窗口留着看进度），选「仍要退出」才放行。
+test('A3-REPLACE-02：整本替换在途时关窗先确认，「继续等待」不放行 / 「仍要退出」才放行', async () => {
+  const waiting = makeHost({ modalAction: 'wait' });
+  waiting.state.dirty = false;
+  waiting.state.replaceBookRunning = true;
+  await waiting.ui.handleCloseRequest();
+  assert.equal(waiting.counts.modal.length, 1, '在途关窗必须问一句');
+  assert.match(waiting.counts.modal[0].title, /整本替换/);
+  assert.match(waiting.counts.modal[0].message, /替换备份|还没完成/);
+  assert.deepEqual(waiting.counts.closeReady, [false], '选继续等待 → 拒绝关窗');
+
+  const quit = makeHost({ modalAction: 'quit' });
+  quit.state.dirty = false;
+  quit.state.replaceBookRunning = true;
+  await quit.ui.handleCloseRequest();
+  assert.equal(quit.counts.modal.length, 1);
+  assert.deepEqual(quit.counts.closeReady, [true], '作者明确要退出才放行');
+
+  // 不在替换中时行为不变：干净书直接放行，不多问
+  const clean = makeHost();
+  clean.state.dirty = false;
+  clean.state.replaceBookRunning = false;
+  await clean.ui.handleCloseRequest();
+  assert.equal(clean.counts.modal.length, 0, '没有长操作时不许弹这个确认');
+  assert.deepEqual(clean.counts.closeReady, [true]);
+});
+
 test('A3-A / B7：只读态 / 遮罩——开书在途与载章在途都锁编辑区，遮罩解除恢复原文案', () => {
   const rt = makeHost({ openingBook: true });
   rt.ui.applyEditorEditable();

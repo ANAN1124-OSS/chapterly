@@ -73,6 +73,47 @@
     }
     // WP-15（C36）：查找回执的世代令牌——连按回车只有最后一次算数，旧响应不许覆盖新结果。
     const findSeq = staleGuard.createSeq();
+    // A3-REPLACE-02（低）：整本替换的长操作锁 + 进度条（与 book:format 对称）。
+    // 编排器只注入编辑区锁的 begin / end / locked；进度元素由本模块自己建、自己收（右下角提示位），
+    // 宿主没给长操作锁时（旧宿主 / 单测）整条进度条都不出现，替换本身不受影响。
+    const longOp = host.longOp && typeof host.longOp === 'object' ? host.longOp : null;
+    const replaceLockBegin = longOp && typeof longOp.begin === 'function' ? longOp.begin : () => {};
+    const replaceLockEnd = longOp && typeof longOp.end === 'function' ? longOp.end : () => {};
+    const replaceLocked = longOp && typeof longOp.locked === 'function' ? longOp.locked : () => false;
+    let replaceProgressEl = null;
+    function replaceProgressContainer() {
+      if (!longOp) return null;
+      const area = $('toast-area');
+      return area && typeof area.appendChild === 'function' ? area : null;
+    }
+    function showReplaceProgress(text) {
+      if (!replaceProgressContainer()) return;
+      if (!replaceProgressEl) {
+        if (typeof document === 'undefined' || !document || typeof document.createElement !== 'function') return;
+        replaceProgressEl = document.createElement('div');
+        replaceProgressEl.className = 'toast';
+        replaceProgressContainer().appendChild(replaceProgressEl);
+      }
+      replaceProgressEl.textContent = text;
+    }
+    function hideReplaceProgress() {
+      if (replaceProgressEl && replaceProgressEl.parentNode) replaceProgressEl.remove();
+      replaceProgressEl = null;
+    }
+    // 监听只注册一次（preload 的 on() 没有退订）；在途标记不置位时收到的进度一律忽略，
+    // 别的窗口 / 迟到的回包不会在查找面板外乱刷进度条。
+    let replaceProgressBound = false;
+    function bindReplaceProgressOnce() {
+      if (replaceProgressBound) return;
+      replaceProgressBound = true;
+      if (!api || typeof api.onReplaceProgress !== 'function') return;
+      api.onReplaceProgress((progress) => {
+        if (!state.replaceBookRunning || !progress || !progress.total) return;
+        const total = Number(progress.total) || 0;
+        const done = Math.max(0, Math.min(Number(progress.done) || 0, total));
+        showReplaceProgress(`正在整本替换：${done}/${total} 章（编辑区已暂锁）`);
+      });
+    }
     if (typeof find !== 'object') throw new TypeError('createFindUi 的 host.find 必须是对象');
     for (const key of ['findLogic', 'editorEl', 'syncEditorOverlay', 'scrollCaretIntoView', 'onEditorInput']) {
       if (find[key] === undefined || find[key] === null) throw new TypeError('createFindUi 的 host.find 缺少 ' + key);
@@ -738,6 +779,13 @@
       return;
     }
 
+    // A3-REPLACE-02：整本整理 / 还原备份在途时编辑区已经锁着，两边都在读完整本书、都在用右下角
+    // 进度位，同时跑会互相踩进度与撤销条 —— 与 format 的 longOpLocked() 同口径，直接拒绝。
+    if (replaceLocked()) {
+      toast('另一个长操作正在进行，请等它结束再整本替换', 'warn');
+      return;
+    }
+
     // 整本替换：先处理未保存修改，再确认，替换前由主进程备份原章节
     if (state.dirty) {
       const action = await askUnsaved({
@@ -776,11 +824,25 @@
       // 备份到 _trash/替换备份-*），10 秒内可撤销（撤销 = 用这份替换备份还原）。
       // 未保存拦截仍在前一步：整本替换会直接写盘。
       closeFindPanel();
-      const result = await call(api.replaceBook, bookPath, {
-        query: options.query,
-        replacement: options.replacement,
-        caseSensitive: options.caseSensitive
-      });
+      // A3-REPLACE-02（低）：整本替换会逐章写盘、持续几十秒到几分钟。与 book:format 对称：
+      // 在途期间锁编辑区（只读 + aria-busy）、显示逐章进度，回执到达后才报结果。
+      bindReplaceProgressOnce();
+      state.replaceBookRunning = true;
+      replaceLockBegin();
+      showReplaceProgress(`正在整本替换整本书…（共 ${preview.totalMatches} 处命中，编辑区暂锁）`);
+      let result;
+      try {
+        result = await call(api.replaceBook, bookPath, {
+          query: options.query,
+          replacement: options.replacement,
+          caseSensitive: options.caseSensitive
+        });
+      } finally {
+        // 回执（成功或失败）都解锁；失败时下面的 catch 还要 reloadAfterPartialFailure。
+        state.replaceBookRunning = false;
+        hideReplaceProgress();
+        replaceLockEnd();
+      }
       // C4（v1.8.0 WP-05）：有章被单章上限截断时，回执 / 撤销条都要写清「只替换了前 N 处」，
       // 不能报成整本替换完成。
       const backupName = result.backupDir ? String(result.backupDir).split(/[\\/]/).pop() : '';

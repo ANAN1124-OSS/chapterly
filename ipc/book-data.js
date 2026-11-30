@@ -80,7 +80,11 @@ function registerBookDataIpc(host) {
   }, READ_ONLY);
   handleBook('book:replace', async (bookPath, options) => {
     try {
-      return await storage.replaceInBook(bookPath, ipcLimits.sanitizeReplaceOptions(options));
+      // A3-REPLACE-02（低）：与 book:format 对称 —— 千章书整本替换要几十秒到几分钟，
+      // 逐章进度照 format:progress 的口径转发给渲染层（进度条 + 编辑区长操作锁由渲染层负责）。
+      return await storage.replaceInBook(bookPath, ipcLimits.sanitizeReplaceOptions(options), (progress) => {
+        sendToFlow('replace:progress', progress);
+      });
     } finally {
       // T-08：整本替换逐章重写 txt，成功后标脏索引（否则 60 秒内搜索仍拿旧位图）。
       // A2-REPLACE-01（低）：中途失败时前面几章已经改好，旧实现把标脏挂在成功回包之后 —— 半截失败

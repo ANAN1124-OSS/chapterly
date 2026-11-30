@@ -512,6 +512,8 @@
     jumpToken: 0, // 丢弃过期的异步匹配结果
     jumpTimer: null, // 输入防抖
     formatBookRunning: false, // 「一键整理本书」进行中（防重复触发）
+    // A3-REPLACE-02：整本替换进行中（长操作锁 + 进度条 + 关窗确认都读它；由 find-ui 置位 / 复位）
+    replaceBookRunning: false,
     // 查找会话（v0.8-11，提案 N11）：当前章的「上一处 / 下一处 + 结果持续高亮」。
     // 只记在内存里：不写配置、不写书库；改正文 / 切章 / 换书 / 离开写作页就结束。
     find: {
@@ -1628,6 +1630,8 @@
     longOpLogic,
     staleGuard,
     imeGuard,
+    // A3-REPLACE-02：整本替换与「一键整理本书」对称——在途锁编辑区、逐章进度条长在模块里。
+    longOp: { begin: beginLongOpLock, end: endLongOpLock, locked: longOpLocked },
     // RPAN-A-02：查找面板的弹层遮挡检查走同一份注册表（17 层），不再自己维护互斥清单。
     backdropRegistry,
     find: { findLogic, editorEl, syncEditorOverlay, scrollCaretIntoView, onEditorInput },
