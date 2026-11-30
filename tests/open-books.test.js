@@ -363,10 +363,35 @@ test('KNOWN-SINGLE：第二个实例的处置（有窗口聚焦 / 启动建窗�
   const block = main.slice(at, at + 1400);
   assert.match(block, /openBooksLib\.secondInstanceAction\(\{/, 'second-instance 要走唯一判据');
   assert.match(block, /startupPending: startupWindowPending/, '判据要读启动建窗在途标记');
-  assert.match(main, /let startupWindowPending = false;/, '要声明启动建窗标记');
   assert.match(
     main,
-    /startupWindowPending = true;[\s\S]{0,120}?await createWindow\(\{ runAutomationFlow: true \}\)/,
-    '建窗前把标记置位'
+    /let startupWindowPending = true;/,
+    '拿到单实例锁起到第一扇窗建好之前都在途（第二实例可能早于 whenReady 回调）'
+  );
+  // A3-MAIN-01（第三轮审计·中）：置位必须覆盖 whenReady 整段启动清理 —— getConfig / 崩溃草稿会话 /
+  // userData 孤儿回收 / 导出目录回收（≤2s）/ 导入暂存回收（≤2s）期间 windowSessions 还是空的，
+  // 第二次双击会判 create 再开一扇窗。旧断言只钉「createWindow 前 120 字符」，恰好漏掉这一段
+  // （置位点贴着 createWindow 放），会静默复发 —— 现在钉「whenReady 回调第一行」+ 建窗后复位。
+  assert.match(
+    main,
+    /app\.whenReady\(\)\.then\(async \(\) => \{\s*\n\s*startupWindowPending = true;/,
+    'whenReady 回调第一行就置位（覆盖后面整段启动清理）'
+  );
+  assert.match(
+    main,
+    /startupWindowPending = true;[\s\S]{0,8000}?await createWindow\(\{ runAutomationFlow: true \}\)/,
+    '建窗前全程保持在途标记'
+  );
+  assert.match(
+    main,
+    /await createWindow\(\{ runAutomationFlow: true \}\);\s*\n\s*startupWindowPending = false;/,
+    '启动建窗成功后复位'
+  );
+  assert.match(main, /startupWindowPending = false;[\s\S]{0,300}?app\.exit\(1\)/, '建窗失败先复位再退出');
+  // second-instance 自己建的那扇窗同样在途：共用同一个标记，建窗期间再来的实例不许再开一扇。
+  assert.match(
+    main,
+    /action === 'create'\) \{[\s\S]{0,300}?startupWindowPending = true;[\s\S]{0,300}?createWindow\(\{ runAutomationFlow: false \}\)/,
+    'second-instance 建窗共用在途标记'
   );
 });

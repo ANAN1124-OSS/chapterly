@@ -3143,7 +3143,10 @@ async function runAutomation() {
 // ---------- 应用生命周期 ----------
 // KNOWN-SINGLE（2026-11-26 复核）：启动链建窗是否在途（app ready 之后、第一扇窗创建完成之前）。
 // second-instance 早到时要据此忽略，而不是再开一扇窗口。
-let startupWindowPending = false;
+// A3-MAIN-01（第三轮审计·中）：初值 true —— 进程从拿到单实例锁起就处在「启动建窗在途」状态，
+// 第二实例的事件可能早于 whenReady 回调被投递（那之前 windowSessions 也是空的）。第一扇窗建好
+// （或建窗失败 app.exit）才复位成 false，见 whenReady 链。
+let startupWindowPending = true;
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -3182,14 +3185,26 @@ if (!gotLock) {
     if (action === 'focus') {
       focusSession(session);
     } else if (action === 'create') {
-      createWindow({ runAutomationFlow: false }).catch((err) => {
-        // C6（审计 E14）：同样走统一日志（脱敏），不打原始堆栈
-        logError('window-create', err);
-      });
+      // A3-MAIN-01：这扇窗同样在建窗途中 —— 与启动链共用同一个在途标记，建窗期间再来的第二个
+      // 实例不许再开一扇。成功 / 失败都复位（失败只记日志，不影响已有窗口）。
+      startupWindowPending = true;
+      createWindow({ runAutomationFlow: false })
+        .catch((err) => {
+          // C6（审计 E14）：同样走统一日志（脱敏），不打原始堆栈
+          logError('window-create', err);
+        })
+        .finally(() => {
+          startupWindowPending = false;
+        });
     }
   });
 
   app.whenReady().then(async () => {
+    startupWindowPending = true;
+    // A3-MAIN-01（第三轮审计·中）：置位必须放在启动链**第一个 await 之前**。getConfig / 崩溃草稿
+    // 会话 / userData 孤儿回收 / 导出目录回收（≤2s）/ 导入暂存回收（≤2s）任一被断开的网络盘拖慢时，
+    // windowSessions 还是空的；置位贴着 createWindow 放（旧实现）会让这段窗口里的第二次双击被判成
+    // create，一次启动开成两扇窗（互相覆盖同一条 windowBounds）。失败路径见下面的 catch 复位。
     setupCloseIpc();
     registerIpc();
     // 默认 session 在第一次建窗时才真正被用到，这里先加固一次（session-created 还会兜一次）
