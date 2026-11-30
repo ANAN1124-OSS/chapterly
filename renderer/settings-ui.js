@@ -869,7 +869,8 @@
           refreshProofreadSettingsInfo(),
           refreshLogInfo()
         ]);
-        if (seq !== settingsOpenSeq) return state.settingsScope;
+        // A3U-07：与上面 stats 那一段同口径 —— 台账回来时弹层可能已经被取消关掉，旧链不许再写隐藏 DOM。
+        if (seq !== settingsOpenSeq || !settingsOpen) return state.settingsScope;
       }
       // 检查更新：只显示当前版本和上次检查结果（不自动联网；点按钮才检查）
       if (state.settingsScope === 'global') renderUpdateSettings();
