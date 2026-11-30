@@ -7,7 +7,8 @@
 //   绝不写书库 / 书目.json / 章节 txt / config.json。
 // - **只用于崩溃恢复，不是自动保存**：草稿只在异常退出（或渲染进程崩溃重载）后提示一次；
 //   恢复后正文只进编辑区、仍是未保存状态（Ctrl+S 才写盘）。干净退出清掉标记与草稿；唯一例外是
-//   作者在恢复提示里选过「先留着，下次再恢复」的那份（CRASH-03：元数据带 keep 标记，跨干净退出保留）。
+//   作者在恢复提示里选过「先留着，下次再恢复」的那份（CRASH-03：元数据带 keep 标记，跨干净退出保留；
+//   A3-CRASH-01：同一草稿位的后续周期草稿 / 保存回执也不许覆盖或删掉它）。
 // - 任何 IO 失败（ENOSPC / EPERM / 被占用 / 坏 JSON）都只回错误码，不抛错、不影响正文保存。
 //
 // 文件布局（只认自己命名的文件，作者手动放进目录的东西一个都不碰）：
@@ -283,7 +284,9 @@ function createCrashDraftStore(baseDir, options = {}) {
   // #11：缓存里多记一项 claimsBody —— v2 元数据带 body 字段指向 .txt（正文在用）；v1 把正文写在
   // JSON 里，同名 .txt 是「升级写了一半」的残留。sweepOrphanBodies 只按缓存判断，不再为清理读一遍
   // 元数据（否则每次写草稿都会把全部元数据读回，CGRD-01 的写放大又回来了）。
-  const metaCache = new Map(); // draftId -> { at, claimsBody } | { invalid: true }
+  // A3-CRASH-01：再记一项 keep（作者选过「先留着」）—— 写路径每 30 秒都要判「这个草稿位是不是
+  // 被保留草稿占着」，不能每次都重读元数据；缓存由 scan / markKeep / releaseKeep / writeDraft 维护。
+  const metaCache = new Map(); // draftId -> { at, claimsBody, keep } | { invalid: true }
   // A2-CRASH-01（2026-11-26 审计）：被尺寸闸门挡下的元数据条数（info() 上报）。
   // 旧闸门 1MB 假设「元数据一定很小」，但 v1 把整篇正文写在 JSON.text 里（5M 字上限），
   // 大草稿的元数据可以到 15MB 以上 —— 它们既列不出来，又会被 prune 当过期删掉。
@@ -399,7 +402,7 @@ function createCrashDraftStore(baseDir, options = {}) {
         const entry = storedEntryFrom(raw, draftId, maxTextChars);
         if (entry) {
           entries.push(entry);
-          metaCache.set(draftId, { at: entry.at, claimsBody: claimsBodyOf(raw) });
+          metaCache.set(draftId, { at: entry.at, claimsBody: claimsBodyOf(raw), keep: entry.keep === true });
         } else {
           // 形状稳定地不合法（不是读到一半）：记成 invalid，后续 prune 不必再读它，也不删它。
           metaCache.set(draftId, { invalid: true, claimsBody: false });
@@ -438,7 +441,9 @@ function createCrashDraftStore(baseDir, options = {}) {
           }
           const raw = JSON.parse(await io.readFile(file, 'utf8'));
           const entry = storedEntryFrom(raw, draftId, maxTextChars);
-          meta = entry ? { at: entry.at, claimsBody: claimsBodyOf(raw) } : { invalid: true, claimsBody: false };
+          meta = entry
+            ? { at: entry.at, claimsBody: claimsBodyOf(raw), keep: entry.keep === true }
+            : { invalid: true, claimsBody: false };
         } catch {
           continue;
         }
@@ -454,26 +459,56 @@ function createCrashDraftStore(baseDir, options = {}) {
     return out;
   }
 
+  // A3-CRASH-01：读元数据的保留标记（keep=true = 作者在恢复提示里选过「先留着，下次再恢复」）。
+  // 优先查元数据缓存（本进程的写入 / 标记 / 扫描都会维护它）；缓存没有这份草稿时先 stat 再读：
+  // 新草稿位（绝大多数周期写入）回 ENOENT，不必为一分不存在的元数据读一次盘（CGRD-01 的写放大）。
+  // 读不到 / 坏 JSON 都回 false（不猜：没有可读元数据的草稿照旧走原逻辑，坏文件一律不删的口径不变）。
+  async function readKeepFlag(draftId) {
+    const cached = metaCache.get(draftId);
+    if (cached && cached.invalid !== true) return cached.keep === true;
+    if (cached && cached.invalid === true) return false;
+    const file = draftPath(draftId);
+    try {
+      const stat = await io.stat(file);
+      if (!stat || (typeof stat.isFile === 'function' && !stat.isFile())) return false;
+      // 超过 32MB 的元数据不读进内存（与 scan / metaEntries 同一口径）；这种草稿本来就列不出来，
+      // 旧行为下写入会直接覆盖它，这里不额外改变。
+      if (Number.isFinite(Number(stat.size)) && Number(stat.size) > MAX_STORED_BYTES) return false;
+    } catch {
+      return false;
+    }
+    try {
+      const raw = JSON.parse(await io.readFile(file, 'utf8'));
+      return Boolean(raw && typeof raw === 'object' && raw.keep === true);
+    } catch {
+      return false;
+    }
+  }
+
   // 删一份草稿：元数据 + 正文一起删（哪一份删不掉都不抛；以元数据是否删掉作为 removed 判定）。
   // CRASH-04：与同一份草稿的写入 / 保留标记串行（见 draftQueues）——写盘两次原子写之间的中间态
   // 不会被删除方看见，删除也不会被正在落地的正文覆盖。顺序仍是「先元数据、后正文」。
+  // A3-CRASH-01：拆出「已持锁」版本 —— removeFor 要在同一把锁里「读 keep → 再决定删不删」，
+  // 否则 markKeep 插在读取与删除之间时，刚写的保留标记会被随后的删除静默抹掉。
+  async function unlinkDraftLocked(draftId) {
+    metaCache.delete(draftId);
+    let removed = false;
+    try {
+      await io.unlink(draftPath(draftId));
+      removed = true;
+    } catch {
+      removed = false;
+    }
+    try {
+      await io.unlink(draftBodyPath(draftId));
+    } catch {
+      /* 正文已经不在了 / 删不掉：下一次 prune 的孤儿清理会再试 */
+    }
+    return removed;
+  }
+
   async function unlinkDraft(draftId) {
-    return withDraftLock(draftId, async () => {
-      metaCache.delete(draftId);
-      let removed = false;
-      try {
-        await io.unlink(draftPath(draftId));
-        removed = true;
-      } catch {
-        removed = false;
-      }
-      try {
-        await io.unlink(draftBodyPath(draftId));
-      } catch {
-        /* 正文已经不在了 / 删不掉：下一次 prune 的孤儿清理会再试 */
-      }
-      return removed;
-    });
+    return withDraftLock(draftId, () => unlinkDraftLocked(draftId));
   }
 
   // P2：删元数据失败时留下的「孤儿正文」清理。只删**同 id 的元数据文件都不存在**的 .txt ——
@@ -666,6 +701,17 @@ function createCrashDraftStore(baseDir, options = {}) {
       // CRASH-04：这两步在 per-draft 队列里一次做完 —— 中间的「元数据还没写」不会再被删除方看见
       //（否则删除删空一次、放行后草稿就「复活」了）。
       const failure = await withDraftLock(draftId, async () => {
+        // A3-CRASH-01：作者选过「先留着，下次再恢复」的草稿位不许被同一章的后续周期草稿覆盖 ——
+        // keep 以前只被 endSession 消费，这里会把那段唯一的未保存正文换成本次编辑区正文，旧副本
+        // 既不在书库、也没被恢复过，静默消失。拒绝这次写入，把「先处理保留草稿」交给上层提示；
+        // 作者恢复（consumed 分支 releaseKeep）或丢弃后，这一章才重新有崩溃草稿兜底。
+        if (await readKeepFlag(draftId)) {
+          return {
+            ok: false,
+            code: 'DRAFT_KEPT',
+            message: '这一章有一份「先留着」的草稿，先恢复或丢弃它，这一章才会继续写崩溃草稿'
+          };
+        }
         try {
           await writeAtomic(draftBodyPath(draftId), entry.text);
         } catch (err) {
@@ -708,7 +754,8 @@ function createCrashDraftStore(baseDir, options = {}) {
           return { ok: false, code: (err && err.code) || 'DRAFT_WRITE_FAILED', message: safeMessage(err) };
         }
         // CGRD-01：写入前先登记元数据，prune 只需 readdir + 缓存，不再把所有草稿正文读回解析。
-        metaCache.set(draftId, { at: entry.at, claimsBody: true });
+        // A3-CRASH-01：新写入的元数据不带 keep —— 缓存同步记 keep:false，下一次写同一草稿位不用读盘。
+        metaCache.set(draftId, { at: entry.at, claimsBody: true, keep: false });
         return null;
       });
       if (failure) return failure;
@@ -811,15 +858,20 @@ function createCrashDraftStore(baseDir, options = {}) {
         }
         const entry = storedEntryFrom(raw, id, maxTextChars);
         if (!entry) return { ok: false, code: 'DRAFT_MISSING', message: '草稿内容不完整（已跳过）', kept: 0 };
-        if (entry.keep === true) return { ok: true, kept: 1 };
+        if (entry.keep === true) {
+          // 已经标记过：顺手修一下缓存（keep 不在 metaCache 的历史条目里时也能自愈）。
+          metaCache.set(id, { at: entry.at, claimsBody: claimsBodyOf(raw), keep: true });
+          return { ok: true, kept: 1 };
+        }
         raw.keep = true;
         try {
           await writeJsonAtomic(draftPath(id), raw);
         } catch (err) {
           return { ok: false, code: (err && err.code) || 'DRAFT_WRITE_FAILED', message: safeMessage(err), kept: 0 };
         }
-        // 缓存只记 at / claimsBody（prune / 孤儿清理用）；保留标记只被 endSession 的全量 scan 读取。
-        metaCache.set(id, { at: entry.at, claimsBody: claimsBodyOf(raw) });
+        // 缓存只记 at / claimsBody（prune / 孤儿清理用）；A3-CRASH-01 起再记 keep（写路径不再重读
+        // 元数据就能判断「这一章被保留草稿占着」）。
+        metaCache.set(id, { at: entry.at, claimsBody: claimsBodyOf(raw), keep: true });
         return { ok: true, kept: 1 };
       });
     },
@@ -829,7 +881,42 @@ function createCrashDraftStore(baseDir, options = {}) {
       if (typeof target.bookPath !== 'string' || !target.bookPath.trim()) return { ok: true, removed: 0 };
       if (typeof target.chapterId !== 'string' || !target.chapterId.trim()) return { ok: true, removed: 0 };
       const draftId = draftIdFor(target.bookPath, target.chapterId);
-      return { ok: true, removed: (await unlinkDraft(draftId)) ? 1 : 0 };
+      // A3-CRASH-01：保存回执（渲染层 noteSaved）走这个出口按「书 + 章」删。keep=true 是作者明确
+      // 要求跨退出保留的那份，保存了别的修改不等于处理了它 —— 保留，等作者自己恢复 / 丢弃。
+      // 读 keep 与删除在同一把锁里（markKeep / writeDraft 排队），刚写的标记不会被这次删除抹掉。
+      return withDraftLock(draftId, async () => {
+        if (await readKeepFlag(draftId)) return { ok: true, removed: 0, kept: 1 };
+        return { ok: true, removed: (await unlinkDraftLocked(draftId)) ? 1 : 0 };
+      });
+    },
+
+    // A3-CRASH-01：作者在恢复提示里点了「恢复这份草稿」= 这份保留草稿已经交给编辑区处理，不再
+    // 需要跨退出保护（保存链会删它，未保存退出由关窗保护挡住）。清掉 keep 让同一章的周期草稿 /
+    // 保存回执重新走正常路径 —— 否则作者恢复后继续写作，这一章永远写不进草稿位，崩溃就只剩编辑区
+    // 一份。只改元数据标记、不碰正文；幂等，已经没标记 / 文件不在都回 released:0。
+    async releaseKeep(draftId) {
+      const id = parseDraftFileName(`${FILE_PREFIX}${draftId}.json`);
+      if (!id || id !== String(draftId == null ? '' : draftId)) return { ok: true, released: 0 };
+      return withDraftLock(id, async () => {
+        let raw;
+        try {
+          raw = JSON.parse(await io.readFile(draftPath(id), 'utf8'));
+        } catch {
+          return { ok: true, released: 0 };
+        }
+        const entry = storedEntryFrom(raw, id, maxTextChars);
+        if (!entry || entry.keep !== true) return { ok: true, released: 0 };
+        raw.keep = false;
+        try {
+          await writeJsonAtomic(draftPath(id), raw);
+        } catch (err) {
+          return { ok: false, code: (err && err.code) || 'DRAFT_WRITE_FAILED', message: safeMessage(err), released: 0 };
+        }
+        // 元数据内容变了但 at / 正文引用没变：缓存里的 { at, claimsBody } 仍然正确；keep 记成 false，
+        // 同一章的周期草稿 / 保存回执立刻恢复正常（不用等下一次 scan）。
+        metaCache.set(id, { at: entry.at, claimsBody: claimsBodyOf(raw), keep: false });
+        return { ok: true, released: 1 };
+      });
     },
 
     async removeAll() {

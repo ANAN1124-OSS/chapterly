@@ -2543,6 +2543,15 @@ function registerIpc() {
       // 旧M4（一轮）：consumed = 「已经交给某扇窗口的编辑区」——只标记、不删文件。
       if (target.consumed === true) {
         crashConsumed.set(target.draftId, windowId);
+        // A3-CRASH-01：恢复进编辑区 = 这份「先留着」的草稿已经交给作者处理。清掉保留标记，
+        // 否则同章的周期草稿（writeDraft 尊重 keep）与保存回执（removeFor 尊重 keep）会一直
+        // 被它挡住 —— 恢复后继续写作就没有崩溃兜底了。清标记失败不影响这次恢复（草稿仍在，
+        // 最多下次启动再多提示一次）。
+        try {
+          await store.releaseKeep(target.draftId);
+        } catch {
+          /* 保留标记清不掉：草稿仍在，下次启动最多再提示一次 */
+        }
         return { ok: true, consumed: true, removed: 0 };
       }
       const result = await store.removeDraft(target.draftId);

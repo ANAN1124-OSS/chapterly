@@ -1055,3 +1055,60 @@ test('#11：v1 旁残留的正文与 writeAtomic 的 .tmp- 临时文件按宽限
   );
 });
 
+// A3-CRASH-01（第三轮审计·高）：作者在恢复提示里选「先留着，下次再恢复」= 明确要求保留这份草稿。
+// CRASH-03 只让 endSession 认 keep，另外两个出口照样能把唯一副本清掉：
+//   ① 同一章继续写作 → 30s 周期草稿 writeDraft 重写元数据（旧实现不带 keep）→ 正文被新内容覆盖；
+//   ② 改几个字 Ctrl+S → noteSaved 按书 + 章走 removeFor → 直接 unlink。
+// 现在两个出口都先读 keep：写入拒绝（回 DRAFT_KEPT，渲染层据此提示先处理保留草稿），删除拒绝
+// （removed:0）。作者真的恢复这份草稿后（主进程 consumed 分支调 releaseKeep）草稿位才重新可写 ——
+// 否则恢复后继续写作会永远写不进草稿位，崩溃时那段新正文只剩编辑区一份。
+test('A3-CRASH-01：keep 草稿不被同章后续写入 / 保存回执覆盖或删除，恢复后才让位', async () => {
+  const root = await newRoot();
+  const store = storeAt(root, { pid: 6006, ownerToken: 'token-keep' });
+  assert.equal((await store.beginSession()).ok, true);
+  const written = await store.writeDraft(draft({ text: '崩溃前那一段唯一副本' }), { ownerToken: 'token-keep' });
+  assert.equal(written.ok, true);
+  assert.deepEqual(await store.markKeep(written.draftId), { ok: true, kept: 1 });
+
+  // ① 继续写作：周期草稿要写同一章的新正文 —— 不许覆盖保留草稿。
+  const blocked = await store.writeDraft(
+    draft({ text: '关掉恢复提示后继续写的新正文' }),
+    { ownerToken: 'token-keep' }
+  );
+  assert.equal(blocked.ok, false, '保留草稿占着这一章：写入必须拒绝，不许静默覆盖');
+  assert.equal(blocked.code, 'DRAFT_KEPT');
+  const stillThere = await store.readDraft(written.draftId);
+  assert.equal(stillThere.ok, true);
+  assert.equal(stillThere.draft.text, '崩溃前那一段唯一副本', '被保留的正文一个字节都不许变');
+
+  // ② 保存回执（noteSaved → removeFor）：按「书 + 章」删同样要尊重 keep。
+  assert.deepEqual(
+    await store.removeFor({ bookPath: BOOK, chapterId: 'ch_001' }),
+    { ok: true, removed: 0, kept: 1 },
+    '保存别的修改不等于处理了保留草稿'
+  );
+  assert.equal((await store.readDraft(written.draftId)).ok, true);
+
+  // ③ 下次启动（新进程 / 新令牌）：仍列出、仍读得回 ——「下次再恢复」的承诺成立。
+  const next = storeAt(root, { pid: 7007, ownerToken: 'token-next' });
+  const began = await next.beginSession();
+  assert.equal(began.abnormal, true, '上次没走完退出流程（模拟崩溃）');
+  assert.equal(began.drafts.some((entry) => entry.draftId === written.draftId), true, '下次启动仍提示这份保留草稿');
+  const readBack = await next.readDraft(written.draftId);
+  assert.equal(readBack.ok, true);
+  assert.equal(readBack.draft.text, '崩溃前那一段唯一副本');
+
+  // ④ 作者恢复这份草稿（consumed 分支 releaseKeep）后草稿位让位：新周期草稿 / 保存回执恢复正常。
+  assert.deepEqual(await next.releaseKeep(written.draftId), { ok: true, released: 1 });
+  assert.deepEqual(await next.releaseKeep(written.draftId), { ok: true, released: 0 }, '重复清标记是幂等空操作');
+  const rewritten = await next.writeDraft(draft({ text: '恢复后又写的新正文' }), { ownerToken: 'token-next' });
+  assert.equal(rewritten.ok, true, '恢复之后这一章重新有崩溃草稿兜底');
+  assert.equal(rewritten.draftId, written.draftId, '仍是同一个草稿位（书 + 章）');
+  assert.deepEqual(
+    await next.removeFor({ bookPath: BOOK, chapterId: 'ch_001' }),
+    { ok: true, removed: 1 },
+    '恢复后保存回执照常删'
+  );
+  assert.equal((await next.readDraft(written.draftId)).ok, false);
+});
+

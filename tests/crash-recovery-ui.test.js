@@ -238,6 +238,37 @@ test('RPAN-B01：换了一章但正文恰好相同 → 必须写新草稿（身�
   assert.equal(calls.save[1].chapterId, 'ch_002');
 });
 
+// A3-CRASH-01：主进程拒绝覆盖作者选过「先留着」的草稿位（DRAFT_KEPT）——这一章的崩溃兜底暂时
+// 不生效。这是唯一一条「写不进草稿」但必须让作者知道的失败（周期写入会一直重试）；同一书 + 章
+// 只提示一次，不许每 30 秒弹一遍。回包用真实 IPC 形状：软错误包在 { ok:true, data } 里。
+test('A3-CRASH-01：保留草稿挡住草稿位时快照回 DRAFT_KEPT 并只提示一次', async () => {
+  const { host, calls } = makeHost({
+    enabled: true,
+    text: '关掉恢复提示后继续写的新正文',
+    saveResult: {
+      ok: true,
+      data: { ok: false, code: 'DRAFT_KEPT', message: '这一章有一份「先留着」的草稿', saved: false }
+    }
+  });
+  const ui = crashRecoveryUi.create(host);
+  const first = await ui.snapshotNow();
+  assert.deepEqual(first, { ok: false, code: 'DRAFT_KEPT' });
+  const warns = calls.toasts.filter((toast) => toast.kind === 'warn');
+  assert.equal(warns.length, 1, '保留草稿挡住草稿位必须提示作者（否则崩溃丢新正文也不知情）');
+  assert.match(warns[0].message, /先留着/);
+  assert.match(warns[0].message, /Ctrl\+S/, '要给出「先保存」这个能立刻做的动作');
+  host.editorEl.value = '又写了一句';
+  const second = await ui.snapshotNow();
+  assert.equal(second.code, 'DRAFT_KEPT');
+  assert.equal(calls.toasts.filter((toast) => toast.kind === 'warn').length, 1, '同一书 + 章只提示一次');
+  assert.equal(calls.save.length, 2, '被拒的写入不更新「内容没变」快照，下一次周期仍会重试');
+
+  // 普通写入失败照旧静默重试（不为 DRAFT_KEPT 之外的失败弹提示）。
+  const quiet = makeHost({ enabled: true, text: '正文', saveResult: { ok: true, data: { saved: false, code: 'ENOSPC' } } });
+  assert.deepEqual(await crashRecoveryUi.create(quiet.host).snapshotNow(), { ok: false, code: 'ENOSPC' });
+  assert.equal(quiet.calls.toasts.length, 0, '其它写失败不打扰作者');
+});
+
 test('U3 恢复提示：读全文 → 载章 → 正文只进编辑区 → 只标记已恢复（旧M4：不删草稿）', async () => {
   // 同书同章：不重开书，直接载章
   const same = makeHost({ enabled: true, dirty: false, drafts: [draftMeta()], answers: ['restore'] });
@@ -650,6 +681,13 @@ test('S2 / T6 接线闸门：归属由主进程注入、crash:* 只对本窗口�
     mainSrc,
     /handle\('crash:discard-draft'[\s\S]{0,1600}?if \(target\.consumed === true\) \{\s*\n\s*crashConsumed\.set\(target\.draftId, windowId\);/,
     'consumed = 只标记「已交给某窗口的编辑区」，不删文件（旧M4）'
+  );
+  // A3-CRASH-01：恢复（consumed）后要清掉保留标记，否则恢复后同章的周期草稿永远写不进
+  // （writeDraft 尊重 keep），作者继续写作就没有崩溃兜底了。
+  assert.match(
+    mainSrc,
+    /if \(target\.consumed === true\) \{\s*\n\s*crashConsumed\.set\(target\.draftId, windowId\);[\s\S]{0,500}?store\.releaseKeep\(target\.draftId\)/,
+    '恢复（consumed）后清掉保留标记，让同章周期草稿重新可写'
   );
   // #5（待修清单）：按「书 + 章」删除的分支也要校验归属 —— 以前任何窗口都能删掉别的窗口写的草稿位。
   assert.match(
