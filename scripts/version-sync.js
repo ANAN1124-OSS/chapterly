@@ -604,6 +604,8 @@ module.exports = {
   syncChecklist,
   checkDocs,
   checkIndexHtml,
+  // A3-GATE-01 / NF-01：计数键与「实测记录读回形状」的契约由单测钉住，避免两边再各改一份。
+  COUNT_LABELS,
   // 审计修复 #26（M1 / M5 / ▲V309）：结构描述门禁（单测可对合成 README / 临时目录单独驱动）
   checkGuaranteeAnchors,
   checkE2eGroupDocs,

@@ -55,8 +55,12 @@ function read(kind) {
   }
 }
 
+// 一次性读回两项实测值。**键名与 version-sync 的 COUNT_LABELS（unitCount / e2eCount）一致**：
+// NF-01（2026-11-30 第三轮审计）前这里返回 { unit, e2e }，而消费端按 unitCount / e2eCount 取键，
+// 恒为 undefined —— 记录文件里的实测计数从未真正参与校验。改键名而不是改消费端，是因为
+// 「读取形状」是本模块的对外契约，消费端只认 COUNT_LABELS 一套键。
 function readAll() {
-  return { unit: read('unit'), e2e: read('e2e') };
+  return { unitCount: read('unit'), e2eCount: read('e2e') };
 }
 
 module.exports = { ROOT, fileFor, record, read, readAll };

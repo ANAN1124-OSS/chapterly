@@ -287,6 +287,29 @@ test('A2-GATE-02：计数锚默认读门禁实测记录（unit/e2e），不一�
   assert.deepEqual(countProblems({ recordedCounts: null }), []);
 });
 
+// A3-GATE-01 / NF-01（2026-11-30 第三轮审计）：上面那条用例把 recordedCounts 直接按
+// unitCount / e2eCount 喂进去，绕开了「脚本默认读回的形状」—— gate-counts.readAll() 当时返回
+// { unit, e2e }，而 checkDocs 按 Object.keys(COUNT_LABELS)（unitCount / e2eCount）取键，恒为
+// undefined，于是真实记录从未参与核对（文档 3727、实测 3741，--check 仍绿）。
+// 这里只钉契约：readAll() 的键必须就是 checkDocs 消费的键，且按该形状喂进去必须真的报红。
+test('A3-GATE-01 / NF-01：门禁实测记录的键名必须被 --check 真正消费', () => {
+  const gateCounts = require('../scripts/gate-counts.js');
+  const recorded = gateCounts.readAll();
+  assert.deepEqual(
+    Object.keys(recorded).sort(),
+    Object.keys(versionSync.COUNT_LABELS).sort(),
+    'gate-counts.readAll() 的键必须与 version-sync 的计数键一致（否则实测记录恒被忽略）'
+  );
+  // 用读回记录的形状（值换成必然不一致的数）驱动 checkDocs：必须真报红。
+  const probe = {};
+  for (const key of Object.keys(recorded)) probe[key] = 9999;
+  const problems = versionSync
+    .checkDocs({ readme: readmeSample(), checklist: checklistSample(), indexHtml: '', version: '1.7.2', recordedCounts: probe })
+    .join('\n');
+  assert.match(problems, /单测计数.*9999/, '按 readAll() 形状喂入的实测单测数必须参与核对');
+  assert.match(problems, /E2E 计数.*9999/, '按 readAll() 形状喂入的实测 E2E 数必须参与核对');
+});
+
 test('A2-GATE-02：门禁命令把实测计数落盘（npm test / e2e / lint-gate 扫描面 >= 500）', () => {
   assert.match(PKG.scripts.test, /scripts\/run-tests\.js/, 'npm test 要经 run-tests.js 记录实测单测数');
   assert.match(PKG.scripts.test, /tests\/\*\*/, 'npm test 仍只扫 tests/ 目录');
