@@ -124,7 +124,7 @@ test('A3-EXPORT-01：救稿落点经共享别名指向书库 → 按文件身份
   const dir = await mkTmp();
   const booksRoot = path.join(dir, '书库');
   await fs.mkdir(booksRoot, { recursive: true });
-  const rootStat = await fs.stat(booksRoot);
+  const rootStat = await fs.stat(booksRoot, { bigint: true });
   const aliasDir = path.join(dir, '别名落点');
   await fs.mkdir(aliasDir, { recursive: true });
   // 注入「别名目录 stat 回报书库根的 dev/ino」—— 同形于映射盘 / UNC 指向同一共享、realpath 归并不了。

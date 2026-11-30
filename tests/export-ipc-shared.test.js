@@ -245,7 +245,8 @@ test('A3-EXPORT-01：共享别名（realpath 认不出）经文件身份识别�
   // 别名落点：盘上是一个库外目录，但它的文件身份就是书库根（同形于 Windows 上映射盘 / UNC 指向同一共享）。
   const aliasDir = path.join(dir, '别名落点');
   await fs.mkdir(aliasDir, { recursive: true });
-  const rootStat = await fs.stat(root);
+  // A3-EXPORT-01：文件身份判定读 { bigint: true } 的 stat（64 位 ino 不丢精度），桩也照同一口径回。
+  const rootStat = await fs.stat(root, { bigint: true });
   const aliasingFs = {
     ...fs,
     stat: async (target, ...rest) => {
@@ -279,6 +280,37 @@ test('A3-EXPORT-01：共享别名（realpath 认不出）经文件身份识别�
   }
   assert.deepEqual(await fs.readFile(chapterPath), beforeChapter, '章节正文一个字节不动');
   assert.deepEqual(await fs.readdir(aliasDir), [], '别名落点目录里不许写出导出产物');
+});
+
+// A3-EXPORT-01 回归（2026-11-30 收尾复核）：Windows 的 NTFS 文件 ID 是 64 位，fs.stat 默认把
+// ino 装进 double —— 大于 2^53 的 ID 会被四舍五入，两个不同目录可能得到同一个 Number(ino)。
+// 身份闸若按 Number 比较，就会把书库外的合法落点误判成书库（全量并发跑单测时约每 4 轮复现一次，
+// 表现为 N-16 / A3-EXPORT-02 等用例随机红）。修法：身份判定改读 { bigint: true } 的 stat。
+test('A3-EXPORT-01 回归：64 位 ino 的 double 精度碰撞不得把书库外落点误判成书库', async (t) => {
+  const base = await mkTmp('cw-export-ino-');
+  let collision = null;
+  const byPlainIno = new Map();
+  for (let i = 0; i < 600 && !collision; i += 1) {
+    const dir = path.join(base, `d${i}`);
+    await fs.mkdir(dir);
+    const plain = await fs.stat(dir);
+    const big = await fs.stat(dir, { bigint: true });
+    const key = String(plain.ino);
+    const prev = byPlainIno.get(key);
+    if (prev && prev.ino !== big.ino) collision = { outside: prev.dir, library: dir };
+    else byPlainIno.set(key, { dir, ino: big.ino });
+  }
+  if (!collision) {
+    t.skip('本机文件系统没有出现 64 位 ino 的 double 精度碰撞，跳过');
+    return;
+  }
+  const bookPath = await makeBook(collision.library);
+  const target = path.join(collision.outside, '合法导出.txt');
+  const { channels } = makeHost({ targetPath: target, booksRoot: collision.library });
+  const result = await channels.get('book:export')(bookPath, null, null);
+  assert.equal(result.canceled, false, '书库外落点必须照常导出（不许被精度碰撞误拒）');
+  assert.equal(result.filePath, target);
+  assert.ok((await fs.stat(target)).size > 0, '导出产物真的写出来了');
 });
 
 // A3-EXPORT-02（第三轮审计·中）：三导出 / 整本复制的逐章读盘以前没有截止 —— 映射网络盘 / 休眠 USB

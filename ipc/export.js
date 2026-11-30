@@ -235,23 +235,31 @@ function registerExportIpc(host) {
   // stat 失败（目录还没建 / 断开的网络盘）一律放弃，保持现有判定，绝不误拦普通外部目录。
   const EXPORT_IDENTITY_MAX_HOPS = 48;
 
-  function sameFileIdentity(left, right) {
-    if (!left || !right) return false;
-    const leftDev = Number(left.dev);
-    const leftIno = Number(left.ino);
-    const rightDev = Number(right.dev);
-    const rightIno = Number(right.ino);
-    if (!Number.isFinite(leftDev) || !Number.isFinite(leftIno)) return false;
-    if (!Number.isFinite(rightDev) || !Number.isFinite(rightIno)) return false;
+  // 身份归一：优先用 { bigint: true } 的 stat —— Windows 的 NTFS 文件 ID 是 64 位，默认 stat 把它
+  // 装进 double，超过 2^53 会四舍五入；两个不同目录可能得到同一个 Number(ino)，身份闸就会把书库外
+  // 的合法落点误判成书库（全量并发跑单测时可复现的随机红）。老宿主 / 测试桩只回 number 时退回
+  // Number 口径，保持既有行为。
+  function fileIdentityKey(stat) {
+    if (!stat) return '';
+    const dev = typeof stat.dev === 'bigint' ? String(stat.dev) : Number(stat.dev);
+    const ino = typeof stat.ino === 'bigint' ? String(stat.ino) : Number(stat.ino);
+    if (typeof dev === 'number' && !Number.isFinite(dev)) return '';
+    if (typeof ino === 'number' && !Number.isFinite(ino)) return '';
     // ino=0 在部分文件系统上表示「拿不到」，不能当身份依据（否则任意两份都可能相等）。
-    if (!leftIno || !rightIno) return false;
-    return leftDev === rightDev && leftIno === rightIno;
+    if (ino === '0' || ino === 0) return '';
+    return `${dev}:${ino}`;
+  }
+
+  function sameFileIdentity(left, right) {
+    const leftKey = fileIdentityKey(left);
+    if (!leftKey) return false;
+    return leftKey === fileIdentityKey(right);
   }
 
   async function targetSharesIdentityWithDir(targetPath, dir) {
     let rootStat = null;
     try {
-      rootStat = await fs.stat(dir);
+      rootStat = await fs.stat(dir, { bigint: true });
     } catch {
       return false;
     }
@@ -261,7 +269,7 @@ function registerExportIpc(host) {
     for (let hop = 0; hop < EXPORT_IDENTITY_MAX_HOPS; hop += 1) {
       let currentStat = null;
       try {
-        currentStat = await fs.stat(current);
+        currentStat = await fs.stat(current, { bigint: true });
       } catch {
         currentStat = null;
       }
