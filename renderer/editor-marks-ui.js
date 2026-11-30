@@ -282,8 +282,11 @@
     const overlay = $('editor-marks');
     if (!gutter) return;
     const overlayHidden = !overlay || overlay.classList.contains('hidden');
-    const nodes = overlayHidden ? null : overlay.querySelectorAll('.long-para');
-    if (overlayHidden || !state.marks.longParagraphs || !nodes || !nodes.length) {
+    // A3U-10：长段落开关关着时根本用不上 .long-para，不必对整层影子 DOM 做一次查询
+    //（滚动 / 每次渲染都会走到这里，属于热路径上的白开销）。
+    const wanted = !overlayHidden && state.marks.longParagraphs;
+    const nodes = wanted ? overlay.querySelectorAll('.long-para') : null;
+    if (!wanted || !nodes || !nodes.length) {
       clearLongBarLayer(gutter);
       gutter.classList.add('hidden');
       return;

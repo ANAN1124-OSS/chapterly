@@ -618,6 +618,46 @@ test('A2-MARK-01：黄线栏先量后写并按视口裁剪，滚动超出一屏�
   assert.ok(gutter.children.length < 60, '重画后仍按视口裁剪');
 });
 
+test('A3U-10：超长段落开关关闭时不再对整层影子 DOM 做 .long-para 查询', () => {
+  const dom = makeDocument();
+  // 让标记层保持可见（有全角空格标记）——旧实现这时即使长段落开关关着也会查一遍 .long-para
+  const ctx = build({ dom, invisibles: true, longParagraphs: false, text: `${'a'.repeat(600)}\u3000` });
+  const overlay = dom.map.get('editor-marks');
+  const queried = [];
+  const originalQuery = overlay.querySelectorAll.bind(overlay);
+  overlay.querySelectorAll = (selector) => {
+    queried.push(selector);
+    return originalQuery(selector);
+  };
+  try {
+    ctx.ui.renderEditorMarks();
+  } finally {
+    overlay.querySelectorAll = originalQuery;
+  }
+  assert.equal(queried.includes('.long-para'), false, '开关关着时不该为了黄线再查一遍影子 DOM');
+  assert.equal(dom.map.get('editor-marks-gutter').classList.contains('hidden'), true, '黄线栏保持收起');
+
+  // 开关打开时照旧查询并画线（防「顺手把功能删了」）
+  const on = build({ dom: makeDocument(), longParagraphs: true, text: 'a'.repeat(600) });
+  const onOverlay = on.dom.map.get('editor-marks');
+  const onGutter = on.dom.map.get('editor-marks-gutter');
+  onGutter.parentElement = makeEl('div');
+  onGutter.parentElement._top = 0;
+  on.editorEl._top = 0;
+  const onQueried = [];
+  const onOriginal = onOverlay.querySelectorAll.bind(onOverlay);
+  onOverlay.querySelectorAll = (selector) => {
+    onQueried.push(selector);
+    return onOriginal(selector);
+  };
+  try {
+    on.ui.renderEditorMarks();
+  } finally {
+    onOverlay.querySelectorAll = onOriginal;
+  }
+  assert.equal(onQueried.includes('.long-para'), true, '开着时仍要查询长段落节点');
+});
+
 test('hideEditorMarks：清两层 DOM 与 state.marks 统计，并收起状态栏超长提示', () => {
   const ctx = build({ invisibles: true, text: '　x' });
   ctx.ui.renderEditorMarks();
