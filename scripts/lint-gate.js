@@ -24,7 +24,19 @@ const { lintSource, summarize, exitCodeFor, formatFinding } = require('./lint-ga
 const ROOT = path.join(__dirname, '..');
 const SCAN_DIRS = ['core', 'renderer', 'ipc', 'scripts', 'tests'];
 const SCAN_FILES = ['main.js', 'preload.js'];
-const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'shots', 'build', 'tests-fixture', '.github', 'trial']);
+// A3-GATE-03：SKIP_DIRS 是「显式排除」的唯一出口 —— 构建产物 / 忽略目录（内部文档/、shots/ 与
+// .gitignore 同口径）里的 .js 不算漏扫，其余顶层目录只要有 .js 就必须进 SCAN_DIRS。
+const SKIP_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'shots',
+  'build',
+  'tests-fixture',
+  '.github',
+  'trial',
+  '内部文档'
+]);
 const MAX_PRINTED_WARN = 30;
 // TOOL-A01（第五轮审计）：扫描面下限。仓库现在 548 个 js；A2-GATE-02（2026-11-26 审计）把下限
 // 从 200 提到 500（与 CI 的 node --check 下限同口径）：低于 500 只可能是目录被改名 / 被删 /
@@ -54,6 +66,49 @@ function listFiles(dir, out) {
   return out;
 }
 
+// A3-GATE-03（2026-11-30 第三轮审计）：SCAN_DIRS 是封闭清单，旧实现只数清单内文件 —— 新增
+// 顶层目录（shared/、src/）放 js 却忘了改清单时，照样打印「N 个 js / 0 ERROR（通过）」。
+// 这里反查：仓库每个顶层目录只要有 .js，就必须在 SCAN_DIRS 里，或被 SKIP_DIRS 显式排除。
+function containsJs(dir) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch (err) {
+    // 读不了就无从证明没漏扫 —— 按仓库状态问题报错，不静默放过。
+    const error = new Error(
+      `扫描清单外的目录读不了：${path.relative(ROOT, dir) || dir}（${(err && (err.code || err.message)) || '未知错误'}）`
+    );
+    error.code = 'SCAN_DIR_UNREADABLE';
+    throw error;
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (SKIP_DIRS.has(entry.name)) continue;
+      if (containsJs(path.join(dir, entry.name))) return true;
+    } else if (entry.isFile() && entry.name.endsWith('.js')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function uncoveredScanDirs(root) {
+  const base = root || ROOT;
+  let entries;
+  try {
+    entries = fs.readdirSync(base, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const uncovered = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (SKIP_DIRS.has(entry.name) || SCAN_DIRS.includes(entry.name)) continue;
+    if (containsJs(path.join(base, entry.name))) uncovered.push(entry.name);
+  }
+  return uncovered.sort();
+}
+
 function collectFiles(root) {
   const base = root || ROOT;
   const absolute = [];
@@ -68,6 +123,15 @@ function collectFiles(root) {
       throw error;
     }
     absolute.push(full);
+  }
+  const uncovered = uncoveredScanDirs(base);
+  if (uncovered.length) {
+    const error = new Error(
+      `扫描清单漏了目录：${uncovered.join('、')}（里面有 .js 但不在 SCAN_DIRS）——` +
+        '请加进扫描清单，或在 SKIP_DIRS 里显式排除并说明理由'
+    );
+    error.code = 'SCAN_DIR_UNCOVERED';
+    throw error;
   }
   if (absolute.length < MIN_SCAN_FILES) {
     const error = new Error(
@@ -142,4 +206,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { collectFiles, lintRepo, MIN_SCAN_FILES, SCAN_DIRS, SCAN_FILES };
+module.exports = { collectFiles, lintRepo, uncoveredScanDirs, MIN_SCAN_FILES, SCAN_DIRS, SCAN_FILES };

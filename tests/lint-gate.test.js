@@ -135,3 +135,37 @@ test('TOOL-A01：扫描面残缺（目录缺失 / 下限不足）→ 明确报�
   const files = lintGate.collectFiles(ROOT);
   assert.ok(files.length >= lintGate.MIN_SCAN_FILES, `真仓库扫描数 ${files.length} 不许低于下限`);
 });
+
+// A3-GATE-03（2026-11-30 第三轮审计）：SCAN_DIRS 是封闭 allowlist —— 新增顶层目录（shared/、src/）
+// 放 js 却忘了改清单时，旧实现只数清单内文件、照样打印「N 个 js / 0 ERROR（通过）」。现在顶层目录
+// 只要有 .js，就必须在 SCAN_DIRS 里或被 SKIP_DIRS 显式排除，否则报红。
+test('A3-GATE-03：扫描清单外的顶层目录里有 .js 必须报红，SKIP_DIRS 显式排除的不算', () => {
+  const lintGate = require('../scripts/lint-gate.js');
+  const tmp = tmpCleanup.mkTmpSync('cw-lint-cover-');
+  try {
+    for (const dir of lintGate.SCAN_DIRS) fs.mkdirSync(path.join(tmp, dir), { recursive: true });
+    for (const file of lintGate.SCAN_FILES) fs.writeFileSync(path.join(tmp, file), '', 'utf8');
+    // 清单外的新目录（含嵌套）→ 报未覆盖
+    fs.mkdirSync(path.join(tmp, 'shared', 'deep'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'shared', 'deep', 'x.js'), 'module.exports = 1;\n', 'utf8');
+    assert.throws(
+      () => lintGate.collectFiles(tmp),
+      /扫描清单漏了目录.*shared/,
+      '新增 shared/ 目录里的 js 不许静默漏扫'
+    );
+    assert.deepEqual(lintGate.uncoveredScanDirs(tmp), ['shared']);
+    // SKIP_DIRS 里的目录（构建产物等）有 js 也不报
+    fs.rmSync(path.join(tmp, 'shared'), { recursive: true, force: true });
+    fs.mkdirSync(path.join(tmp, 'build'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'build', 'bundle.js'), '', 'utf8');
+    assert.deepEqual(lintGate.uncoveredScanDirs(tmp), [], 'SKIP_DIRS 显式排除的目录不算漏扫');
+    // 只有非 js 文件的目录不算漏扫
+    fs.mkdirSync(path.join(tmp, 'docs'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'docs', 'readme.md'), '# x\n', 'utf8');
+    assert.deepEqual(lintGate.uncoveredScanDirs(tmp), []);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  // 真仓库当前结构不许有漏扫目录
+  assert.deepEqual(lintGate.uncoveredScanDirs(ROOT), [], '真仓库的顶层 js 目录必须都在扫描清单 / SKIP_DIRS 里');
+});
