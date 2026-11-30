@@ -83,6 +83,8 @@ const IMPORT_ERROR_CLASS = {
   INVALID_META: 'skipped',
   BAD_PATH: 'skipped',
   TEXT_TOO_LARGE: 'skipped',
+  // A3-IMPORT-04：章节目录超过单本上限 —— 这一份来源不能这样导入，复制前就拒绝，归「跳过」。
+  TOO_MANY_CHAPTERS: 'skipped',
   RESERVED_NAME: 'failed',
   IMPORT_FAILED: 'failed'
 };
@@ -556,6 +558,16 @@ async function importBookFolder(booksRoot, sourceDir, analysis, options = {}) {
     analysis.kind === 'book'
       ? null
       : analysis.txtFiles.filter((file) => !isCopyExcludedName(path.basename(file)));
+  // A3-IMPORT-04（第三轮审计·低）：章节目录的章数超过单本上限时，以前会先把 2 万个 txt 整目录复制进
+  // 暂存、再由 rebuildFromFiles 的章数闸门抛 TOO_MANY_CHAPTERS（错误码还被包成「复制失败」）。这里
+  // 复制前按同一上限预检：一个字节都不复制、不留暂存，按「跳过」上抛给 importFolders。
+  if (analysis.kind !== 'book' && copyFiles.length > storage.MAX_META_CHAPTERS) {
+    throw new storage.StorageError(
+      'TOO_MANY_CHAPTERS',
+      `《${path.basename(sourceDir)}》的顶层有 ${formatCount(copyFiles.length)} 个章节 txt，` +
+        `超过单本上限 ${formatCount(storage.MAX_META_CHAPTERS)} 章，已跳过；请先删减或拆成多本后再导入`
+    );
+  }
   // V57：现成书整目录 fs.cp 递归复制 → 闸门看递归清单；章节目录形态只复制顶层 txt → 只看顶层
   const gateFiles =
     analysis.kind === 'book' ? await listTxtFilesDeep(sourceDir, '', keepFiles) : copyFiles;

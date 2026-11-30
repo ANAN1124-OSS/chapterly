@@ -1557,6 +1557,33 @@ test('A3-IMPORT-05：导入错误码只有一张分类表，RESERVED_NAME 保留
   );
 });
 
+// A3-IMPORT-04（第三轮审计·低）：章节目录超过单本上限时，以前先把整目录复制进暂存、再由
+// rebuildFromFiles 的章数闸门抛 TOO_MANY_CHAPTERS —— 白复制 2 万个文件，错误码还被内层包成
+// 「复制失败」。现在复制前按同一上限（storage.MAX_META_CHAPTERS）预检，直接按「跳过」记录。
+test('A3-IMPORT-04：20,001 章的目录在复制前就按跳过拒绝（不产生暂存 / 不复制）', async () => {
+  const limits = require('../core/limits');
+  const base = await mkTmp('cw-import-many-');
+  const src = path.join(base, '两万章');
+  await fs.mkdir(src);
+  const total = limits.MAX_META_CHAPTERS + 1;
+  for (let start = 0; start < total; start += 500) {
+    const batch = [];
+    for (let i = start; i < Math.min(total, start + 500); i += 1) {
+      batch.push(fs.writeFile(path.join(src, `${String(i + 1).padStart(5, '0')}-章.txt`), '正文', 'utf8'));
+    }
+    await Promise.all(batch);
+  }
+  const booksRoot = path.join(base, '书架');
+  await fs.mkdir(booksRoot, { recursive: true });
+  const res = await importer.importFolders(booksRoot, [src]);
+  assert.equal(res.imported.length, 0);
+  assert.equal(res.failed.length, 0, JSON.stringify(res.failed));
+  assert.equal(res.skipped.length, 1, JSON.stringify(res));
+  assert.equal(res.skipped[0].code, 'TOO_MANY_CHAPTERS');
+  assert.match(res.skipped[0].reason, /超过单本上限 20,000/);
+  assert.deepEqual(await fs.readdir(booksRoot), [], '复制前就该拒绝：书架根里不留暂存 / 正式目录');
+});
+
 test('#8：导入章名与书目其它入口同一口径（limitChapterName）', async () => {
   const limits = require('../core/limits');
   // 行为面：现在标题行最长 300 字（core/txt.js MAX_HEADING_LENGTH），所以 2000 字上限碰不到；
