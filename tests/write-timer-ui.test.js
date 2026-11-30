@@ -227,6 +227,23 @@ test('renderWriteTimer：书架 / 没书 / 关闭记录时隐藏；空闲 / 运�
   assert.equal(disabled.dom.map.get('btn-write-timer').classList.contains('hidden'), true);
 });
 
+// A3U-09（第三轮审计·待确认）：「今天已写」只算今天还没上报的整秒。上报失败 / 跨日积压时
+// unsentDays 里还压着昨天的量，旧实现把「全部未上报」都加进今天，界面会显示成今天写了那么多
+//（stats.json 的真值不变，纯显示口径）。
+test('A3U-09：跨日积压的未上报时长不再算进「今天已写」', () => {
+  const ctx = build({ stats: { todaySeconds: 10, recentSeconds: 0 } });
+  const today = localDayKey();
+  ctx.state.writeTimer.unsentMs = 65000;
+  ctx.state.writeTimer.unsentDays = { '2000-01-01': 60000, [today]: 5000 };
+  ctx.ui.renderWriteTimer();
+  const title = ctx.dom.map.get('btn-write-timer').title;
+  assert.match(title, new RegExp(`今天已写 ${formatDuration(15)}`), '今天只算已上报 10 秒 + 今天的未上报 5 秒');
+  assert.equal(title.includes(formatDuration(75)), false, '昨天的 60 秒积压不许算进今天');
+  // 设置里的「今天写作」与状态栏同一口径
+  ctx.ui.renderDurationSettings();
+  assert.match(ctx.dom.map.get('settings-duration-summary').textContent, new RegExp(`今天写作 ${formatDuration(15)}`));
+});
+
 test('renderDurationSettings：未开启文案；开启后今天 / 近 30 天 / 正在计时；不回填 checkbox', () => {
   const off = build({ config: {} });
   off.ui.renderDurationSettings();
