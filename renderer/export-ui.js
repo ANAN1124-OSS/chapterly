@@ -400,11 +400,20 @@
 
   async function copyBookFlow() {
     if (!state.bookPath) return;
+    // A3-EXPORT-04（2026-11-30 第三轮审计）：复制整本 / 选中章共用 state.copying 一把在途闸 ——
+    // 大书复制要读完整本，连点会让主进程并发两趟全书读（内存翻倍、剪贴板后写覆盖先写）。
+    if (state.copying) {
+      toast('正在复制，请稍候（完成前请勿重复复制）', 'warn');
+      return;
+    }
+    state.copying = true;
     try {
       const data = await call(api.copyBook, state.bookPath, currentChapterOverride());
       toast(`已复制整本${outputSummary(data)}`);
     } catch (err) {
       toast(`复制失败：${err.message}`, 'error');
+    } finally {
+      state.copying = false;
     }
   }
 

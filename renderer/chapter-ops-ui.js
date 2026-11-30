@@ -1081,6 +1081,12 @@
   // 当前章有未保存内容时用编辑区文本（与导出 / 复制整本同一口径）；空选择不写。
   async function copySelectedChapters() {
     if (!state.bookPath) return null;
+    // A3-EXPORT-04（2026-11-30 第三轮审计）：与复制整本共用 state.copying 一把在途闸 ——
+    // 大书复制未完成时连点会并发两趟全书读（内存翻倍、剪贴板后写覆盖先写）。
+    if (state.copying) {
+      toast('正在复制，请稍候（完成前请勿重复复制）', 'warn');
+      return null;
+    }
     const indexes = selectedChapterIndexes();
     if (!indexes.length) {
       toast('先选章节再复制', 'warn');
@@ -1091,6 +1097,7 @@
       state.dirty && indexes.includes(state.index) && current
         ? { chapterId: current.id, text: editorEl.value }
         : null;
+    state.copying = true;
     try {
       const data = await call(api.copyBook, state.bookPath, override, indexes);
       const parts = [`${data.chapterCount} 章`, `${formatCount(Number(data.chars) || 0)} 字`];
@@ -1100,6 +1107,8 @@
     } catch (err) {
       toast(`复制失败：${err.message}`, 'error');
       return null;
+    } finally {
+      state.copying = false;
     }
   }
 

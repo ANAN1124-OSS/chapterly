@@ -1496,3 +1496,27 @@ test('V221-RENDER-01：单章/分卷动作在途换书 → 旧回包不落地到
     assert.equal(rt.state.meta.updatedAt, 'NEW', `${channel}：新书书目不许被旧回执覆盖`);
   }
 });
+
+// A3-EXPORT-04（2026-11-30 第三轮审计）：复制选中章与复制整本共用 state.copying 一把在途闸 ——
+// 大书复制未完成时连点会并发两趟全书读（主进程内存翻倍、剪贴板后写覆盖先写）。
+test('A3-EXPORT-04：复制选中章在途时连点只发一次 copyBook（与复制整本共用 state.copying 闸）', async () => {
+  const rt = makeHost({ state: { selectedIds: new Set([0, 1]) } });
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let copyCalls = 0;
+  rt.host.api.copyBook = async () => {
+    copyCalls += 1;
+    return gate;
+  };
+  const first = rt.ui.copySelectedChapters();
+  const second = rt.ui.copySelectedChapters();
+  assert.equal(copyCalls, 1, '在途时第二次不许再发 IPC');
+  assert.match(rt.counts.toast.at(-1)[0], /正在复制/, '重复点击要明确提示在途');
+  release({ chapterCount: 2, chars: 10, includedUnsaved: false });
+  await first;
+  await second;
+  assert.equal(rt.state.copying, false, '结束后放行');
+  assert.equal(copyCalls, 1);
+});

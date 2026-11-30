@@ -977,3 +977,27 @@ test('scheduleExportSummary（WP-15 / C37）：范围一改旧计划立刻作废
   assert.deepEqual(toasts.at(-1), { message: '所选范围里没有章节，换个范围试试', kind: 'warn' });
   ui.closeExportDialog();
 });
+
+// A3-EXPORT-04（2026-11-30 第三轮审计）：三格式导出有 state.exporting 单飞，但复制（整本 / 选中）
+// 没有在途判断 —— 大书复制未完成时连点会并发两趟全书读，主进程内存翻倍、剪贴板后写覆盖先写、
+// 弹两条成功 toast。现在复制与选中章复制共用 state.copying 一把闸（与导出闸同思路）。
+test('A3-EXPORT-04：复制整本在途时连点只发一次 copyBook，结束才放行', async () => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const { host, state, toasts, calls } = makeHost({
+    onCall: (channel) => (channel === 'book:copy' ? gate : undefined)
+  });
+  const ui = exportUi.create(host);
+  const first = ui.copyBookFlow();
+  const second = ui.copyBookFlow();
+  assert.equal(state.copying, true, '复制在途要有闸');
+  assert.equal(calls.filter((call) => call.channel === 'book:copy').length, 1, '在途时第二次不许再发 IPC');
+  assert.match(toasts.at(-1).message, /正在复制/, '重复点击要明确提示在途');
+  release({ chapterCount: 2, chars: 10, includedUnsaved: false });
+  await first;
+  await second;
+  assert.equal(state.copying, false, '结束后放行');
+  assert.equal(calls.filter((call) => call.channel === 'book:copy').length, 1);
+});
