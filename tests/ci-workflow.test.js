@@ -467,3 +467,37 @@ test('GATE-04：README / 两个 workflow 的视觉断言计数与 MANIFEST 一�
   // 清单本身就是 wiring-check 的 e2e-visual-assertions 事实源：数量变了上面必须一起改。
   assert.ok(readme.includes('visual-assertions.js'), 'README 要指向跳过面的唯一事实源');
 });
+
+// A3-GATE-05（2026-11-30 第三轮审计）：静态口径不能各写一份 —— verify.yml 的扫描面下限与
+// lint-gate.MIN_SCAN_FILES 必须同源（改一处不改进另一处就红）；e2e-pr 的单档 Node 24 要数
+// setup-node 步骤数（旧断言只看「存在 node-version: 24」，再加一个 22 档仍绿）；README 的
+// version-sync 说明要写清默认核对门禁实测记录 + 发版前的 release:verify。
+test('A3-GATE-05：CI 扫描面下限与 lint-gate 同源、e2e-pr 只有一个 setup-node、README 说明同步', () => {
+  const lintGate = require('../scripts/lint-gate.js');
+  const verify = readVerify().replace(/\r\n/g, '\n');
+  const floor = /if \[ "\$count" -lt (\d+) \]; then/.exec(verify);
+  assert.ok(floor, 'verify.yml 必须有扫描面下限');
+  assert.equal(
+    Number(floor[1]),
+    lintGate.MIN_SCAN_FILES,
+    `CI 下限 ${floor[1]} 必须与 lint-gate.MIN_SCAN_FILES（${lintGate.MIN_SCAN_FILES}）一致`
+  );
+  assert.equal(/MIN_SCAN_FILES=200/.test(verify), false, 'verify.yml 注释里的下限不能停留在 200（已漂移）');
+  assert.match(verify, /MIN_SCAN_FILES/, 'verify.yml 注释要指向 lint-gate 的 MIN_SCAN_FILES 同口径');
+
+  // e2e-pr：单档 = 恰好一个 setup-node，且 node-version 写死 24；多一个 22 档就绕过单档承诺。
+  const pr = readE2ePr();
+  const setupCount = (pr.match(/actions\/setup-node@/g) || []).length;
+  assert.equal(setupCount, 1, `e2e-pr 只能有一个 setup-node（实际 ${setupCount} 个）`);
+  assert.equal((pr.match(/node-version: 24/g) || []).length, 1, 'e2e-pr 只允许一处 node-version: 24');
+  assert.equal(/strategy:/.test(pr), false, 'e2e-pr 不许有 strategy（矩阵会把 PR 预算翻倍）');
+
+  const readme = readSource('README.md');
+  assert.match(readme, /门禁实测记录|计数文件/, 'README 要写明 --check 默认核对门禁实测计数');
+  assert.match(readme, /release:verify/, 'README 要写明发版前的 release:verify（git tag 与版本一致）');
+  assert.equal(
+    /只核对 README 与验收清单互相对得上/.test(readme),
+    false,
+    'README 不能再写「只核对两处文档」的旧口径'
+  );
+});
