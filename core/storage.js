@@ -139,17 +139,21 @@ async function persistCharsAfterFailure(bookPath, meta) {
   // RECOV-02：失败路径上只补写「本来就在」的书目。整本操作中途失败时书文件夹 / 书目.json 很可能
   // 已被外部（同步盘 / 另一个窗口）删掉；此时用 ensureDir 重建书文件夹等于留下一个指向不存在章节的
   // 影子书目，还会把作者已经看到的失败现场盖掉。先确认 书目.json 还在，再带 ensureDir:false 写。
+  // A3-STORAGE-01：返回「这次补写到底成功了没有」—— 保存链据此决定要不要当场记这次字数增量：
+  // 补写成功 = 磁盘书目基线已经是新字数，留给重试会恒算 0；补写失败 = 基线还是旧的，留给重试。
   try {
     const stat = await fs.stat(path.join(bookPath, BOOK_FILE));
-    if (!stat.isFile()) return;
+    if (!stat.isFile()) return false;
   } catch {
-    return; // 书目已不在：不重建（原始错误更重要，作者要能看到真实的失败现场）
+    return false; // 书目已不在：不重建（原始错误更重要，作者要能看到真实的失败现场）
   }
   try {
     await writeBookMetaChecked(bookPath, meta, { ensureDir: false, touchUpdatedAt: false });
   } catch {
     /* 失败路径上尽力而为：原始错误（含已经动了几章、备份在哪）更重要 */
+    return false;
   }
+  return true;
 }
 
 // P2-3（1.5.0）：还原（替换备份 / 本书历史）与每日快照都是「整个文件读进主进程内存 → 原子写回」。

@@ -39,6 +39,24 @@ function registerSaveIpc(host) {
     statsSummaryPayload, rememberRecentBook
   } = host;
 
+  // A3-STORAGE-01（第三轮审计·中）：META_SAVE_FAILED 分支里 chars 自愈写成功后的「补记一次」。
+  // 成功路径的记账仍留在 chapter:save 体内（与 stats / statsDelta / statsError 回包同一段）；
+  // 这里只服务失败分支，口径与那段一致：saveCharsDelta → recordSaveChars → 失败只留 warn 日志。
+  // 统计写盘失败绝不抛：统计永远不能挡住正文保存。
+  async function recordSelfHealedSaveStats(cfg, meta, previousChars, chars) {
+    const charsDelta = statsLib.saveCharsDelta(previousChars, chars);
+    const recordedStats = await statsLib.recordSaveChars(getStatsStore(), {
+      day: statsLib.localDayKey(),
+      bookId: meta.id,
+      delta: charsDelta.delta
+    });
+    if (!recordedStats.ok) {
+      // MC-2（五-L21）：原始 message 只进日志（logError 自己脱敏），不跨 IPC。
+      logError('save-derived', recordedStats.error, { level: 'warn', code: 'STATS_RECORD_FAILED' });
+    }
+    return { statsDelta: charsDelta.delta };
+  }
+
   // chapter:save —— 原 main.js registerIpc() 内的保存段（只搬不改）
   handleBook('chapter:save', async (bookPath, chapterId, text, expectedMtimeMs) => {
     // A2（审计 E6）：全仓唯一漏掉正文校验的写盘通道。与 text:format / text:find / replace
@@ -140,7 +158,14 @@ function registerSaveIpc(host) {
         // 过一会儿能写成功的，字数当场自愈；写不成也不掩盖下面的原始错误。
         // META_CHANGED 不走这里（上面已单独回包）：外部那一版书目不许用同一个旧 stamp 二次覆盖，
         // 作者再按一次保存会读入最新书目重试，那时 chars 自然按最新正文补上。
-        await storage.persistCharsAfterFailure(bookPath, meta);
+        // A3-STORAGE-01：这次 chars 自愈要是真写成功了，磁盘书目里的基线已经是这次的新字数 ——
+        // 若把增量留给「再按一次保存」，重试时 previousChars 读到的是新值，delta 恒为 0，这一章
+        // 当天的码字增量永久少记。趁手里还握着落盘前的旧基线，当场记一次；自愈没成功则留给重试
+        //（那时磁盘基线还是旧的，重试按旧的算，不会双记）。
+        const charsHealed = await storage.persistCharsAfterFailure(bookPath, meta);
+        if (charsHealed) {
+          await recordSelfHealedSaveStats(cfg, meta, previousChars, result.chars);
+        }
         // A7（审计 E4）：正文已经写进磁盘、书目没更新成功。不能把这次保存整体当失败——
         // 渲染层会以为正文没保存（关窗时可能让作者重写 / 丢弃刚写的内容）。回可判别的部分成功：
         // code=META_SAVE_FAILED + bodySaved:true + chars/file（见 fail() 的白名单透传），
