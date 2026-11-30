@@ -2319,6 +2319,9 @@ async function replaceInBook(bookPath, options = {}) {
   // 这里如实累计「有几章被截断」并回传，界面必须说「只替换了前 N 处」，不许报成整本完成。
   let truncated = false;
   let chaptersTruncated = 0;
+  // A3-REPLACE-01（第三轮审计·中）：替换结果超过单章保存上限（core/limits.js 的 5,000,000 字）的
+  // 章节数 —— 这些章一个字节都不改（写进去就会变成「再保存永远 TEXT_TOO_LARGE / 超过 30M 直接打不开」）。
+  let skippedReplaceTooLarge = 0;
   const readStats = { skippedTooLarge: 0 };
   let backupCreated = false;
   try {
@@ -2334,6 +2337,13 @@ async function replaceInBook(bookPath, options = {}) {
           if (!loaded) continue;
           const res = findLib.replaceAllLiteral(loaded.text, query, replacement, { caseSensitive });
           if (!res.count) continue;
+          // A3-REPLACE-01：整本替换以前没有输出规模闸 —— 查找词 1–2 字、替换词上千字时，一章命中
+          // 几千处就能写出超过单章保存上限的章节（回包还报成功）。与单章 text:replace 的「可保存」
+          // 不变量同口径：结果超过上限的这一章不动（文件一个字节不改），计数后如实回包。
+          if (res.text.length > limits.MAX_CHAPTER_SAVE_CHARS) {
+            skippedReplaceTooLarge += 1;
+            continue;
+          }
           // C4 / WP-05：这一章只替换了前 res.count 处（其余命中超上限未动），累计给界面提示
           if (res.truncated) {
             truncated = true;
@@ -2389,7 +2399,9 @@ async function replaceInBook(bookPath, options = {}) {
     chaptersTruncated,
     matchLimit: findLib.MAX_MATCHES,
     backupDir: backupCreated ? backupDir : null,
-    skippedTooLarge: readStats.skippedTooLarge
+    skippedTooLarge: readStats.skippedTooLarge,
+    // A3-REPLACE-01：替换结果超单章保存上限、本次跳过的章数（界面要如实提示，不能报成整本完成）。
+    skippedReplaceTooLarge
   };
 }
 

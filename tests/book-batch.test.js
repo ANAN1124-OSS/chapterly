@@ -105,6 +105,41 @@ test('全书替换：跨批全量替换、备份是替换前原文、字数缓�
   assert.equal(backupFiles.length, HIT_INDEXES.length, '没改动的章不进备份');
 });
 
+// A3-REPLACE-01（第三轮审计·中）：整本替换以前没有输出规模闸 —— 查找词 1–2 字、替换词上千字时，
+// 一章命中几千处就能写出超过单章保存上限（再保存永远 TEXT_TOO_LARGE）甚至超过 30M 读取上限
+// （直接打不开）的章节，回包还报成功。结果超过保存上限的章必须一个字节都不动、如实计数，
+// 其余章节照常替换（不连坐）。
+test('A3-REPLACE-01：整本替换的单章结果超过保存上限时跳过该章（文件不动）并计数', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await storage.createBook(root, '替换放大');
+  await storage.createChapter(bookPath, 1, '第二章');
+  let meta = await storage.readBookMeta(bookPath);
+  // 第一章：5,000 处「甲」（find.js 的 MAX_MATCHES 正好 5000）× 1,200 字替换词 ≈ 600 万字 > 500 万上限
+  await storage.saveChapterText(bookPath, meta.chapters[0].file, '甲'.repeat(5000));
+  await storage.saveChapterText(bookPath, meta.chapters[1].file, '甲甲甲。');
+  meta = await storage.readBookMeta(bookPath);
+  const bigFile = meta.chapters[0].file;
+  const smallFile = meta.chapters[1].file;
+  const before = await storage.loadChapterText(bookPath, bigFile);
+
+  const res = await storage.replaceInBook(bookPath, { query: '甲', replacement: '乙'.repeat(1200) });
+
+  assert.equal(res.skippedReplaceTooLarge, 1, '超限章要如实计数（不许静默跳过）');
+  assert.equal(res.chaptersChanged, 1, '只替换结果没超限的那一章');
+  assert.equal(res.occurrences, 3, '超限章的命中不计入 occurrences（文件没动）');
+  // 超限章一个字节都不动：既不会变成「保存不了」，也不会变成「打不开」
+  const after = await storage.loadChapterText(bookPath, bigFile);
+  assert.equal(after.text, before.text);
+  assert.equal(after.size, before.size);
+  assert.equal(after.text.length, 5000);
+  // 没超限的章照常替换（不被连坐）
+  assert.equal((await storage.loadChapterText(bookPath, smallFile)).text, `${'乙'.repeat(3600)}。`);
+  // 没被改动的章不进替换备份（与既有口径一致）
+  if (res.backupDir) {
+    assert.deepEqual(await fs.readdir(res.backupDir), [smallFile]);
+  }
+});
+
 test('整本整理：预览 / 执行都跨批，进度 1..total，每章结果与直接 formatText 一致', async () => {
   const sourceTexts = Array.from({ length: CHAPTERS }, (_, index) => `  第${index + 1}段  `);
   const { bookPath, meta } = await makeBook((index) => sourceTexts[index]);

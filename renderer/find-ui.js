@@ -813,9 +813,14 @@
         ? `整本替换：${result.chaptersChanged} 章 / ${result.occurrences} 处${truncatedNote}`
         : `整本替换完成：${result.chaptersChanged} 章 / ${result.occurrences} 处`;
       const backupText = result.backupDir ? ' · 原文已备份到 _trash（10 秒内可撤销）' : '';
-      const skippedText = result.skippedTooLarge
-        ? `；有 ${result.skippedTooLarge} 章超过 128 MB，本次已跳过（文件没动）`
-        : '';
+      const skippedText =
+        (result.skippedTooLarge
+          ? `；有 ${result.skippedTooLarge} 章超过 128 MB，本次已跳过（文件没动）`
+          : '') +
+        // A3-REPLACE-01：替换结果超过单章保存上限的章没写盘（写进去就再也保存不了），要如实提示。
+        (result.skippedReplaceTooLarge
+          ? `；有 ${result.skippedReplaceTooLarge} 章的替换结果超过单章保存上限，这一部分本次跳过（文件没动）`
+          : '');
       // WP-13（C2）：回执到达时再判一次——期间换了书 → 不刷新另一本的界面；期间又敲了字 →
       // 正文优先，不从磁盘重载（否则作者刚写的字被覆盖），只刷目录与书架统计。
       const decision = longOpLogic.decideAfterLongOp({
