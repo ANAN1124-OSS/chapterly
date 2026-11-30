@@ -85,6 +85,8 @@ const IMPORT_ERROR_CLASS = {
   TEXT_TOO_LARGE: 'skipped',
   // A3-IMPORT-04：章节目录超过单本上限 —— 这一份来源不能这样导入，复制前就拒绝，归「跳过」。
   TOO_MANY_CHAPTERS: 'skipped',
+  // A3-IMPORT-06：顶层只有冲突副本（真章节在子目录 / 没有可用章节）—— 按跳过记录，不报「复制失败」。
+  NO_FILES: 'skipped',
   RESERVED_NAME: 'failed',
   IMPORT_FAILED: 'failed'
 };
@@ -581,8 +583,18 @@ async function importBookFolder(booksRoot, sourceDir, analysis, options = {}) {
   const totalTxt = analysis.kind === 'book' ? analysis.meta.chapters.length : copyFiles.length;
   // X-N6：整源只有冲突副本（复制前就被过滤干净）时，别让后面的 rebuild 报成
   // 「没有找到章节 txt」—— 保留「只有同步冲突副本」这条可操作线索（与 rebuildFromFiles 同一句）。
+  // A3-IMPORT-06（第三轮审计·低）：顶层只剩冲突副本时真章节可能在子目录里。以前只说「只有同步冲突
+  // 副本」、整源还记成 failed，A2-IMPORT-01 承诺的子目录清单也不出现。现在如实带上子目录个数，
+  // 并按「跳过」记录（分类表里 NO_FILES = skipped），作者知道该把章节挪到顶层而不是去查冲突副本。
   if (analysis.kind !== 'book' && analysis.txtFiles.length > 0 && copyFiles.length === 0) {
-    throw new storage.StorageError('NO_FILES', '这个文件夹里只有同步冲突副本，没有可用的章节 txt，无法重建');
+    const nested = (analysis.nestedTxt || []).length;
+    throw new storage.StorageError(
+      'NO_FILES',
+      nested
+        ? `这个文件夹的顶层只有同步冲突副本，可用的章节 txt 在子目录里（${formatCount(nested)} 个）；` +
+          '章节目录导入只复制顶层，没有导入。请把章节文件移到文件夹顶层再试'
+        : '这个文件夹里只有同步冲突副本，没有可用的章节 txt，无法重建'
+    );
   }
   if (totalTxt > 0 && willLose >= totalTxt) {
     // 一个能导入的文件都不剩：当成这次来源失败（整批照常继续），不留一本空书
@@ -1258,10 +1270,15 @@ async function importFolders(booksRoot, sources, options = {}) {
       });
       continue;
     }
-    // 五-M24（TC-6）：novels 形态被排除的同步冲突副本如实记进 skipped —— 不静默导入成
-    // 一本重复书，也不静默消失（源文件原样保留）。形态判定只数「可导入」的文件。
-    for (const file of analysis.excludedConflicts || []) {
-      skipped.push({ source: file, reason: '同步冲突副本不是章节，已跳过（源文件原样保留）' });
+    // A3-IMPORT-06 收尾（B0 的 A3-IMPORT-02 遗留）：这里以前对所有形态都记一遍冲突副本，而章节目录
+    // 形态的 importBookFolder 回包也会逐条记 CONFLICT_COPY —— 同一个文件在 skipped 里出现两遍。
+    // 章节目录的冲突清单归 importBookFolder（它才知道哪些文件真的被复制 / 跳过），这里只服务 novels。
+    if (analysis.kind === 'novels') {
+      // 五-M24（TC-6）：novels 形态被排除的同步冲突副本如实记进 skipped —— 不静默导入成
+      // 一本重复书，也不静默消失（源文件原样保留）。形态判定只数「可导入」的文件。
+      for (const file of analysis.excludedConflicts || []) {
+        skipped.push({ source: file, reason: '同步冲突副本不是章节，已跳过（源文件原样保留）' });
+      }
     }
     // A3-IMPORT-02：novels 形态里子目录的 txt 不会被逐个导入（每本只导顶层小说），以前既不导也不报。
     // 章节目录形态的同一份清单由 importBookFolder 逐条并进该书回包的 skipped，这里只补 novels。

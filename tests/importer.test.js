@@ -1584,6 +1584,26 @@ test('A3-IMPORT-04：20,001 章的目录在复制前就按跳过拒绝（不产�
   assert.deepEqual(await fs.readdir(booksRoot), [], '复制前就该拒绝：书架根里不留暂存 / 正式目录');
 });
 
+// A3-IMPORT-06（第三轮审计·低）：顶层只有同步冲突副本、真章节在子目录里时，以前整源记 failed
+//（「只有同步冲突副本」），作者被告知没有可用章节 —— 事实上子目录里有真章节，A2-IMPORT-01 承诺的
+// 子目录清单也不出现。现在按「跳过」记录，并在文案里如实说明子目录里有几个 txt。
+test('A3-IMPORT-06：顶层只有冲突副本 + 子目录有真章节 → 按跳过说明子目录数量，不报失败', async () => {
+  const base = await mkTmp();
+  const src = path.join(base, '混合来源');
+  await fs.mkdir(path.join(src, '第一卷'), { recursive: true });
+  await fs.writeFile(path.join(src, '001-起风（冲突副本）.txt'), '冲突副本正文', 'utf8');
+  await fs.writeFile(path.join(src, '第一卷', '001-起风.txt'), '子目录里的真章节', 'utf8');
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [src]);
+  assert.equal(res.imported.length, 0, '子目录里的章节不会被复制进来：不建书');
+  assert.equal(res.failed.length, 0, `这不是「复制失败」：${JSON.stringify(res.failed)}`);
+  assert.equal(res.skipped.length, 1, JSON.stringify(res));
+  assert.equal(res.skipped[0].code, 'NO_FILES');
+  assert.match(res.skipped[0].reason, /子目录/, '要说清真章节在哪：子目录');
+  assert.match(res.skipped[0].reason, /1 个/, '要如实说明子目录里有几个 txt');
+  assert.deepEqual(await fs.readdir(booksRoot).catch(() => []), [], '不建书、无 .import- 残留');
+});
+
 test('#8：导入章名与书目其它入口同一口径（limitChapterName）', async () => {
   const limits = require('../core/limits');
   // 行为面：现在标题行最长 300 字（core/txt.js MAX_HEADING_LENGTH），所以 2000 字上限碰不到；
@@ -1807,6 +1827,11 @@ test('A3-IMPORT-02：章节目录里的同步冲突副本进 skipped（CONFLICT_
   const conflict = res.skipped.find((entry) => entry.code === 'CONFLICT_COPY');
   assert.ok(conflict, `冲突副本必须进 skipped（回包与磁盘一致）：${JSON.stringify(res.skipped)}`);
   assert.equal(conflict.source, '002-乙-冲突副本.txt');
+  assert.equal(
+    res.skipped.filter((entry) => entry.source === '002-乙-冲突副本.txt').length,
+    1,
+    `同一个冲突副本只许记一条（章节目录形态由 importBookFolder 记，外层不再重复）：${JSON.stringify(res.skipped)}`
+  );
   assert.match(conflict.reason, /冲突副本/);
   assert.equal(conflict.tooLarge, false, '冲突副本不是体量超限');
   // 冲突副本不复制进新书、真章节照常导入
