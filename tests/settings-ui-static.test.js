@@ -29,10 +29,13 @@ test('静态闸门（T-06）：index.html 的正文宽度只剩 4 档，模块�
   assert.match(moduleSrc, /const PAGE_WIDTH_CHOICES = \[0, 720, 800, 840\];/);
   // 保存 / 预览读的就是 select 里选中的值：历史值不会被静默改写
   assert.match(rendererSrc, /editorPageWidth: Number\(\$\('settings-page-width'\)\.value\),/);
-  // config 的 clamp 保留 600–1600（历史 900 / 1000 照常加载）
+  // config 的 clamp 保留 600–1600（历史 900 / 1000 照常加载）。
+  // A3-CONFIG-04（2026-11-30 第三轮审计）：按书入口也必须与全局同口径（typeof number），旧断言
+  // 把变量名 `width`（Number() 的产物）钉死；审计报告明示按书走 Number() 是 bug，这里改成只钉
+  // 「两处 clamp 的区间仍是 600–1600」，不再钉实现里的局部变量名（§8 已记）。
   const configSrc = fs.readFileSync(path.join(ROOT, 'core', 'config.js'), 'utf8');
-  assert.equal(configSrc.split('clampRoundedInt(width, 600, 1600, DEFAULTS.editorPageWidth)').length - 1, 1);
-  assert.equal(configSrc.split('clampRoundedInt(pageWidth, 600, 1600, DEFAULTS.editorPageWidth)').length - 1, 1);
+  const widthClamps = configSrc.match(/clampRoundedInt\([^)]*600, 1600, DEFAULTS\.editorPageWidth\)/g) || [];
+  assert.equal(widthClamps.length, 2, '按书 + 全局两处正文宽度 clamp 都要保留 600–1600');
 });
 
 test('静态闸门（M14/SS-11）：config:set 非换根也广播；渲染层刷新 globalConfig 并接上重定基入口', () => {
