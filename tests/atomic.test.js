@@ -437,3 +437,63 @@ test('反回退：core/storage.js 与 main.js 不许绕过原子写（不直接 
   const importer = await fs.readFile(path.join(root, 'core', 'importer.js'), 'utf8');
   assert.ok(scanBypass(importer).length > 0, 'importer 的暂存写入是有意的（不改就不该动它）');
 });
+
+// A3U-04（第三轮审计·待确认）：临时文件用 'wx' 创建，撞名时 open 抛 EEXIST —— 旧实现的 catch
+// 无条件 unlink(tmp)，会把「不是我们创建的」同名文件删掉（名字带 pid + 时间 + 随机，概率极低，
+// 但删除动作不该建立在假设上）。修法：只有 open 真的成功过才允许清理自己的临时文件。
+function patchFsMethod(name, impl) {
+  const real = fs[name];
+  Object.defineProperty(fs, name, { value: impl, configurable: true, writable: true });
+  return () => Object.defineProperty(fs, name, { value: real, configurable: true, writable: true });
+}
+
+async function assertNoUnlinkOfForeignTmp(run) {
+  const opened = [];
+  const unlinked = [];
+  const realOpen = fs.open;
+  const realUnlink = fs.unlink;
+  const restoreOpen = patchFsMethod('open', async (target, flags, ...rest) => {
+    if (flags === 'wx') {
+      opened.push(String(target));
+      throw fsError('EEXIST');
+    }
+    return realOpen.call(fs, target, flags, ...rest);
+  });
+  const restoreUnlink = patchFsMethod('unlink', async (target, ...rest) => {
+    unlinked.push(String(target));
+    return realUnlink.call(fs, target, ...rest);
+  });
+  try {
+    await run();
+  } finally {
+    restoreOpen();
+    restoreUnlink();
+  }
+  assert.equal(opened.length, 1, '前提：临时文件确实走了 wx 创建');
+  const tmpPath = opened[0];
+  assert.equal(
+    unlinked.some((target) => path.resolve(target) === path.resolve(tmpPath)),
+    false,
+    'EEXIST 说明那个临时文件不是我们创建的：绝不许 unlink 别人同名的文件'
+  );
+  return tmpPath;
+}
+
+test('A3U-04：临时文件撞名（EEXIST）时不删别人同名的文件（整份写 / 流式写同口径）', async () => {
+  const dir = await mkTmp();
+  const target = path.join(dir, '书目.json');
+  await assertNoUnlinkOfForeignTmp(async () => {
+    await assert.rejects(
+      () => atomic.atomicWriteFile(target, '新内容', 'utf8'),
+      (err) => err.code === 'EEXIST'
+    );
+  });
+
+  const streamTarget = path.join(dir, '导出.txt');
+  await assertNoUnlinkOfForeignTmp(async () => {
+    await assert.rejects(
+      () => atomic.atomicWriteFileStream(streamTarget, async (write) => write('正文')),
+      (err) => err.code === 'EEXIST'
+    );
+  });
+});

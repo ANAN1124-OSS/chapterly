@@ -161,11 +161,15 @@ async function atomicWriteFile(filePath, data, encoding = 'utf8', { ensureDir = 
     `.${base}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   );
   let handle = null;
+  // A3U-04：只有 open('wx') 真的成功过，tmp 才是「我们创建的临时文件」。撞名（EEXIST）说明
+  // 同名文件属于别人 / 残留旧文件，失败路径绝不许 unlink 它。
+  let createdTmp = false;
   try {
     if (ensureDir) await fs.mkdir(dir, { recursive: true });
     // C6（审计 S8）：'wx' = 只在临时文件不存在时创建（撞名 / 残留旧临时文件直接失败，
     // 绝不覆盖别人的文件；名字里已经有 pid + 时间 + 随机，正常不会撞）。
     handle = await fs.open(tmp, 'wx');
+    createdTmp = true;
     await handle.writeFile(data, encoding);
     await handle.sync();
     await handle.close();
@@ -181,7 +185,9 @@ async function atomicWriteFile(filePath, data, encoding = 'utf8', { ensureDir = 
     if (handle) {
       try { await handle.close(); } catch { /* 忽略 */ }
     }
-    try { await fs.unlink(tmp); } catch { /* 忽略 */ }
+    if (createdTmp) {
+      try { await fs.unlink(tmp); } catch { /* 忽略 */ }
+    }
     throw err;
   }
 }
@@ -198,10 +204,13 @@ async function atomicWriteFileStream(filePath, produce, { ensureDir = true, sync
     `.${base}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   );
   let handle = null;
+  // A3U-04：与 atomicWriteFile 同口径 —— 只有自己创建成功的临时文件才允许在失败路径清理。
+  let createdTmp = false;
   try {
     if (ensureDir) await fs.mkdir(dir, { recursive: true });
     // C6（审计 S8）：和 atomicWriteFile 一样用 'wx'，撞名 / 残留临时文件直接失败。
     handle = await fs.open(tmp, 'wx');
+    createdTmp = true;
     const write = async (chunk) => {
       if (chunk == null) return;
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
@@ -224,7 +233,9 @@ async function atomicWriteFileStream(filePath, produce, { ensureDir = true, sync
     if (handle) {
       try { await handle.close(); } catch { /* 忽略 */ }
     }
-    try { await fs.unlink(tmp); } catch { /* 忽略 */ }
+    if (createdTmp) {
+      try { await fs.unlink(tmp); } catch { /* 忽略 */ }
+    }
     throw err;
   }
 }
