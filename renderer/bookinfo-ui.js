@@ -1101,6 +1101,46 @@
     return cursor || null;
   }
 
+  // A3-RENDER-01：控件身份指纹 —— 标签 + 类名 + data-* 键值。章名按钮靠 data-chapter-index
+  // 区分是哪一章，所以逐值比对（只比标签 / 类名会让「另一章的按钮」也过关，按 Enter 就开错章）。
+  // 不比文本：文本是数据（书名 / 章名会变），只比结构身份。
+  function controlIdentity(node) {
+    if (!node || !node.tagName) return null;
+    const data = {};
+    const source = node.dataset || {};
+    for (const key of Object.keys(source)) data[key] = String(source[key]);
+    return {
+      tag: String(node.tagName).toLowerCase(),
+      className: String(node.className || ''),
+      data
+    };
+  }
+
+  function sameControlIdentity(left, right) {
+    if (!left || !right) return false;
+    if (left.tag !== right.tag || left.className !== right.className) return false;
+    const keys = Object.keys(left.data);
+    if (keys.length !== Object.keys(right.data).length) return false;
+    return keys.every((key) => left.data[key] === right.data[key]);
+  }
+
+  // 结构变了时按身份在新卡里找回同一个控件；命中不止一个就不猜（返回 null，调用方退回聚焦书卡）。
+  function findControlByIdentity(root, identity) {
+    if (!root || !identity) return null;
+    let found = null;
+    const stack = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      if (node !== root && sameControlIdentity(identity, controlIdentity(node))) {
+        if (found) return null;
+        found = node;
+      }
+      const children = node.children || [];
+      for (let index = children.length - 1; index >= 0; index -= 1) stack.push(children[index]);
+    }
+    return found;
+  }
+
   // RSHE-C-01：shelf:changed 的单卡增量以前只更新数据层，书卡 DOM 仍由 renderShelf 整块重建
   // （书多时白建 N 张卡，焦点 / 滚动位置也会丢）。这里只换那一张卡：筛选集与顺序都没变时
   // 返回 true；书被筛掉 / 排序改变 / 当前是空态时返回 false，调用方退回整表渲染。
@@ -1128,13 +1168,22 @@
     if (!fresh) return false;
     const oldCard = domCards[at];
     // A2-FOCUS-01：换卡前记下卡内焦点（如果有），换完在新卡的同一位置恢复。
+    // A3-RENDER-01：索引路径只保证「位置」，不保证「还是那个控件」——书卡子节点会随数据增减
+    //（分组 / 作者 / 简介行、冲突徽标、章节命中行、修复按钮），同一个索引可能落到另一章的按钮
+    // 或不可聚焦的 div 上。所以先按身份（标签 + 类名 + data-*）核对，再在子树里按身份找回；
+    // 找不到原控件就退回聚焦新卡本身（tabIndex=0，键盘仍停在这本书上），绝不猜。
     const docRef = typeof document !== 'undefined' && document ? document : null;
     const active = docRef && docRef.activeElement ? docRef.activeElement : null;
     const focusPath = active && isInsideSubtree(oldCard, active) ? childIndexPath(oldCard, active) : null;
+    const focusIdentity = focusPath ? controlIdentity(active) : null;
     oldCard.replaceWith(fresh);
     if (focusPath) {
       const restored = nodeAtChildPath(fresh, focusPath);
-      if (restored && typeof restored.focus === 'function') restored.focus();
+      const target = restored && sameControlIdentity(focusIdentity, controlIdentity(restored))
+        ? restored
+        : findControlByIdentity(fresh, focusIdentity);
+      if (target && typeof target.focus === 'function') target.focus();
+      else if (typeof fresh.focus === 'function') fresh.focus();
     }
     grid.dataset.renderSignature = shelfRenderSignature(shelfQueryText(), rows, infoOf);
     // 继续写作卡 / 分组条 / 搜索命中数 / 窗口标题都跟这一本书有关，单卡路径也要刷新

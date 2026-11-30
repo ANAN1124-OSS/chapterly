@@ -551,6 +551,82 @@ test('A2-FOCUS-01：renderShelfCard 单卡替换时卡内焦点不丢（换到�
   assert.ok(restored && restored._focus > 0, '新卡同一位置的控件要重新拿到焦点（不许掉回 body）');
 });
 
+// A3-RENDER-01（低）：索引路径只保证「位置」，不保证「还是那个控件」。书卡子节点会随数据增减
+//（分组 / 作者 / 简介行、冲突徽标、章节命中行、修复按钮），同一索引可能落到别的按钮或不可聚焦的
+// div 上 —— 前者按 Enter 会打开错误章节，后者等于焦点掉回 body。恢复前必须核对控件身份。
+test('A3-RENDER-01：书卡多了简介行后，焦点按身份找回新卡的「⋯」，不落到同索引的 div', () => {
+  const book = makeBook();
+  const info = { ...bookInfoLib.readBookInfo(book), chapterHits: [] };
+  const ctx = build({ books: [book], rows: [{ book, info }] });
+  ctx.ui.renderShelf();
+  const grid = ctx.dom.map.get('book-grid');
+  const firstCard = grid.children.find((el) => el.className === 'book-card');
+  const more = firstCard.children.find((el) => el.className === 'book-card-more');
+  assert.ok(more, '前提：书卡要有「⋯」按钮');
+  ctx.dom.doc.activeElement = more;
+  // 另一窗口刚存了简介：新卡在 meta 前多一行 .book-card-brief，旧索引 [3] 现在指向 .book-card-time
+  book.brief = '另一窗口刚填的简介';
+  info.brief = book.brief;
+  assert.equal(ctx.ui.renderShelfCard(book.path), true, '前提：单卡路径命中（顺序 / 筛选都没变）');
+  const freshCard = grid.children.find((el) => el.className === 'book-card');
+  assert.notEqual(freshCard, firstCard);
+  const timeEl = freshCard.children.find((el) => el.className === 'book-card-time');
+  assert.ok(timeEl, '前提：新卡有 .book-card-time');
+  const freshMore = freshCard.children.find((el) => el.className === 'book-card-more');
+  assert.ok(freshMore, '前提：新卡有「⋯」按钮');
+  assert.equal(timeEl._focus, 0, '同索引落到的 div 不许拿焦点（div 拿焦点等于掉回 body）');
+  assert.equal(freshMore._focus, 1, '结构变了也要按身份找回新卡的「⋯」（报告验收口径：activeElement 仍是 ⋯）');
+  assert.equal(freshCard._focus, 0, '找得到同一控件时不必把焦点退回整张卡');
+});
+
+test('A3-RENDER-01：章节命中增删后同一索引指着另一章时，焦点跟着原章走，不打开别的章', () => {
+  const book = makeBook();
+  const info = { ...bookInfoLib.readBookInfo(book), chapterHits: [{ index: 1, name: '第一章' }, { index: 2, name: '第二章' }] };
+  const ctx = build({ books: [book], rows: [{ book, info }] });
+  ctx.ui.renderShelf();
+  const grid = ctx.dom.map.get('book-grid');
+  const firstCard = grid.children.find((el) => el.className === 'book-card');
+  const chapterButtons = (card) => {
+    const line = card.children.find((el) => el.className === 'book-card-match');
+    return line ? line.children.filter((el) => el.tagName === 'button') : [];
+  };
+  const oldButtons = chapterButtons(firstCard);
+  assert.equal(oldButtons.length, 2, '前提：旧卡两枚章名按钮');
+  ctx.dom.doc.activeElement = oldButtons[1]; // 第二章（索引 2）
+  // 另一窗口补了一章：命中行前移一位，旧索引指着的按钮变成第一章
+  info.chapterHits = [{ index: 0, name: '第零章' }, { index: 1, name: '第一章' }, { index: 2, name: '第二章' }];
+  assert.equal(ctx.ui.renderShelfCard(book.path), true, '前提：单卡路径命中');
+  const freshCard = grid.children.find((el) => el.className === 'book-card');
+  const freshButtons = chapterButtons(freshCard);
+  assert.equal(freshButtons.length, 3, '前提：新卡三枚章名按钮');
+  const oldPathNode = freshButtons[1];
+  assert.equal(oldPathNode.dataset.chapterIndex, '1', '前提：同一位置现在确实是另一章（索引 1）');
+  const sameChapterNode = freshButtons[2];
+  assert.equal(sameChapterNode.dataset.chapterIndex, '2', '前提：第二章挪到了后面');
+  assert.equal(oldPathNode._focus, 0, '指着另一章时不许聚焦（Enter 会打开错误章节）');
+  assert.equal(sameChapterNode._focus, 1, '同一索引不再是原章时按 data-chapter-index 找回原章的按钮');
+});
+
+test('A3-RENDER-01：原控件在新卡里已不存在时退回聚焦新卡本身，不猜别的控件', () => {
+  const book = makeBook();
+  const info = { ...bookInfoLib.readBookInfo(book), chapterHits: [{ index: 0, name: '第零章' }, { index: 1, name: '第一章' }] };
+  const ctx = build({ books: [book], rows: [{ book, info }] });
+  ctx.ui.renderShelf();
+  const grid = ctx.dom.map.get('book-grid');
+  const firstCard = grid.children.find((el) => el.className === 'book-card');
+  const line = firstCard.children.find((el) => el.className === 'book-card-match');
+  const oldButtons = line.children.filter((el) => el.tagName === 'button');
+  ctx.dom.doc.activeElement = oldButtons[1]; // 第一章
+  info.chapterHits = [{ index: 0, name: '第零章' }]; // 第一章被另一窗口删掉
+  assert.equal(ctx.ui.renderShelfCard(book.path), true, '前提：单卡路径命中');
+  const freshCard = grid.children.find((el) => el.className === 'book-card');
+  const freshLine = freshCard.children.find((el) => el.className === 'book-card-match');
+  const freshButtons = freshLine.children.filter((el) => el.tagName === 'button');
+  assert.equal(freshButtons.length, 1, '前提：新卡只剩一章命中');
+  assert.equal(freshButtons[0]._focus, 0, '剩下的按钮不是原控件，不许拿焦点');
+  assert.equal(freshCard._focus, 1, '找不到原控件时聚焦新卡本身（tabIndex=0，键盘仍停在这本书上）');
+});
+
 test('renderShelfGroupBar：没有分组 / 标签 → 收起并清空；有分组 → 全部分组（N）+ 未分组（N）+ 各分组（N），非法选中值回落到全部', () => {
   const noGroups = build({ books: [makeBook()], shelfGroup: '旧分组' });
   noGroups.ui.renderShelf();
