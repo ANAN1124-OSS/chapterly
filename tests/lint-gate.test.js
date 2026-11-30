@@ -71,6 +71,30 @@ test('floating promise：字符串、注释、模板字面量里的文本不算�
   assert.deepEqual(found, [], `字符串 / 注释不算：${JSON.stringify(found)}`);
 });
 
+test('A3U-11：控制语句头 ) 后的正则字面量不再吞掉同行后续代码', () => {
+  const source = [
+    'async function go() { return 1; }',
+    "if (cond) /'/.test(text); go();",
+    ''
+  ].join('\n');
+  const found = only(lint(source), logic.RULES.FLOATING_PROMISE);
+  assert.equal(found.length, 1, `正则里的引号不许把 go() 遮掉：${JSON.stringify(found)}`);
+  assert.equal(found[0].line, 2);
+
+  // 反例：普通表达式的 ) 后面是除号，不许当正则（否则同一行的后续代码会被遮掉）
+  const div = [
+    'async function go() { return 1; }',
+    'const a = 10;',
+    'async function run() {',
+    '  const b = (a + 2) / 2; go();',
+    '}',
+    ''
+  ].join('\n');
+  const divFound = only(lint(div), logic.RULES.FLOATING_PROMISE);
+  assert.equal(divFound.length, 1, `除法那一行后面的 go() 照常扫描：${JSON.stringify(divFound)}`);
+  assert.equal(divFound[0].line, 4);
+});
+
 test('floating promise：同步回调里没法 await → 只报 WARN；能 await 的 async 函数体内才 ERROR', () => {
   const source = [
     'async function refresh() { return 1; }',
