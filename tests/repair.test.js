@@ -562,3 +562,40 @@ test('A2-REPAIR-02：修复临时文件超过 32 MB 不整份读进内存（按 
   assert.equal(await storage.exists(metaPath), false, '超限临时文件不许被写成书目');
   assert.equal(await storage.exists(tempPath), true, '现场保留');
 });
+
+// A3-STORAGE-03（第三轮审计·低）：读侧的 RECOV-01 对账是第三个「修复出口」，只过
+// validateRestorableMeta（重复文件名），不过 repair.js 那两道出口的章节文件形态闸 —— 旧版本 /
+// 外部工具留下的 .repair-meta.json 里带 CON.txt / 子目录路径 / 非 .txt，会被直接写成正式书目，
+// 那一条打开就 BAD_PATH，唯一出口只剩从目录重建。三处出口要共用同一条形态闸。
+test('A3-STORAGE-03：中断恢复的临时书目带形态非法章节名时拒绝写回（NO_BOOK）', async () => {
+  const root = await mkTmp();
+  const cases = [
+    ['保留名残留', 'CON.txt'],
+    ['子目录残留', `第一卷${path.sep}001-起风.txt`],
+    ['非 txt 残留', '001-起风.md']
+  ];
+  for (const [folder, badFile] of cases) {
+    const bookPath = path.join(root, folder);
+    await fs.mkdir(bookPath);
+    const meta = {
+      version: 1,
+      schemaVersion: 1,
+      id: `b_${folder}`,
+      title: folder,
+      titleTemplate: '第{num}章：{name}',
+      fileSeq: 1,
+      chapters: [{ id: 'ch_001', file: badFile, name: '起风', createdAt: new Date().toISOString() }],
+      lastOpenChapterId: 'ch_001',
+      createdAt: new Date().toISOString()
+    };
+    const tempPath = path.join(bookPath, '.repair-meta.json');
+    await fs.writeFile(tempPath, JSON.stringify(meta), 'utf8');
+    await assert.rejects(
+      () => storage.readBookMeta(bookPath),
+      (err) => err.code === 'NO_BOOK',
+      `${badFile} 不许被中断恢复写成正式书目`
+    );
+    assert.equal(await storage.exists(path.join(bookPath, '书目.json')), false, '形态非法：一个书目字节都不写');
+    assert.equal(await storage.exists(tempPath), true, '现场保留，交给人工 / 修复入口处理');
+  }
+});

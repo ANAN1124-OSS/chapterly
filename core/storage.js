@@ -530,6 +530,27 @@ function validateRestorableMeta(meta) {
   return { meta: migrated, duplicateRepairs };
 }
 
+// A3-STORAGE-03（第三轮审计·低）：修复出口共用的章节文件形态闸。repair.js 的「从目录重建」「从
+// .bak 恢复」两个出口都会在写盘前逐条过 storage.assertChapterFile，但读侧的中断恢复对账
+// （recoverInterruptedRepair）是第三个出口、以前只过 validateRestorableMeta —— 旧版本 / 外部工具
+// 留下的 .repair-meta.json 里带 CON.txt / 子目录路径 / 非 .txt 时会被直接写成正式书目，那一条打开
+// 就 BAD_PATH，唯一出口只剩从目录重建。这里把「逐条能不能当章节文件」收成唯一一份：调用方只负责
+// 各自的错误码与文案，判定口径不再各写一遍。
+// 返回 null = 全部合法；否则 { index, message }（第 index 条 + 脱敏后的原因）。
+function chapterFileShapesProblem(bookPath, chapters) {
+  const list = Array.isArray(chapters) ? chapters : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const file = list[i] && list[i].file;
+    try {
+      assertChapterFile(bookPath, file);
+    } catch (err) {
+      if (!(err instanceof StorageError)) throw err;
+      return { index: i, message: errorText.describeForUi(err).message };
+    }
+  }
+  return null;
+}
+
 // RECOV-01（B 面）：读侧对账「旧版本修复中途崩溃」留下的现场 —— 书目.json 缺失、.repair-meta.json
 // 还在（完整的新书目）。临时文件能过读侧同一道形状闸门时，先原子写回 书目.json 再继续读；书重新
 // 出现在书架 / 能打开，不需要作者手工改名。坏临时文件 / 写不进去都只回 false（照旧按 NO_BOOK 处理，
@@ -564,6 +585,9 @@ async function recoverInterruptedRepair(bookPath) {
   } catch {
     return false;
   }
+  // A3-STORAGE-03：第三个修复出口也要过章节文件形态闸（与 repair.js 的重建 / .bak 恢复同一份判定）。
+  // 过不了照旧按「没有可恢复的书目」处理：不写、不删现场，调用方按 NO_BOOK 引导作者去修复入口。
+  if (chapterFileShapesProblem(bookPath, checked.meta.chapters)) return false;
   try {
     // A2-REPAIR-02：写回之前再看一眼主书目 —— 读临时文件这段时间里，书目可能已经被另一路修复 /
     // 同步盘补回来了（刚完成的重建结果比这份更旧的崩溃残留可信），这时不许拿残留静默覆盖它。
@@ -3518,6 +3542,8 @@ module.exports = {
   prepareBookMeta,
   // WP8（X-N4）：读取侧的「形状 + 条数上限 + 缺重 id 清洗」闸门，修复流程在交换 .bak 前共用
   validateRestorableMeta,
+  // A3-STORAGE-03：章节文件形态闸的唯一一份判定（repair 的两个写出口 + 读侧中断恢复共用）
+  chapterFileShapesProblem,
   // 审计修复 #55（M6）：三个底层写入口内置书锁 —— 新增写入口直接从 exports 取用时不会再漏锁。
   // withBookLock 已支持同书重入（见 heldBookLocks），所以 chapter:save 在锁内调用这几个入口不会死锁。
   writeBookMeta: lockedWriteEntry(writeBookMeta),
