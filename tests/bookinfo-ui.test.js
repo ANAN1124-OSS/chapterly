@@ -361,10 +361,46 @@ test('saveBookInfoDialog：没有变化时提示「没有变化」；失败时�
   const dom = makeDocument();
   const fail = build({ dom, saveError: '书目只读' });
   fail.state.bookInfoBook = makeBook();
+  dom.map.get('bookinfo-author').value = '新作者'; // A3-BOOKINFO-01：没改字段的保存不再发 IPC
   const res = await fail.ui.saveBookInfoDialog();
   assert.deepEqual(res, { ok: false, message: '书目只读' });
   assert.equal(dom.map.get('bookinfo-error').textContent, '保存失败：书目只读');
   assert.equal(fail.state.bookInfoBook !== null, true, '失败不关弹层');
+});
+
+// A3-BOOKINFO-01（第三轮审计·中）：保存只提交相对「开窗时那一版」改过的字段。
+// 旧实现把表单四个字段整份回写，存储层「读最新书目再合并」的防覆盖意图被废掉：另一个窗口刚存的
+// 作者 / 分组 / 标签 / 简介会被开窗快照的旧值静默盖回去（界面还报「已保存」）。
+test('A3-BOOKINFO-01：只提交改过的字段，别的窗口刚存的字段不被陈旧快照回退', async () => {
+  const dom = makeDocument();
+  const ctx = build({ dom });
+  const book = makeBook({ author: '开窗时的作者', group: '开窗时的分组', tags: ['甲'], brief: '开窗时的简介' });
+  assert.equal(ctx.ui.openBookInfoDialog(book), true);
+  assert.equal(dom.map.get('bookinfo-author').value, '开窗时的作者', '前置：表单填的是开窗快照');
+
+  // 另一个窗口把作者 / 分组 / 简介都改了（本窗口看不到）；本窗口只改标签。
+  dom.map.get('bookinfo-tags').value = '乙、丙';
+  const res = await ctx.ui.saveBookInfoDialog();
+
+  assert.deepEqual(res, { ok: true, changed: true });
+  assert.equal(ctx.calls.updateBookInfo.length, 1);
+  const [path, patch] = ctx.calls.updateBookInfo[0];
+  assert.equal(path, '/书库/书甲');
+  assert.deepEqual(
+    patch,
+    { tags: ['乙', '丙'] },
+    '没改的字段一个都不许提交（否则会把别的窗口刚存的值静默回退）'
+  );
+
+  // 只把标签写成「同样的值（带多余空格 / 重复）」不算修改 → 不写盘，提示没有变化。
+  const dom2 = makeDocument();
+  const ctx2 = build({ dom: dom2 });
+  assert.equal(ctx2.ui.openBookInfoDialog(makeBook({ tags: ['甲'] })), true);
+  dom2.map.get('bookinfo-tags').value = ' 甲、甲 ';
+  const noop = await ctx2.ui.saveBookInfoDialog();
+  assert.deepEqual(noop, { ok: true, changed: false });
+  assert.equal(ctx2.calls.updateBookInfo.length, 0, '清洗后没变化的保存不写盘');
+  assert.deepEqual(ctx2.calls.toast, [['书籍信息没有变化', undefined]]);
 });
 
 // ---------- 书架渲染 ----------
@@ -817,8 +853,10 @@ test('setupBookinfoUi：弹层 Enter 提交 / 取消 / 保存 / 分组筛选四�
   const backdrop = dom.map.get('bookinfo-backdrop');
   assert.deepEqual(backdrop._listeners.map((l) => l.type), ['keydown']);
 
-  // Enter → 保存（先摆一个可保存的书）
+  // Enter → 保存（先摆一个可保存的书；A3-BOOKINFO-01 起「一个字段都没改」不再发 IPC，
+  // 这里先改一个字段，才是在测保存绑定本身）
   ctx.state.bookInfoBook = makeBook();
+  dom.map.get('bookinfo-author').value = '新作者';
   let saved = 0;
   const origSave = ctx.host.api.updateBookInfo;
   ctx.host.api.updateBookInfo = async (...args) => { saved += 1; return origSave(...args); };
@@ -858,6 +896,7 @@ test('setupBookinfoUi：弹层 Enter 提交 / 取消 / 保存 / 分组筛选四�
     // 再摆一本书测保存按钮——否则第二次会被守卫正确地挡掉。
     await new Promise((resolve) => setImmediate(resolve));
     ctx.state.bookInfoBook = makeBook();
+    dom.map.get('bookinfo-author').value = '又改了一个作者';
     dom.map.get('btn-bookinfo-save')._fire('click');
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(saved, before + 1, '保存按钮也触发保存');
@@ -912,7 +951,9 @@ test('输入法组字中按 Enter 不触发 updateBookInfo（V73）', async () =
   assert.equal(prevented, 0, 'keyCode 229 的 Enter 也不该拦默认行为');
   assert.equal(dom.map.get('bookinfo-backdrop').classList.contains('hidden'), false, '弹层仍开着');
 
-  // 组字结束后的普通 Enter 仍是提交（旧行为不变）
+  // 组字结束后的普通 Enter 仍是提交（旧行为不变）；A3-BOOKINFO-01 起先改一个字段
+  //（一个字段都没改的保存不再发 IPC），这里测的是「Enter 触发保存」本身。
+  dom.map.get('bookinfo-author').value = '组字结束后填的作者';
   backdrop._fire('keydown', {
     key: 'Enter',
     target: { id: 'bookinfo-author', tagName: 'INPUT' },
@@ -936,6 +977,7 @@ test('连按两次只调用一次 updateBookInfo（V75）', async () => {
   };
   const ctx = build({ dom, call });
   ctx.state.bookInfoBook = makeBook();
+  dom.map.get('bookinfo-author').value = '新作者';
   const first = ctx.ui.saveBookInfoDialog();
   const second = await ctx.ui.saveBookInfoDialog();
   assert.equal(ipcCount, 1, '第一次还没回来时，连按的第二次不该再发 IPC');
@@ -962,6 +1004,7 @@ test('RSHE-B-02：同一本书关掉重开时，在飞保存的收尾不许关�
   const ctx = build({ dom, call });
   const book = makeBook();
   assert.equal(ctx.ui.openBookInfoDialog(book), true);
+  dom.map.get('bookinfo-author').value = '第一次的修改';
   const first = ctx.ui.saveBookInfoDialog(); // 在飞
   assert.equal(ipcCount, 1);
   // 作者没等回来：关掉弹层、又对同一本书重开并继续输入
@@ -1430,6 +1473,7 @@ test('saveBookInfoDialog（WP-15 / C15）：A 在飞时切到 B 再保存 → B 
   const bookA = makeBook({ author: '甲作者', brief: '甲简介' });
   const bookB = makeBook({ path: '/书库/书乙', folder: '书乙', title: '书乙', author: '乙作者', brief: '乙简介' });
   assert.equal(ctx.ui.openBookInfoDialog(bookA), true);
+  dom.map.get('bookinfo-author').value = '甲作者（改过）';
   const inFlight = ctx.ui.saveBookInfoDialog();
   assert.equal(ctx.ui.openBookInfoDialog(bookB), true);
   assert.equal(dom.map.get('bookinfo-error').textContent, '', 'B 的弹层初始没有错误');
@@ -1457,6 +1501,7 @@ test('saveBookInfoDialog（WP-15 / C15）：A 的失败回执不写进 B 的弹�
   const bookA = makeBook({ author: '甲作者', brief: '甲简介' });
   const bookB = makeBook({ path: '/书库/书乙', folder: '书乙', title: '书乙', author: '乙作者', brief: '乙简介' });
   ctx.ui.openBookInfoDialog(bookA);
+  dom.map.get('bookinfo-author').value = '甲作者（改过）';
   const inFlight = ctx.ui.saveBookInfoDialog();
   ctx.ui.openBookInfoDialog(bookB);
 
