@@ -366,6 +366,27 @@ test('M15（SS-04）：什么都没写进去时保持原提示；显示设置已
   assert.deepEqual(numberFail.calls.toast, [['保存设置失败：书已被删除', 'error']]);
 });
 
+// A3U-06（第三轮审计·待确认）：按书作用域在打开设置时定下，保存时却不复核 bookId —— bookId
+// 丢了（书被关掉 / 状态被清）就静默落进全局写盘分支，把按书表单当全局默认写进 config.json。
+test('A3U-06：按书作用域下 bookId 丢失时中止保存，不许静默改走全局写盘', async () => {
+  const ctx = build({ scope: 'book', bookId: 'id-1' });
+  await ctx.ui.openSettings();
+  assert.equal(ctx.state.settingsScope, 'book');
+  ctx.state.bookId = null; // 打开后书被关掉 / 渲染层状态被清
+  await ctx.ui.saveSettings();
+  assert.deepEqual(ctx.calls.setConfig, [], '按书表单绝不许当全局默认写进 config');
+  assert.deepEqual(ctx.calls.setBookDisplay, [], '没有书 id 就没法写按书覆盖');
+  assert.equal(ctx.calls.toast.length, 1);
+  assert.equal(ctx.calls.toast[0][1], 'error');
+  assert.match(ctx.calls.toast[0][0], /这本书已经关闭/);
+  assert.equal(ctx.dom.map.get('settings-backdrop').classList.contains('hidden'), false, '没保存就不关弹层');
+  // 书回来后还能正常保存（savingSettings 已复位，不是永久卡死）
+  ctx.state.bookId = 'id-1';
+  await ctx.ui.saveSettings();
+  assert.equal(ctx.calls.setBookDisplay.length, 1);
+  assert.deepEqual(ctx.calls.setBookDisplay[0][0], 'id-1');
+});
+
 test('saveSettings（全局）：关闭写作时长前 flush、setConfig payload 逐字段、刷新书架与两个词表', async () => {
   const ctx = build({ writeDurationEnabled: true });
   ctx.state.settingsScope = 'global';

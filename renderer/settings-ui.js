@@ -1021,7 +1021,15 @@
     setSettingsActionsDisabled(true);
     try {
       const form = readDisplayForm();
-      if (state.settingsScope === 'book' && state.bookId) {
+      // A3U-06：作用域在打开设置时定下，bookId 可能在保存前丢了（书被关掉 / 渲染层状态被清）。
+      // 按书保存必须用打开时的这本书；缺 bookId 时中止并提示，绝不静默落进下面的全局写盘分支
+      //（那会把按书表单当全局默认写进 config.json）。bookId 快照也保证 await 期间不会换书。
+      const bookId = state.bookId;
+      if (state.settingsScope === 'book') {
+        if (!bookId) {
+          toast('这本书已经关闭，按书设置没有保存；请重新打开这本书后再试', 'error');
+          return;
+        }
         // 章号是书目字段（不是 bookDisplay）：先按需写 书目.json，再存显示设置
         const numberingEl = $('settings-chapter-numbering');
         const numberingWanted = numberingEl && numberingEl.value === 'volume' ? 'volume' : 'continuous';
@@ -1038,7 +1046,7 @@
             numberingWritten = true;
             if (saved && saved.meta) applyChapterNumbering(saved.meta);
           }
-          const display = await call(api.setBookDisplay, state.bookId, form);
+          const display = await call(api.setBookDisplay, bookId, form);
           displayWritten = true;
           state.bookDisplay = display || {};
           state.config = effectiveConfig();
