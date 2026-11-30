@@ -60,6 +60,30 @@ function registerExportIpc(host) {
   const beginReadLease =
     typeof storage.beginReadLease === 'function' ? storage.beginReadLease : () => () => {};
 
+  // A3-EXPORT-02（第三轮审计·中）：逐章读盘的有界等待。映射网络盘 / 休眠 USB 在导出途中断开、
+  // SMB 读挂起时，loadChapterText 的 await 永不结束 —— finally 不执行、只读租约常驻：界面永久停在
+  // 「正在导出…」，同书删除一直 READ_LEASE_BUSY，只能重启。每章读盘给 30 秒截止（大章 + 慢盘也够），
+  // 超时抛 EXPORT_READ_TIMEOUT，错误照常回到 IPC 层；现有的 try/finally 保证租约释放。
+  // host.exportReadDeadlineMs 只给单测注入小值用（生产不传）。
+  const EXPORT_CHAPTER_READ_MS =
+    Number.isFinite(Number(host.exportReadDeadlineMs)) && Number(host.exportReadDeadlineMs) > 0
+      ? Number(host.exportReadDeadlineMs)
+      : 30000;
+
+  async function loadChapterTextWithinDeadline(bookPath, file) {
+    const outcome = await closeGuard.withDeadline(() => storage.loadChapterText(bookPath, file), {
+      ms: EXPORT_CHAPTER_READ_MS
+    });
+    if (outcome.timedOut) {
+      throw new storage.StorageError(
+        'EXPORT_READ_TIMEOUT',
+        '读取章节超时（书所在磁盘可能已断开或无响应），本次导出 / 复制已中止；请检查目录后重试'
+      );
+    }
+    if (outcome.error) throw outcome.error;
+    return outcome.value;
+  }
+
   // 拼导出/复制用的正文：默认读磁盘；override 是编辑区里当前章的最新内容（未保存也算，只参与拼接不写盘）
   // chars 回报的是「正文字数」（去掉空白/换行，和编辑页字数统计同一口径），不是文件字节数
   // indexes 可选：只读选中的章（按范围导出用），没选中的位置留空字符串但保持下标对齐
@@ -89,7 +113,7 @@ function registerExportIpc(host) {
       const loaded = await mapLimit(batch, CHAPTER_READ_CONCURRENCY, async (slot) => {
         const index = entries[slot].index;
         if (index === overrideIndex) return override.text;
-        return (await storage.loadChapterText(bookPath, meta.chapters[index].file)).text;
+        return (await loadChapterTextWithinDeadline(bookPath, meta.chapters[index].file)).text;
       });
       for (let offset = 0; offset < batch.length; offset += 1) {
         const text = loaded[offset];
@@ -339,7 +363,7 @@ function registerExportIpc(host) {
           convertText: s2tLib.convertText,
           readText: async (index, chapter) => {
             if (index === overrideIndex) return override.text;
-            return (await storage.loadChapterText(bookPath, chapter.file)).text;
+            return (await loadChapterTextWithinDeadline(bookPath, chapter.file)).text;
           },
           onChunk: (chunk) => write(chunk)
         });
@@ -417,7 +441,7 @@ function registerExportIpc(host) {
       const text =
         index === overrideIndex
           ? prepared.override.text
-          : (await storage.loadChapterText(bookPath, chapter.file)).text;
+          : (await loadChapterTextWithinDeadline(bookPath, chapter.file)).text;
       if (!countedChapters.has(index)) {
         countedChapters.add(index);
         chars += chaptersLib.countChars(text);

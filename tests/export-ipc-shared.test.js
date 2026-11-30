@@ -25,7 +25,7 @@ const tmpCleanup = require('./tmp-cleanup');
 // TB-02：临时目录统一经 tests/tmp-cleanup.js 的 mkTmp（mkdtemp + 登记回收）。
 const mkTmp = (prefix = 'cw-export-shared-') => tmpCleanup.mkTmp(prefix);
 
-function makeHost({ targetPath, canceled = false, readHook = null, docxLib: docxLibOverride = null, epubLib: epubLibOverride = null, booksRoot = '', config = {}, fsOverride = null } = {}) {
+function makeHost({ targetPath, canceled = false, readHook = null, docxLib: docxLibOverride = null, epubLib: epubLibOverride = null, booksRoot = '', config = {}, fsOverride = null, hangsOnRead = false, exportDeadlineMs = 0 } = {}) {
   const channels = new Map();
   const calls = { dialogs: [], exportDirs: [], reads: 0 };
   const host = {
@@ -37,6 +37,8 @@ function makeHost({ targetPath, canceled = false, readHook = null, docxLib: docx
       readBookMeta: (bookPath) => storage.readBookMeta(bookPath),
       loadChapterText: async (bookPath, file) => {
         calls.reads += 1;
+        // A3-EXPORT-02：模拟网络盘挂起 —— 永不 resolve 的读盘
+        if (hangsOnRead) return new Promise(() => {});
         if (readHook) await readHook(bookPath, file);
         return storage.loadChapterText(bookPath, file);
       },
@@ -65,7 +67,9 @@ function makeHost({ targetPath, canceled = false, readHook = null, docxLib: docx
     },
     rememberExportDir: async (dir) => { calls.exportDirs.push(dir); },
     atomicWriteFile: atomic.atomicWriteFile,
-    atomicWriteFileStream: atomic.atomicWriteFileStream
+    atomicWriteFileStream: atomic.atomicWriteFileStream,
+    // A3-EXPORT-02：只给单测注入小截止值（生产不传，默认 30 秒）
+    exportReadDeadlineMs: exportDeadlineMs
   };
   exportIpc.register(host);
   return { channels, calls };
@@ -275,6 +279,55 @@ test('A3-EXPORT-01：共享别名（realpath 认不出）经文件身份识别�
   }
   assert.deepEqual(await fs.readFile(chapterPath), beforeChapter, '章节正文一个字节不动');
   assert.deepEqual(await fs.readdir(aliasDir), [], '别名落点目录里不许写出导出产物');
+});
+
+// A3-EXPORT-02（第三轮审计·中）：三导出 / 整本复制的逐章读盘以前没有截止 —— 映射网络盘 / 休眠 USB
+// 在导出途中断开、SMB 读挂起时 await 永不结束、finally 不执行，只读租约常驻：界面永久停在
+// 「正在导出…」，同书删除一直 READ_LEASE_BUSY，只能重启。现在每章读盘套有界等待
+// （host.exportReadDeadlineMs 给单测注入 30ms），超时抛 EXPORT_READ_TIMEOUT，租约照常释放。
+const LOOP_GUARD = Symbol('export-loop-guard');
+async function waitWithLoopGuard(promise, timeoutMs = 5000) {
+  let timer = null;
+  const guard = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(LOOP_GUARD), timeoutMs);
+  });
+  try {
+    const result = await Promise.race([promise, guard]);
+    assert.notEqual(result, LOOP_GUARD, `导出必须在 ${timeoutMs}ms 内自己结束（不许永远挂住）`);
+    return result;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+test('A3-EXPORT-02：章节读盘挂起时导出有界失败、租约释放（三导出 + 整本复制）', async () => {
+  const dir = await mkTmp();
+  const root = path.join(dir, '书库');
+  await fs.mkdir(root, { recursive: true });
+  const bookPath = await makeBook(root);
+  for (const channel of ['book:export', 'book:export-epub', 'book:export-docx', 'book:copy']) {
+    const target = path.join(dir, `${channel.replace(':', '-')}.out`);
+    const { channels, calls } = makeHost({
+      targetPath: target,
+      booksRoot: root,
+      hangsOnRead: true,
+      exportDeadlineMs: 30
+    });
+    await assert.rejects(
+      () => waitWithLoopGuard(channels.get(channel)(bookPath, null, null), 5000),
+      (err) => err && err.code === 'EXPORT_READ_TIMEOUT' && /超时/.test(err.message),
+      `${channel}：读盘挂起必须有界失败`
+    );
+    assert.equal(calls.reads, 1, `${channel}：只尝试读取挂起的那一章`);
+    // 租约已释放：同书删除不再被 READ_LEASE_BUSY 拦下（否则删书一直忙到重启）
+    assert.doesNotThrow(
+      () => storage.assertBookNotBusy(bookPath, 'win-any', 'delete'),
+      `${channel}：超时后只读租约必须释放`
+    );
+    if (channel !== 'book:copy') {
+      await assert.rejects(() => fs.stat(target), /ENOENT/, `${channel}：超时不许留下导出产物`);
+    }
+  }
 });
 
 // 五-M33（IE-02）：导出 / 整本复制是只读长流程 —— 不拿书写锁（会阻塞同书正常保存），但同窗口
