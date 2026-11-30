@@ -137,12 +137,17 @@ function registerExportIpc(host) {
   // A3-EXPORT-03（2026-11-30 第三轮审计）：override 的正文闸要在「范围解析之后」才判 —— 旧实现
   // 先 sanitizeOverride（>500 万字直接 TEXT_TOO_LARGE）再解析范围，选另一卷导出 / 复制整本时
   // 当前卷里那章 5M–30M 的未保存正文会把整次操作封死（错误只说正文太长，用户不知道换范围就能导）。
-  // 现在先算 override 章在不在本次范围内：不在就整个忽略（回 includedUnsaved:false），只有真要
-  // 用它拼正文时才过 5M 闸（范围内超限仍按 TEXT_TOO_LARGE 拒绝，不许绕过正文上限）。
+  // 现在先按章身份（chapterId / chapterFile）算 override 章在不在本次范围内：不在就整个忽略
+  // （回 includedUnsaved:false）；在范围内才校验正文 —— 超 5M 仍按 TEXT_TOO_LARGE 拒绝，正文类型
+  // 不对仍按 BAD_TEXT 拒绝（IPC 边界的既有契约，不许因为「先看范围」被顺手放过）。
+  // 不能拿 exporter.chapterIndexOf 判范围：它要求 text 是字符串，坏类型会先被判成「没匹配到」而
+  // 静默忽略，等于把范围内的坏 override 放过去（收尾轮 E2E 61f 抓出）。
   function gateOverrideForPlan(meta, override, indexes) {
-    const index = exporter.chapterIndexOf(meta, override);
+    const index = exporter.chapterRefIndex(meta, override);
     if (index < 0 || !indexes.includes(index)) return { index: -1, override: null };
-    return { index, override: ipcLimits.sanitizeOverride(override) };
+    const safeOverride = ipcLimits.sanitizeOverride(override);
+    if (!safeOverride || typeof safeOverride.text !== 'string') return { index: -1, override: null };
+    return { index, override: safeOverride };
   }
 
   // v0.9 C-5：override / range 先过 core/ipc-limits.js——正文超过 500 万字报 TEXT_TOO_LARGE，

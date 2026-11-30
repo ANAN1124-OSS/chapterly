@@ -459,6 +459,31 @@ test('EXPORT-01：落点经联接指进书库 → 按真实路径拒绝，章节
 // 老版 raw 导入 / 外部换入的 5M–30M 字章处于未保存状态时，导出任意范围（甚至另一卷）与整本复制
 // 都会被 TEXT_TOO_LARGE 封死，而错误只说「正文太长」。现在先解析范围：override 章不在本次范围内
 // 就整个忽略（includedUnsaved:false），只有真要用它拼正文时才过 5M 闸。
+// A3-EXPORT-03（收尾轮 E2E 61f 抓出的边界）：范围判定按「章」而不是按「正文类型」——override 的
+// chapterId 命中本次范围时，坏正文类型仍要按 BAD_TEXT 拒绝（IPC 边界的既有契约）；范围外的坏正文
+// 整个忽略，不许把范围外那章的脏数据变成整次导出的错误。
+test('A3-EXPORT-03：范围内 override 正文类型不对仍按 BAD_TEXT 拒绝，范围外的坏正文整个忽略', async () => {
+  const dir = await mkTmp();
+  const root = path.join(dir, '书库');
+  await fs.mkdir(root, { recursive: true });
+  const bookPath = await makeBook(root);
+  await storage.createChapterWithText(bookPath, { insertIndex: 1, name: '第二章', text: '第二章正文。' });
+  const meta = await storage.readBookMeta(bookPath);
+  const { channels } = makeHost({ targetPath: path.join(dir, '坏类型.txt') });
+  await assert.rejects(
+    () => channels.get('book:export-plan')(bookPath, { chapterId: meta.chapters[0].id, text: 123 }, null),
+    (err) => err && err.code === 'BAD_TEXT',
+    '范围内那章的 override 正文类型不对仍必须报 BAD_TEXT'
+  );
+  const plan = await channels.get('book:export-plan')(
+    bookPath,
+    { chapterId: meta.chapters[1].id, text: 123 },
+    { mode: 'range', from: 1, to: 1 }
+  );
+  assert.equal(plan.chapterCount, 1);
+  assert.equal(plan.includedUnsaved, false, '范围外那章的坏正文不该参与本次导出');
+});
+
 test('A3-EXPORT-03：override 章不在导出范围时不再被 5M 闸封死（includedUnsaved:false）', async () => {
   const dir = await mkTmp();
   const root = path.join(dir, '书库');
