@@ -241,6 +241,24 @@ test('显示排版配置：脏数据被夹到合理范围', () => {
   assert.equal(sanitize({ editorPaper: 'kraft' }).editorPaper, 'kraft');
 });
 
+// A3-CONFIG-04（2026-11-30 第三轮审计）：KNOWN-CONFIG 只把「全局」editorPageWidth 改成只认
+// 有限正数，按书覆盖那条还走 Number() —— true→600、[900]→900，同一坏类型在全局 / 按书两处
+// 行为不一致。按书覆盖必须同口径：不是 number 的有限正值就回 0（跟随全局）。
+test('A3-CONFIG-04：按书 editorPageWidth 与全局同口径（true / 数组 / 字符串回 0，数字照旧）', () => {
+  const cleaned = sanitize({
+    bookDisplay: {
+      'book-true': { editorPageWidth: true },
+      'book-array': { editorPageWidth: [900] },
+      'book-string': { editorPageWidth: '900' },
+      'book-number': { editorPageWidth: 900 }
+    }
+  });
+  assert.equal(cleaned.bookDisplay['book-true'].editorPageWidth, 0, 'true 不是宽度，不能夹成 600');
+  assert.equal(cleaned.bookDisplay['book-array'].editorPageWidth, 0, '数组不是宽度，不能变成 900');
+  assert.equal(cleaned.bookDisplay['book-string'].editorPageWidth, 0, '字符串不是宽度（与全局同口径）');
+  assert.equal(cleaned.bookDisplay['book-number'].editorPageWidth, 900, '合法数字照旧');
+});
+
 test('自定义字体：没有字体文件时回落内置字体', () => {
   assert.equal(sanitize({ editorFont: 'custom' }).editorFont, 'serif', '缺路径不能停在 custom');
   const custom = sanitize({

@@ -195,9 +195,10 @@ function sanitizeBookDisplayEntry(raw) {
     out.editorLetterSpacing = clampFloat(raw.editorLetterSpacing, 0, 0.2, DEFAULTS.editorLetterSpacing);
   }
   if (has('editorPageWidth')) {
-    const width = Number(raw.editorPageWidth);
-    out.editorPageWidth = Number.isFinite(width) && width > 0
-      ? clampRoundedInt(width, 600, 1600, DEFAULTS.editorPageWidth)
+    // A3-CONFIG-04（2026-11-30 第三轮审计）：与全局同口径 —— 只认 number 的有限正值，
+    // true / [900] / '900' 这类坏类型一律回 0（跟随全局通栏），不再被 Number() 悄悄夹成 600 / 900。
+    out.editorPageWidth = typeof raw.editorPageWidth === 'number' && Number.isFinite(raw.editorPageWidth) && raw.editorPageWidth > 0
+      ? clampRoundedInt(raw.editorPageWidth, 600, 1600, DEFAULTS.editorPageWidth)
       : 0;
   }
   if (has('editorPaddingX')) out.editorPaddingX = clampRoundedInt(raw.editorPaddingX, 16, 200, DEFAULTS.editorPaddingX);
