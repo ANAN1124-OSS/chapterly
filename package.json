@@ -11,6 +11,7 @@
     "test": "node scripts/run-tests.js \"tests/**/*.test.js\"",
     "lint": "node scripts/lint-gate.js",
     "version:sync": "node scripts/version-sync.js",
+    "release:verify": "node scripts/version-sync.js --check --check-tag",
     "e2e": "node scripts/run-e2e.js",
     "e2e:scope": "node scripts/e2e-scope.js",
     "assembly:sync": "node scripts/assembly-sync.js --write",

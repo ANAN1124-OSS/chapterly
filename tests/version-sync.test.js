@@ -403,6 +403,59 @@ test('A3-GATE-02：部分运行不覆盖全量计数锚；--check 拒绝非全�
   assert.equal(isFullRun(['tests/version-sync.test.js']), false, '只跑部分文件时不能标全量');
 });
 
+// A3-GATE-04（2026-11-30 第三轮审计）：版本锚点族只校验文件互相对得上，从不看 git tag ——
+// 发布时打了 v2.2.4 而 package.json 仍 2.2.3（或忘打 tag）也全绿。现在发版前跑
+// `npm run release:verify`（version-sync --check-tag）：HEAD 必须正好有一个 exact tag，
+// 且 tag 去掉 v 前缀后等于 package.json version；不一致 / 没有 tag 都红。
+test('A3-GATE-04：release:verify 校验 git tag 与 package.json 版本一致（不一致 / 没 tag 都红）', () => {
+  // 纯判定：一致绿、不一致红、没 tag 红
+  assert.deepEqual(versionSync.checkReleaseTag({ version: '1.7.2', tag: 'v1.7.2' }), []);
+  assert.match(
+    versionSync.checkReleaseTag({ version: '1.7.2', tag: 'v1.7.1' }).join('\n'),
+    /tag 是 v1\.7\.1.*package\.json 是 1\.7\.2/
+  );
+  assert.match(
+    versionSync.checkReleaseTag({ version: '1.7.2', tag: null }).join('\n'),
+    /没有 exact git tag/
+  );
+  // 真 git 仓库：打 tag 后 gitExactTag 认得出，HEAD 前进后不再 exact
+  const tmp = tmpCleanup.mkTmpSync('cw-release-tag-');
+  try {
+    const git = (...args) =>
+      spawnSync('git', args, { cwd: tmp, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    assert.equal(git('init', '-q').status, 0, '测试需要 git（发版门禁本身就是 git tag 校验）');
+    fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({ version: '1.7.2' }), 'utf8');
+    git('add', 'package.json');
+    const commit = git(
+      '-c',
+      'user.email=test@example.com',
+      '-c',
+      'user.name=test',
+      'commit',
+      '-q',
+      '-m',
+      'release'
+    );
+    assert.equal(commit.status, 0, `临时仓库提交失败：${commit.stderr}`);
+    assert.equal(versionSync.gitExactTag(tmp), null, '还没打 tag 时必须回 null');
+    git('tag', 'v1.7.2');
+    assert.equal(versionSync.gitExactTag(tmp), 'v1.7.2', 'HEAD 正好在 tag 上时要认出 v1.7.2');
+    assert.deepEqual(
+      versionSync.checkReleaseTag({ version: '1.7.2', tag: versionSync.gitExactTag(tmp) }),
+      [],
+      'tag 与 package.json 一致时必须绿'
+    );
+    fs.writeFileSync(path.join(tmp, 'next.txt'), 'x', 'utf8');
+    git('add', 'next.txt');
+    git('-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-q', '-m', 'next');
+    assert.equal(versionSync.gitExactTag(tmp), null, 'HEAD 离开 tag 后不再 exact');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  // 发版门禁已登记成命令
+  assert.equal(PKG.scripts['release:verify'], 'node scripts/version-sync.js --check --check-tag');
+});
+
 // V221-DOC-03（2026-11-26 复核）：README 平台行的「· 当前 vX.Y.Z」是第四条版本锚点 —— 旧 --check
 // 只在 --write 时同步它，漂移不会被门禁发现。现在缺失 / 与 package.json 不一致都报红。
 test('V221-DOC-03：README 平台行的「当前 vX.Y.Z」进 --check（第四条版本锚点）', () => {

@@ -14,6 +14,8 @@
 //   node scripts/version-sync.js --write                             # 只同步版本锚点
 //   node scripts/version-sync.js --write --unit 2495 --e2e 1881      # 版本 + 计数一起同步
 //   node scripts/version-sync.js --write --date 2026-11-20           # 顺带同步 README 的发布日期
+//   node scripts/version-sync.js --check --check-tag                 # 发版门禁：HEAD 的 git tag 必须 = package.json
+//                                                                    # （npm run release:verify）
 //
 // 审计修复 #26（M1、M5、▲V309）起，`--check` 还会核对两类「结构描述」而不是只比版本号 / 计数：
 //   · README「防丢稿设计（当前保证）」的每条保证都要在锚点表里有一个可检查的实现落点，
@@ -410,6 +412,44 @@ function checkFuseDocs(readme, pkg) {
   return problems;
 }
 
+// A3-GATE-04（2026-11-30 第三轮审计）：版本锚点族以前只校验文件互相对得上，从不看 git tag ——
+// 发布时打了 v2.2.4 而 package.json 仍 2.2.3（或忘打 tag）也全绿。发版前跑
+// `npm run release:verify`（= --check --check-tag）：HEAD 必须正好有一个 exact tag，且 tag 去掉
+// v 前缀后等于 package.json version。日常 --check 不查 tag（开发中的 HEAD 本来就不在 tag 上）。
+function gitExactTag(root) {
+  try {
+    // 懒加载：日常 --check 不碰 git。
+    const { execFileSync } = require('node:child_process');
+    const out = execFileSync('git', ['describe', '--tags', '--exact-match', 'HEAD'], {
+      cwd: root || ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000
+    });
+    const tag = String(out || '').trim();
+    return tag || null;
+  } catch {
+    return null; // 没有 exact tag / 不在 git 仓库：由 checkReleaseTag 统一报
+  }
+}
+
+function checkReleaseTag(options) {
+  const problems = [];
+  const version = normalizeVersion(options && options.version);
+  const tag = options && options.tag;
+  if (!tag) {
+    problems.push(
+      `当前 HEAD 没有 exact git tag：发版前先打 v${version} 标签（git tag v${version}），再跑 npm run release:verify`
+    );
+    return problems;
+  }
+  const tagged = String(tag).startsWith('v') ? String(tag).slice(1) : String(tag);
+  if (tagged !== version) {
+    problems.push(`git tag 是 ${tag}，package.json 是 ${version}：发版 tag 与安装包版本必须一致`);
+  }
+  return problems;
+}
+
 // 校验：版本锚点全部等于 package.json 的 version；README / 验收清单的计数互相一致；
 // 给了期望计数时也逐项核对；界面 0 处静态版本串。返回问题清单（空数组 = 通过）。
 function checkDocs(options) {
@@ -629,6 +669,10 @@ function main(argv) {
     warnings
   });
   for (const warning of warnings) console.warn(`⚠ ${warning}`);
+  // A3-GATE-04：发版门禁（npm run release:verify）额外要求 HEAD 的 exact tag 与版本一致。
+  if (argv.includes('--check-tag')) {
+    for (const problem of checkReleaseTag({ version, tag: gitExactTag(ROOT) })) problems.push(problem);
+  }
   if (problems.length) {
     for (const problem of problems) console.error(`- ${problem}`);
     console.error('版本单一事实来源校验失败：改完跑 node scripts/version-sync.js --write');
@@ -656,6 +700,9 @@ module.exports = {
   checkIndexHtml,
   // A3-GATE-01 / NF-01：计数键与「实测记录读回形状」的契约由单测钉住，避免两边再各改一份。
   COUNT_LABELS,
+  // A3-GATE-04：发版前的 git tag 校验（纯判定 + git 读 tag 两步分开，单测可分别钉）。
+  checkReleaseTag,
+  gitExactTag,
   // 审计修复 #26（M1 / M5 / ▲V309）：结构描述门禁（单测可对合成 README / 临时目录单独驱动）
   checkGuaranteeAnchors,
   checkE2eGroupDocs,
