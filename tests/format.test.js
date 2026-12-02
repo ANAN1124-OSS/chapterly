@@ -435,3 +435,24 @@ test('KNOWN-FORMAT：keep 模式文末多余空行计入 blankCollapsed', () => 
   const single = format.formatText('第一段。\n\n第二段。\n', { indent: 'none', blankLines: 'keep' });
   assert.equal(single.stats.blankCollapsed, 0, '正常收尾不虚报');
 });
+
+// A4-SEARCH-03（第四轮审计·低）：整理必须一次到位（幂等）。脚本顺序是「标点 → 弯引号」，但直引号
+// 只在第二阶段才变弯：引号外侧的半角句读在第一遍看到的邻居是直引号（不是中文标点），第二遍才转 ——
+// 同一份文本要两遍才稳定，第二遍还会再写盘 / 再生成备份。现在弯引号之后补一次标点转换，一轮到固定点。
+test('A4-SEARCH-03：直引号 → 弯引号时整理一次即稳定（formatText 幂等）', () => {
+  const options = { normalizePunct: true, curlyQuotes: true };
+  const cases = [
+    '他说"你好".',
+    '"再见",他挥了挥手。',
+    '""你好',
+    '"第一段"说完,他走了.',
+    '她问:"真的吗"?'
+  ];
+  for (const source of cases) {
+    const once = formatText(source, options);
+    const twice = formatText(once.text, options);
+    assert.equal(twice.text, once.text, '第二遍不许再改：' + source);
+    assert.equal(twice.changed, false, '第二遍 changed 必须是 false：' + source);
+    assert.equal(once.text.includes('"'), false, '直引号要一次全转成弯引号：' + source);
+  }
+});

@@ -295,6 +295,14 @@ function formatText(text, rawOptions) {
       const res = convertCurlyQuotes(line);
       line = res.text;
       stats.quotesFixed += res.count;
+      // A4-SEARCH-03（第四轮审计·低）：弯引号让「引号外侧的半角句读」这一拍终于有了中文邻居 ——
+      // 第一遍标点阶段看到的是直引号（不是中文标点）所以没转。这里补一次标点转换，整理一次即到
+      // 固定点（第二遍不会再改同一处，也就不会二次写盘 / 再生成一份备份）。
+      if (options.normalizePunct) {
+        const again = convertPunct(line);
+        line = again.text;
+        stats.punctFixed += again.count;
+      }
     }
 
     paragraphs.push({ text: line, gap });
