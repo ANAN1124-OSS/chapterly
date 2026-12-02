@@ -497,9 +497,16 @@ async function copyAsTexts(sourceDir, target, txtFiles, oversized, onFileProgres
 // 1 码元、UTF-16 2 字节 / 1 码元、GBK 2 字节 / 1 码元），字节数本身不超限的文件不必整份读一遍。
 async function removeOversizedChapterCopies(target, files) {
   const removed = [];
-  for (const file of files || []) {
+  // A4-IMPORT-03（第四轮审计·低）：2 万章复制后逐个 stat 串行会让 SMB / 机械盘多等 80–400 秒。
+  // 与模块内其它清单一样按 IMPORT_STAT_CONCURRENCY 路并发 stat（保序），随后只对「字节数过闸」
+  // 的少数候选逐份读盘数码 —— 候选可能是 128MB 级大章，读盘仍保持串行、不打内存峰值。
+  const listed = Array.isArray(files) ? files : [];
+  const stated = await mapLimit(listed, IMPORT_STAT_CONCURRENCY, async (file) => {
     const dest = path.join(target, file);
     const stat = await fs.stat(dest).catch(() => null);
+    return { file, dest, stat };
+  });
+  for (const { file, dest, stat } of stated) {
     if (!stat || (typeof stat.isFile === 'function' && !stat.isFile())) continue;
     if (!(Number(stat.size) > MAX_IMPORT_CHAPTER_CHARS)) continue;
     let text;
@@ -842,9 +849,15 @@ async function readImportFile(filePath, baseName) {
 // 记 skipped / 从书目里剔掉 —— 书库里绝不发布永久打不开的章节文件。
 async function removeOversizedCopies(target, files) {
   const removed = [];
-  for (const file of files || []) {
+  // A4-IMPORT-03：与 removeOversizedChapterCopies 同一份并发口径 —— 先 8 路 stat（保序），
+  // 再按顺序删超限副本；删除本身很快，不再占用并发额度。
+  const listed = Array.isArray(files) ? files : [];
+  const stated = await mapLimit(listed, IMPORT_STAT_CONCURRENCY, async (file) => {
     const dest = path.join(target, file);
     const stat = await fs.stat(dest).catch(() => null);
+    return { file, dest, stat };
+  });
+  for (const { file, dest, stat } of stated) {
     if (!stat) continue;
     const problem = importSizeProblem(stat.size, path.basename(file, path.extname(file)));
     if (!problem) continue;
@@ -1407,6 +1420,10 @@ module.exports = {
   importSizeProblem,
   isProbablyBinary,
   hasUtf16Bom,
+  // A4-IMPORT-03：两趟复制后超限复核导出给单测钉「8 路并发、保序、不删正常文件」；
+  // 生产调用点仍只有 importBookFolder / importFolders 各一处。
+  removeOversizedCopies,
+  removeOversizedChapterCopies,
   // 审计修复 #13（E9）：来源形态判定词表已并入 core/chapter-filename.js（与「从目录重建」共用），
   // 导出这个判定给单测钉住「章节目录 / 独立小说」的分界（生产调用点仍只有 analyzeSource 一处）。
   looksLikeChapterFile

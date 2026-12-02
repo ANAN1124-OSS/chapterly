@@ -1936,3 +1936,44 @@ test('V221-IMPORT-02：闸门尺寸统计按有界并发（不再逐文件串行
   assert.ok(calls >= 12, `用例前提：每个来源文件都要 stat 一次（实际 ${calls}）`);
   assert.ok(peak > 1 && peak <= 8, `闸门统计应 >1 且 <=8 路并发，实际 ${peak}`);
 });
+// A4-IMPORT-03（第四轮审计·低）：2 万章导入复制后的两趟超限复核以前是 for...await fs.stat 串行 ——
+// 本地 SSD 多 1–2 秒，SMB / 机械盘按 2–10ms/次多等 80–400 秒，界面停在「正在收尾」且没有取消。
+// 模块里早就有 IMPORT_STAT_CONCURRENCY = 8 的口径，这两处是漏接；现在断言并发峰值不超过 8、且确实 >1。
+test('A4-IMPORT-03：复制后的超限复核按 8 路并发 stat（两趟都不再串行）', async () => {
+  const dir = await mkTmp();
+  const files = [];
+  for (let i = 0; i < 24; i += 1) {
+    const name = `${String(i + 1).padStart(3, '0')}-章.txt`;
+    files.push(name);
+    await fs.writeFile(path.join(dir, name), '短章正文', 'utf8');
+  }
+  const realStat = fs.stat;
+  let inFlight = 0;
+  let peak = 0;
+  fs.stat = async (...args) => {
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return await realStat(...args);
+    } finally {
+      inFlight -= 1;
+    }
+  };
+  try {
+    peak = 0;
+    const bytes = await importer.removeOversizedCopies(dir, files);
+    assert.deepEqual(bytes, [], '都是小文件：不该删任何一份');
+    assert.ok(peak <= 8, '并发必须封顶在 8，实际峰值 ' + peak);
+    assert.ok(peak > 1, '不许退回串行（实际峰值 ' + peak + '）');
+
+    peak = 0;
+    const chapters = await importer.removeOversizedChapterCopies(dir, files);
+    assert.deepEqual(chapters, [], '都远低于单章上限：不该删任何一份');
+    assert.ok(peak <= 8, '第二趟同样封顶 8，实际峰值 ' + peak);
+    assert.ok(peak > 1, '第二趟不许退回串行（实际峰值 ' + peak + '）');
+  } finally {
+    fs.stat = realStat;
+  }
+});
+
