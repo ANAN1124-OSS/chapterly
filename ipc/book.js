@@ -107,6 +107,12 @@ function registerBookIpc(host) {
   // A4-IPC-01：单章读 / 打开书的截止（host.readDeadlineMs 只给单测注入小值，生产默认 30 秒）。
   const READ_DEADLINE_MS = readDeadline.resolveReadDeadlineMs(host.readDeadlineMs);
 
+  // A4-SHELF-03（第四轮审计·低）：book:open 每次请求领一个自增号（按窗口）。只有「仍是这扇窗口
+  // 最新一次请求」的回包才 registerOpenBook —— 连点两本文档时，先点的 A 慢、后点的 B 快，旧回包
+  // 回来会把登记从 B 抢回 A（界面却显示 B）：别的窗口打开 A 被误拒、本窗口写 A 也被 CROSS_WINDOW_BUSY。
+  let openRequestSeq = 0;
+  const latestOpenRequest = new Map();
+
   handleBook('book:open', async (bookPath) => {
     // RACE-01：打开流程从「落盘上次章节 → 读书目 → 登记打开」走完之前，删除闸门（main.js 的
     // handleBook 包装 → storage.assertBookNotBusy(action='delete')）只看见「没被任何窗口打开」，
@@ -118,6 +124,8 @@ function registerBookIpc(host) {
     const releaseLease = beginReadLease(bookPath);
     try {
       const session = flowSession();
+      const openRequestId = (openRequestSeq += 1);
+      if (session) latestOpenRequest.set(String(session.id), openRequestId);
       // B3：读书目之前先把防抖中的「上次打开章节」落盘，保证重开书回到的是最后一次切到的章
       await flushLastOpenBeforeRead(bookPath);
       // IPC-02：查归属 → 读书目 → 登记 整段进书锁，与 book:delete 锁内的二次闸门串行：
@@ -137,7 +145,9 @@ function registerBookIpc(host) {
           );
         }
         const opened = await storage.openBook(bookPath, { skipStats: true });
-        if (session) {
+        // A4-SHELF-03：过期回包（本窗口后来又点开过别的书）只回书目，不登记 —— 登记必须反映
+        // 作者最后一次点的书，否则旧回包会把 B 的登记抢回 A。
+        if (session && latestOpenRequest.get(String(session.id)) === openRequestId) {
           const registered = storage.registerOpenBook(session.id, bookPath);
           if (!registered.ok) {
             focusSession(sessionById(registered.ownerWindowId));
