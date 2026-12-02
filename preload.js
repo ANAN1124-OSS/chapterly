@@ -257,7 +257,11 @@ const api = {
   // 避免误触最小化后声音还在响。只发空通知，是否在朗读由朗读状态机自己判。
   onWindowMinimized: (cb) => on('app:window-minimized', cb),
   reportDirty: (dirty) => ipcRenderer.send('app:dirty', Boolean(dirty)),
-  closeReady: (allowed) => ipcRenderer.send('app:close-ready', Boolean(allowed))
+  closeReady: (allowed) => ipcRenderer.send('app:close-ready', Boolean(allowed)),
+  // A4-CRASH-02：等作者选择（close-asking）= 主进程停 8 秒看门狗；真正开始写盘（close-saving）=
+  // 重新计时 —— 看门狗只量保存，不量人。
+  closeAsking: () => ipcRenderer.send('app:close-asking'),
+  closeSaving: () => ipcRenderer.send('app:close-saving')
 };
 
 // E5：4 个自检 API 只在自动化启动（process.argv 带 TEST_HOOKS_SWITCH）时挂上去。

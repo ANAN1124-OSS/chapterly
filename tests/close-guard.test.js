@@ -159,7 +159,11 @@ test('A1 静态闸门：主进程改走 8 秒 + plan / 执行器；提示文案�
   assert.deepEqual(prompt.buttons, ['继续等待', '强制退出']);
   assert.equal(prompt.defaultId, 0, '默认停在「继续等待」');
   assert.equal(prompt.cancelId, 0, 'Esc / 关弹窗也停在「继续等待」');
-  const closeFlow = extractFunctionSource(MAIN, 'setupCloseFlow');
+  // A4-CRASH-02：看门狗主体抽成 armCloseWatchdog（等作者选择时要单独停表 / 重臂），
+  // 源码闸门跟着读新落点；setupCloseFlow 仍必须调用它。
+  const closeFlow = extractFunctionSource(MAIN, 'armCloseWatchdog');
+  const closeHook = extractFunctionSource(MAIN, 'setupCloseFlow');
+  assert.match(closeHook, /armCloseWatchdog\(session\);/, '关窗流程要起看门狗（唯一落点）');
   // T7：不再用「旧字面量不存在」当通过条件（那是拿缺席当证据），改成正面钉「看门狗延时就是那个常量」。
   assert.match(closeFlow, /setTimeout\([\s\S]*, closeGuard\.CLOSE_TIMEOUT_MS\);/, '看门狗延时由 core/close-guard.js 给（不许再写字面量）');
   assert.match(closeFlow, /closeGuard\.timeoutPrompt\(\)/, '提示文案由纯函数给（单测能钉住）');
@@ -436,4 +440,26 @@ test('V221-CRASH-01/02：渲染进程崩溃时关窗直接销毁，不再等永�
     /action === 'close' && !browserWin\.isDestroyed\(\)\) \{[\s\S]{0,220}?browserWin\.destroy\(\);/g
   ) || [];
   assert.ok(destroyCloseBranch.length >= 2, `两处恢复对话框的关闭动作都要直接销毁（实际 ${destroyCloseBranch.length} 处）`);
+});
+
+
+// A4-CRASH-02（第四轮审计·中）：8 秒看门狗的现场区分 —— 等作者在三选一里选择（可能很久）不是
+// 「保存卡住」。渲染层发 app:close-asking 让主进程 clearTimeout，开始保存时发 app:close-saving
+// 重新计时；preload 必须把这两条通知暴露给渲染层。
+test('A4-CRASH-02 接线闸门：close-asking 停看门狗、close-saving 重新计时，preload 双向接通', () => {
+  const askSrc = extractBlock(MAIN, "ipcMain.on('app:close-asking'");
+  assert.match(askSrc, /clearTimeout\(session\.closeTimer\)/, '等作者选择前要停看门狗');
+  const savingSrc = extractBlock(MAIN, "ipcMain.on('app:close-saving'");
+  assert.match(savingSrc, /armCloseWatchdog\(session\)/, '开始保存时要重新计时');
+  const chain = extractFunctionSource(SAVE_CHAIN, 'handleCloseRequest');
+  const askingAt = chain.indexOf('pauseCloseWatchdog()');
+  const askingAwaitAt = chain.indexOf('await askUnsaved(');
+  assert.ok(askingAt > -1 && askingAwaitAt > askingAt, '先停看门狗，再弹三选一');
+  const savingAt = chain.indexOf('rearmCloseWatchdog()');
+  const saveAt = chain.indexOf('await saveCurrent()');
+  assert.ok(savingAt > -1 && saveAt > savingAt, '先重臂看门狗，再真正写盘');
+  assert.match(SAVE_CHAIN, /api\.closeAsking\(\)/, '停表要走 api.closeAsking（preload 的 close-asking）');
+  assert.match(SAVE_CHAIN, /api\.closeSaving\(\)/, '重臂要走 api.closeSaving（preload 的 close-saving）');
+  assert.match(PRELOAD, /'app:close-asking'/, 'preload 要暴露 close-asking');
+  assert.match(PRELOAD, /'app:close-saving'/, 'preload 要暴露 close-saving');
 });

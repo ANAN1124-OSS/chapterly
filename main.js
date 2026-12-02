@@ -1409,6 +1409,56 @@ function clampBounds(bounds) {
   }
 }
 
+// A4-CRASH-02（第四轮审计·中）：8 秒关窗看门狗只该量「写盘没有回执」，不该量「作者在读未保存
+// 三选一 / 保存失败框」。渲染层弹这类需要人决策的框之前发 app:close-asking（这里 clearTimeout），
+// 真正开始保存时发 app:close-saving（重新计时）。两条通知都只认「这扇窗口正在走关窗流程」。
+function armCloseWatchdog(session) {
+  if (!session || !session.win || session.win.isDestroyed()) return;
+  const browserWin = session.win;
+  clearTimeout(session.closeTimer);
+  session.closeTimer = setTimeout(async () => {
+    if (!session.closePending || browserWin.isDestroyed()) return;
+    const { response } = await showMessageBox(closeGuard.timeoutPrompt(), browserWin);
+    if (response === 1) {
+      session.closePending = false;
+      session.forceClose = true;
+      // A4-MAIN-01：8 秒没等到 close-ready = 渲染层可能已假死，强制退出会把编辑区里还没落盘的
+      // 正文丢掉；草稿是它唯一的磁盘副本，先置「本次会话不干净」，退出时 endSession 不许删。
+      markCrashDraftUnclean();
+      // A1（审计 E-03）：点「强制退出」不再立刻 destroy —— 先 send('app:force-close') 通知
+      // 渲染层把能存的存下来，等 500 ms 再 destroy。阈值 / 顺序 / 文案都在
+      // core/close-guard.js，单测钉住（tests/close-guard.test.js）。
+      const plan = closeGuard.forceClosePlan({ destroyed: browserWin.isDestroyed() });
+      await closeGuard.runForceCloseSteps(plan, {
+        send: () => {
+          try {
+            if (browserWin.isDestroyed()) return;
+            // 台账 #3（WP18 / 审计 R-N4）：这里必须用**字面量**发送 —— 接线清单（scripts/wiring-check.js）
+            // 只看得见 webContents.send 后面跟静态字符串的写法，以前发 plan.channel，app:force-close 被
+            // 误判成「preload 有监听、主进程没发送」的死监听。字面量与 core/close-guard.js 的
+            // FORCE_CLOSE_CHANNEL 同源；两边漂移时宁可这一拍不发（wait/destroy 照旧），也要留下日志。
+            if (closeGuard.FORCE_CLOSE_CHANNEL !== 'app:force-close') {
+              logError('force-close-channel-drift', {
+                code: 'CHANNEL_DRIFT',
+                message: '强制退出通知频道与 core/close-guard.js 不一致，本次不发送'
+              });
+              return;
+            }
+            browserWin.webContents.send('app:force-close');
+          } catch {
+            /* 窗口刚好在这一下销毁：没有渲染层可通知，继续走 destroy */
+          }
+        },
+        wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        canDestroy: () => !browserWin.isDestroyed(),
+        destroy: () => browserWin.destroy()
+      });
+    } else {
+      session.closePending = false;
+    }
+  }, closeGuard.CLOSE_TIMEOUT_MS);
+}
+
 // ---------- 关闭流程（每个窗口各自拦截；保存失败不静默退出） ----------
 function setupCloseFlow(session) {
   const browserWin = session.win;
@@ -1438,53 +1488,25 @@ function setupCloseFlow(session) {
       session.closePending = false;
       return;
     }
-    clearTimeout(session.closeTimer);
-    session.closeTimer = setTimeout(async () => {
-      if (!session.closePending || browserWin.isDestroyed()) return;
-      const { response } = await showMessageBox(closeGuard.timeoutPrompt(), browserWin);
-      if (response === 1) {
-        session.closePending = false;
-        session.forceClose = true;
-        // A4-MAIN-01：8 秒没等到 close-ready = 渲染层可能已假死，强制退出会把编辑区里还没落盘的
-        // 正文丢掉；草稿是它唯一的磁盘副本，先置「本次会话不干净」，退出时 endSession 不许删。
-        markCrashDraftUnclean();
-        // A1（审计 E-03）：点「强制退出」不再立刻 destroy —— 先 send('app:force-close') 通知
-        // 渲染层把能存的存下来，等 500 ms 再 destroy。阈值 / 顺序 / 文案都在
-        // core/close-guard.js，单测钉住（tests/close-guard.test.js）。
-        const plan = closeGuard.forceClosePlan({ destroyed: browserWin.isDestroyed() });
-        await closeGuard.runForceCloseSteps(plan, {
-          send: () => {
-            try {
-              if (browserWin.isDestroyed()) return;
-              // 台账 #3（WP18 / 审计 R-N4）：这里必须用**字面量**发送 —— 接线清单（scripts/wiring-check.js）
-              // 只看得见 webContents.send 后面跟静态字符串的写法，以前发 plan.channel，app:force-close 被
-              // 误判成「preload 有监听、主进程没发送」的死监听。字面量与 core/close-guard.js 的
-              // FORCE_CLOSE_CHANNEL 同源；两边漂移时宁可这一拍不发（wait/destroy 照旧），也要留下日志。
-              if (closeGuard.FORCE_CLOSE_CHANNEL !== 'app:force-close') {
-                logError('force-close-channel-drift', {
-                  code: 'CHANNEL_DRIFT',
-                  message: '强制退出通知频道与 core/close-guard.js 不一致，本次不发送'
-                });
-                return;
-              }
-              browserWin.webContents.send('app:force-close');
-            } catch {
-              /* 窗口刚好在这一下销毁：没有渲染层可通知，继续走 destroy */
-            }
-          },
-          wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-          canDestroy: () => !browserWin.isDestroyed(),
-          destroy: () => browserWin.destroy()
-        });
-      } else {
-        session.closePending = false;
-      }
-    }, closeGuard.CLOSE_TIMEOUT_MS);
+    armCloseWatchdog(session);
   });
 }
 
 // 关闭回执 / 脏状态上报只注册一次，按发送方窗口路由（多窗口各管各的）
 function setupCloseIpc() {
+  // A4-CRASH-02：作者在未保存三选一 / 保存失败框里读和想再久，都不是「保存卡住」。
+  // close-asking = 停表；close-saving = 真的要写盘了，重新起 8 秒。
+  ipcMain.on('app:close-asking', (event) => {
+    const session = sessionOfSender(event);
+    if (!session || !session.closePending) return;
+    clearTimeout(session.closeTimer);
+    session.closeTimer = null;
+  });
+  ipcMain.on('app:close-saving', (event) => {
+    const session = sessionOfSender(event);
+    if (!session || !session.closePending) return;
+    armCloseWatchdog(session);
+  });
   ipcMain.on('app:close-ready', async (event, allowed) => {
     const session = sessionOfSender(event);
     if (!session) return;

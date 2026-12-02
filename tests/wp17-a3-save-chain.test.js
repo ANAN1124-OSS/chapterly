@@ -182,6 +182,9 @@ function makeHost(overrides = {}) {
     modal: [],
     rescue: [],
     closeReady: [],
+    // A4-CRASH-02：等作者选择 / 开始写盘两条通知（主进程据此停表 / 重新计时）
+    closeAsking: [],
+    closeSaving: [],
     editable: 0,
     mask: [],
     loadingIdle: 0,
@@ -232,6 +235,8 @@ function makeHost(overrides = {}) {
     },
     setLastOpenChapter: async () => ({ ok: true, data: {} }),
     closeReady: (value) => counts.closeReady.push(value),
+    closeAsking: () => counts.closeAsking.push(true),
+    closeSaving: () => counts.closeSaving.push(true),
     reportDirty: () => {}
   };
   class ApiError extends Error {
@@ -305,6 +310,8 @@ function makeHost(overrides = {}) {
     longOpLocked: () => false,
     askUnsaved: async () => {
       counts.askUnsaved += 1;
+      // A4-CRASH-02：可注入闸门 —— 用来模拟「作者在三选一里还没做决定」。
+      if (overrides.askUnsavedGate) await overrides.askUnsavedGate;
       return overrides.unsavedAction || 'cancel';
     },
     escLib: { cleanupActions: () => [] },
@@ -930,4 +937,25 @@ test('A3-SAVE-02：成功回包缺 mtimeMs 时保留原基线，下次保存仍�
   rt.editorEl.value = '第二版正文';
   await rt.ui.saveCurrent();
   assert.deepEqual(seen, [111, 111], '下一次保存仍用正数 mtime 比对（不落到覆盖保存哨兵）');
+});
+
+
+// A4-CRASH-02（第四轮审计·中）：主进程的 8 秒关窗看门狗只该量「写盘卡住」，不该量「作者在读
+// 未保存三选一」。渲染层在弹三选一之前发 app:close-asking（主进程停表），真正开始保存时发
+// app:close-saving（重新计时）—— 没这两条通知，正常犹豫 8 秒就会被原生对话框误报成保存卡住。
+test('A4-CRASH-02：弹三选一前发 close-asking 停表，开始保存时发 close-saving 重新计时', async () => {
+  let releaseChoice = null;
+  const gate = new Promise((resolve) => {
+    releaseChoice = resolve;
+  });
+  const rt = makeHost({ unsavedAction: 'save', askUnsavedGate: gate });
+  const pending = rt.ui.handleCloseRequest();
+  await flush();
+  assert.deepEqual(rt.counts.closeAsking, [true], '弹三选一之前必须先发 close-asking（主进程停表）');
+  assert.deepEqual(rt.counts.closeSaving, [], '还没开始写盘：不许提前重新计时');
+
+  releaseChoice();
+  await pending;
+  assert.deepEqual(rt.counts.closeSaving, [true], '真正开始保存前要发 close-saving（主进程重新计时）');
+  assert.deepEqual(rt.counts.closeReady, [true], '保存成功且干净 → 照常放行关窗');
 });

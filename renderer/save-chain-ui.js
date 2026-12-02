@@ -532,6 +532,17 @@
     }
   }
 
+  // A4-CRASH-02：马上要让作者做决定（三选一 / 保存失败框）—— 先通知主进程停 8 秒看门狗，
+  // 否则人读得慢一点就被当成「写盘卡住」弹原生框、甚至强制退出。老宿主 / 老单测没有这两个
+  // 可选 API 时静默跳过（不新增强制契约）。
+  function pauseCloseWatchdog() {
+    if (api && typeof api.closeAsking === 'function') api.closeAsking();
+  }
+  // A4-CRASH-02：真正开始写盘了 —— 重新起 8 秒，慢盘 / 挂起的保存仍然能被看门狗兜住。
+  function rearmCloseWatchdog() {
+    if (api && typeof api.closeSaving === 'function') api.closeSaving();
+  }
+
   async function handleCloseRequest() {
     // 关窗前先把写作计时里没上报的整秒记下（异步：统计写失败也不影响关窗判断）
     await flushWriteTimer();
@@ -539,6 +550,7 @@
     // 这时直接关窗会把书留在「替换到一半」的状态，作者也不知道替换备份在哪。先问一句；
     // 「继续等待」不放行，「仍要退出」继续走下面的未保存拦截（有脏字仍会先问保存）。
     if (state.replaceBookRunning) {
+      pauseCloseWatchdog();
       const stay = await openModal({
         title: '整本替换还没完成',
         message:
@@ -571,6 +583,7 @@
         api.closeReady(true);
         return;
       }
+      pauseCloseWatchdog();
       const action = await askUnsaved({
         title: '退出前保存',
         message: '当前章节有未保存的修改，退出会丢失这些内容。',
@@ -586,6 +599,7 @@
         api.closeReady(true);
         return;
       }
+      rearmCloseWatchdog();
       const saved = await saveCurrent();
       if (!saved.ok) {
         // 五-M9：等过在途保存仍撞 BUSY（另一笔保存刚好又开始）——这是一句状态提示，不是「保存失败」；
@@ -595,6 +609,7 @@
           api.closeReady(false);
           return;
         }
+        pauseCloseWatchdog();
         const again = await openModal({
           title: '保存失败',
           message: `保存失败：${saved.message}\n仍要退出吗？`,
