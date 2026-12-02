@@ -605,3 +605,38 @@ test('A4-SETTINGS-01：根没变 / 当前书仍在新根下 → 不触发孤岛�
     '换了根就要交给自查（真正是否孤岛由 config-change-ui 的同源判据决定）'
   );
 });
+
+// A4-SETTINGS-02（第四轮审计·低）：选字体预览时 loadCustomFont 会 clear 旧 face 并注册新 face；
+// 取消 / × / Esc 只回写配置与 CSS 变量，不回滚 face —— 配置仍说 A，编辑区实际回落宋体，直到重开书。
+// 预览失败分支同样把旧 face 清了。两处都按恢复后的配置重载一次。
+test('A4-SETTINGS-02：取消字体预览后按恢复后的配置重载原自定义字体', async () => {
+  const ctx = build({
+    config: { booksRoot: '/书库', editorFont: 'custom', editorCustomFontPath: '/字体/A.ttf' },
+    fontPick: { canceled: false, path: '/字体/B.ttf', name: 'B 字体' }
+  });
+  await ctx.ui.openSettings({ scope: 'global' });
+  ctx.ui.setupSettingsUi();
+  ctx.dom.map.get('btn-pick-font')._fire('click', { type: 'click' });
+  await flush();
+  await flush();
+  assert.equal(ctx.calls.loadCustomFont.at(-1)[0], '/字体/B.ttf', '前置：预览加载的是 B');
+
+  ctx.dom.map.get('btn-settings-close')._fire('click', { type: 'click' });
+  await flush();
+  await flush();
+  assert.equal(ctx.calls.loadCustomFont.at(-1)[0], '/字体/A.ttf', '取消后要重载配置里的 A（编辑区别回落宋体）');
+});
+
+test('A4-SETTINGS-02：预览字体加载失败时回退重载当前配置的字体', async () => {
+  const ctx = build({
+    config: { booksRoot: '/书库', editorFont: 'custom', editorCustomFontPath: '/字体/A.ttf' },
+    fontPick: { canceled: false, path: '/字体/坏.ttf', name: '坏字体' },
+    fontLoadFails: '/字体/坏.ttf'
+  });
+  await ctx.ui.openSettings({ scope: 'global' });
+  ctx.ui.setupSettingsUi();
+  ctx.dom.map.get('btn-pick-font')._fire('click', { type: 'click' });
+  await flush();
+  await flush();
+  assert.equal(ctx.calls.loadCustomFont.at(-1)[0], '/字体/A.ttf', '预览失败后要恢复到配置里的 A');
+});

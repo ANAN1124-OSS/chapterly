@@ -905,6 +905,12 @@
     if (restore && state.settingsBackup) {
       state.config = state.settingsBackup;
       applyEditorStyle();
+      // A4-SETTINGS-02：预览时 loadCustomFont 已经把旧 face clear / 换成新 face；只回写配置与
+      // CSS 变量的话，编辑区会回落宋体（配置仍说 A）直到重开书。按恢复后的配置重载一次 face。
+      const restoredConfig = state.config || {};
+      if (restoredConfig.editorFont === 'custom' && restoredConfig.editorCustomFontPath) {
+        void loadCustomFont(restoredConfig.editorCustomFontPath, { silent: true });
+      }
       // 取消设置：开关 / 颜色回到打开前的生效配置（只读配置，不写盘）
       syncCaretParagraphFromConfig();
       renderWriteTimer();
@@ -1287,7 +1293,15 @@
         const picked = await call(api.pickFont);
         if (!picked || picked.canceled || !picked.path) return;
         const ok = await loadCustomFont(picked.path);
-        if (!ok) return;
+        if (!ok) {
+          // A4-SETTINGS-02：加载失败时新 face 寄存器里没有、旧 face 又被 clear 了 —— 按当前生效配置
+          // 重载一次，避免编辑区在预览失败后一直回落宋体。
+          const current = state.config || {};
+          if (current.editorFont === 'custom' && current.editorCustomFontPath) {
+            await loadCustomFont(current.editorCustomFontPath, { silent: true });
+          }
+          return;
+        }
         state.settingsFontDraft = { path: picked.path, name: picked.name };
         $('settings-font-name').value = picked.name;
         $('settings-font').value = 'custom';

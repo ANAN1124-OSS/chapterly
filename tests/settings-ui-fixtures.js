@@ -215,7 +215,12 @@ function build(options = {}) {
       // 与 renderer.js 的 effectiveConfig 同口径：生效值 = 全局配置 + 当前书的覆盖（state.config 是缓存）
       effectiveConfig: () => ({ ...(state.globalConfig || state.config || {}), ...(state.bookDisplay || {}) }),
       applySidebarWidth(w) { calls.applySidebarWidth.push(w); },
-      async loadCustomFont(path, opts) { calls.loadCustomFont.push([path, opts]); return true; },
+      async loadCustomFont(path, opts) {
+      calls.loadCustomFont.push([path, opts]);
+      // A4-SETTINGS-02：可让指定路径「预览加载失败」（真实 loadCustomFont 失败会 clear 旧 face）
+      if (options.fontLoadFails && path === options.fontLoadFails) return false;
+      return true;
+    },
       readDisplayForm: () => options.displayForm || {
         editorFont: 'serif', editorFontSize: 18, editorLineHeight: 1.95, editorLetterSpacing: 0.02,
         editorPaddingX: 56, editorPageWidth: 0, editorPaper: 'paper', caretParagraph: false, caretParagraphColor: ''
