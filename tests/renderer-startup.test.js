@@ -13,6 +13,29 @@ const path = require('node:path');
 
 const SOURCE = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'renderer.js'), 'utf8');
 
+// A4-RENDER-01（第四轮审计·低）：装配期与 init 自身的失败以前不经过任何上报通道 ——
+// installFailureGuard 在 init 第一行才装，而 api 缺失 / assertInstalled 缺模块 / 60 多个 create()
+// 都在脚本求值阶段跑；正式包没有 DevTools，console.error 等于零诊断。现在上报器在第一个模块
+// 校验之前就装上，api 缺失时直接给可见提示，init 失败也进同一条留痕通道。
+test('A4-RENDER-01：上报器早于模块装配安装，启动失败有留痕与可见提示', () => {
+  const guardAt = SOURCE.indexOf('installFailureGuard();');
+  const assertAt = SOURCE.indexOf('window.CWRendererAssembly.assertInstalled(window);');
+  assert.ok(guardAt > 0, '必须在模块装配前安装失败兜底');
+  assert.ok(assertAt > guardAt, '安装点要早于 assertInstalled（模块漏打包的抛出也要被覆盖）');
+  // api 缺失分支：先给可见提示再抛诊断错（此时还没有任何 IPC 通道）
+  const preloadAt = SOURCE.indexOf('RENDERER_PRELOAD_MISSING');
+  const preloadBlock = SOURCE.slice(preloadAt, preloadAt + 900);
+  assert.match(preloadBlock, /showStartupFailureNotice\(/, 'preload 缺失要直接给可见提示');
+  // toast 装配好后接上提示出口（装配前的失败只留痕，不因 TDZ 把错误处理器自己打挂）
+  assert.match(SOURCE, /failureToast = toast;/, 'toast 就绪后要接上提示出口');
+  // init 失败：同一份留痕 + 固定可见提示（不是只有 console）
+  assert.match(
+    SOURCE,
+    /init\(\)\.catch\(\(err\) => \{[\s\S]{0,400}?reportBackgroundFailure\('init-failed', err\)[\s\S]{0,400}?showStartupFailureNotice\(/,
+    'init 失败要走留痕 + 可见提示'
+  );
+});
+
 test('静态闸门：启动期与分隔条事件回调都不漏 unhandledrejection（E8）', () => {
   // 1) DOMContentLoaded：不再直接挂 init，而是包一层并 .catch
   assert.equal(
@@ -26,7 +49,7 @@ test('静态闸门：启动期与分隔条事件回调都不漏 unhandledrejecti
     'DOMContentLoaded 里的 init() 必须显式 .catch'
   );
   assert.ok(
-    /init\(\)\.catch\(\(err\) => \{[\s\S]{0,200}?console\.error\('启动失败'/.test(SOURCE),
+    /init\(\)\.catch\(\(err\) => \{[\s\S]{0,700}?console\.error\('启动失败'/.test(SOURCE),
     'init 失败至少留一条 console.error（不能静默吞掉）'
   );
 
