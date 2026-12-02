@@ -54,10 +54,12 @@ test('copyHistoryEntryToBook / backupCurrentToRestoreDir：三处还原共用「
 });
 
 test('单文件还原仍先建好带时间戳的反向备份目录（restoreBackupDir 返回值语义不变）', () => {
+  // A4-STORAGE-03：书内 _trash 目录统一经 ensureBookTrashDir（先确认书还在、不重建影子目录）；
+  // 语义不变：还原前先建好带时间戳的反向备份目录，再写回。
   assert.ok(
-    /const restoreDir = await uniqueTrashDir\(trashDir, RESTORE_BACKUP_PREFIX\);\s*\n\s*await ensureDir\(restoreDir\);\s*\n\s*await copyHistoryEntryToBook\(/.test(
+    /const restoreDir = await uniqueTrashDir\(trashDir, RESTORE_BACKUP_PREFIX\);[\s\S]{0,240}?await ensureBookTrashDir\(bookPath, restoreDir\);[\s\S]{0,80}?await copyHistoryEntryToBook\(/.test(
       SRC
     ),
-    '单文件还原必须先 ensureDir(restoreDir) 再写回 —— 旧行为会留下这个目录并作为 restoreBackupDir 返回'
+    '单文件还原必须先建好 restoreDir 再写回 —— 旧行为会留下这个目录并作为 restoreBackupDir 返回'
   );
 });

@@ -235,7 +235,12 @@ test('WP-34：模块自己不 require electron；依赖由 main.js 的 buildIpcH
   // 两个可变句柄必须是 getter：configStore 在 getConfig() 里懒建、activeClipboard 会被自检宿主替换
   assert.ok(MAIN.includes('getConfigStore: () => configStore'), 'configStore 必须按引用现取（getter）');
   assert.ok(MAIN.includes('getClipboard: () => activeClipboard'), '剪贴板句柄必须按引用现取（getter）');
-  assert.ok(read('ipc/proofread.js').includes('await getConfigStore().set('), '词表落盘走 getter 现取');
+  // A4-IPC-02：词表增删收编进 config 的写队列（store 方法），句柄仍按 getter 现取。
+  assert.ok(
+    read('ipc/proofread.js').includes('getConfigStore().addProofreadWordlist(') &&
+      read('ipc/proofread.js').includes('getConfigStore().removeProofreadWordlist('),
+    '词表落盘走 getter 现取（增 / 删都经 config 写队列）'
+  );
   assert.ok(read('ipc/export.js').includes('getClipboard().writeText('), '复制走 getter 现取');
   assert.equal(IPC_SOURCE.includes('configStore.set('), false, 'ipc 模块里不许直呼 configStore.set(');
   assert.equal(IPC_SOURCE.includes('activeClipboard.writeText('), false, 'ipc 模块里不许直呼 activeClipboard');
