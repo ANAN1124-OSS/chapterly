@@ -178,25 +178,19 @@ function registerProofreadIpc(host) {
     return { canceled: false, added: true, ...(await proofreadWordlistInfoNow()) };
   });
   handle('proofread:wordlists-remove', async (index, expectedCount) => {
-    const cfg = await getConfig();
-    const current = Array.isArray(cfg.proofreadWordlists) ? cfg.proofreadWordlists.slice() : [];
-    // 审计修复 #12（E8）：判型先要求 number —— Number(null / '' / false / []) 全是 0，会通过下面的
-    // 整数与边界检查，把「没带索引」的坏调用当成「删第 0 份」，静默删掉作者的第一份词表。
-    // 非 number 一律记 -1（走同一条 WORDLIST_NOT_FOUND，不新增错误码，界面文案不变）。
-    const at = typeof index === 'number' && Number.isInteger(index) ? index : -1;
-    if (at < 0 || at >= current.length) {
-      // IPC-01：同上，info 先展开、softFailure 最后，包络三字段不被词表信息覆盖。
-      return { ...(await proofreadWordlistInfoNow()), canceled: false, removed: false, ...softFailure('WORDLIST_NOT_FOUND', '这一份词表不在列表里，可能已经被移除了') };
+    // A4-IPC-02（第四轮审计·低）：判定与 splice 全部进配置写队列（removeProofreadWordlist）——
+    // 以前这里拿队列外快照 splice 后整份 set，并发的添加 / 移除会被这一份旧数组静默盖掉。
+    // 索引判型 / 越界（E8）与「点击时看到的份数」（五-M12）仍由队列内实现判定，错误码 / 文案不变。
+    const removed = await getConfigStore().removeProofreadWordlist(index, { expectedCount });
+    if (!removed.ok) {
+      const messages = {
+        WORDLIST_NOT_FOUND: '这一份词表不在列表里，可能已经被移除了',
+        WORDLIST_CHANGED: '词表列表已经变了（可能在另一个窗口改过），请确认后再移除'
+      };
+      // IPC-01：info 先展开、softFailure 最后，包络三字段不被词表信息覆盖。
+      return { ...(await proofreadWordlistInfoNow()), canceled: false, removed: false, ...softFailure(removed.code, messages[removed.code] || '这一份词表没有移除成功') };
     }
-    // 五-M12（PR-02）：索引只是渲染时看到的列表位置。两次移除交叠（快速连点 / 双窗口）时配置已经
-    // 前移，仅判边界会删到下一份。渲染层把「点击时看到的份数」一起发来；对不上就明确拒绝并回最新
-    // 列表（渲染层据此重画），绝不再按错位索引 splice。旧调用不带份数时保持既有行为。
-    if (Number.isInteger(expectedCount) && expectedCount >= 0 && expectedCount !== current.length) {
-      return { ...(await proofreadWordlistInfoNow()), canceled: false, removed: false, ...softFailure('WORDLIST_CHANGED', '词表列表已经变了（可能在另一个窗口改过），请确认后再移除') };
-    }
-    current.splice(at, 1);
-    const next = await getConfigStore().set({ proofreadWordlists: current });
-    applyConfig(next);
+    applyConfig(removed.config);
     return { canceled: false, removed: true, ...(await proofreadWordlistInfoNow()) };
   });
 

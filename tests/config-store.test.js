@@ -934,6 +934,41 @@ test('A3-IPC-01：两个窗口并发添加校对词表，两份都保留（读-�
   assert.deepEqual((await store.get()).proofreadWordlists, ['D:\\词表\\甲.txt', 'D:\\词表\\乙.txt']);
 });
 
+// A4-IPC-02（第四轮审计·低）：校对词表「移除」以前在 ipc 层拿队列外快照 splice 后整份 set ——
+// 与并发的添加 / 移除互相覆盖（添加的路径被丢弃，或一次移除被静默撤销）。现在移除也在写队列内
+// 「读 → 判份数 / 索引 → 改 → 写」，两种并发都留下彼此不吞掉的效果。
+test('A4-IPC-02：并发移除 / 一加一减都在写队列内判定，不互相覆盖', async () => {
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  await store.set({ proofreadWordlists: ['D:\\词表\\甲.txt', 'D:\\词表\\乙.txt'] });
+
+  // ① remove + remove：两次都按「点击时看到 2 份」提交 —— 队列内第二次必须发现份数已变并拒绝
+  const [a, b] = await Promise.all([
+    store.removeProofreadWordlist(0, { expectedCount: 2 }),
+    store.removeProofreadWordlist(1, { expectedCount: 2 })
+  ]);
+  assert.equal([a, b].filter((result) => result.ok).length, 1, '并发移除只许成功一次');
+  assert.equal([a, b].filter((result) => result.code === 'WORDLIST_CHANGED').length, 1, '另一次明确回 WORDLIST_CHANGED');
+  assert.equal((await store.get()).proofreadWordlists.length, 1, '只移除一份');
+
+  // ② add + remove（不带份数）：队列化后两步都生效；旧实现会让后写的整份快照把前一步吞掉
+  await store.set({ proofreadWordlists: ['D:\\词表\\甲.txt'] });
+  const [added, removed] = await Promise.all([
+    store.addProofreadWordlist('D:\\词表\\乙.txt'),
+    store.removeProofreadWordlist(0)
+  ]);
+  assert.equal(added.ok, true);
+  assert.equal(removed.ok, true);
+  assert.deepEqual((await store.get()).proofreadWordlists, ['D:\\词表\\乙.txt'], '加乙、删甲，两步都生效');
+
+  // ③ 索引非法 / 越界：回 WORDLIST_NOT_FOUND，不改配置
+  const before = (await store.get()).proofreadWordlists.slice();
+  assert.equal((await store.removeProofreadWordlist(-1)).code, 'WORDLIST_NOT_FOUND');
+  assert.equal((await store.removeProofreadWordlist(9)).code, 'WORDLIST_NOT_FOUND');
+  assert.equal((await store.removeProofreadWordlist('0')).code, 'WORDLIST_NOT_FOUND');
+  assert.deepEqual((await store.get()).proofreadWordlists, before);
+});
+
 // RNDS-03（低）：bookGroups 的增量写。旧接口只接整表 —— 两个窗口各自「读快照 → 追加 → 整表写回」
 // 时，后写者会用自己那份旧快照把先写者刚加的空分组静默盖掉。现在 add / remove 进配置写队列，
 // 用队列内刚读到的 current 重算（改名 / 合并 = remove 旧名 + add 新名）。

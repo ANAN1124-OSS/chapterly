@@ -1085,6 +1085,35 @@ function createConfigStore(userDataDir, deps = {}) {
     });
   }
 
+  // A4-IPC-02（第四轮审计·低）：校对词表的「移除」与添加同一条纪律 —— 读-改-写整段在配置写队列内，
+  // 用队列内刚读到的 current 判份数 / 索引再 splice。以前 IPC 层拿队列外快照 splice 后整份 set，
+  // 并发的添加 / 移除会互相盖掉（刚添加的路径被静默丢弃，或一次移除被静默撤销）。
+  // 返回形状与 add 同族：{ ok, code, config, list }（成功）/ { ok:false, code, list }（判定失败）。
+  async function removeProofreadWordlist(index, options = {}) {
+    return enqueue(async () => {
+      await gateWrite(false);
+      const cfg = await get();
+      const current = Array.isArray(cfg.proofreadWordlists) ? cfg.proofreadWordlists.slice() : [];
+      // 审计修复 #12（E8）：判型先要求 number —— Number(null / '' / false / []) 全是 0，
+      // 不判型会把「没带索引」的坏调用当成「删第 0 份」，静默删掉作者的第一份词表。
+      const expected = options && options.expectedCount;
+      // 点击时看到的份数先判：份数已经变了时，哪怕索引也过期了，也要回「列表变了」（可重试），
+      // 而不是「不在列表里」—— 两者对界面的指引不同。
+      if (Number.isInteger(expected) && expected >= 0 && expected !== current.length) {
+        return { ok: false, code: 'WORDLIST_CHANGED', list: current.slice() };
+      }
+      const at = typeof index === 'number' && Number.isInteger(index) ? index : -1;
+      if (at < 0 || at >= current.length) {
+        return { ok: false, code: 'WORDLIST_NOT_FOUND', list: current.slice() };
+      }
+      current.splice(at, 1);
+      const next = sanitize({ ...cfg, proofreadWordlists: current });
+      await writeJson(file, next);
+      cache = next;
+      return { ok: true, config: cloneConfig(cache), list: (cache.proofreadWordlists || []).slice() };
+    });
+  }
+
   // ---------- 查找书签（v0.8-11b，提案 N11b）----------
   // 按「书 + 章」原子增 / 删；不在渲染层整份覆盖数组，两个窗口各存各的书签也不会互相吞掉。
   // 只写 userData/config.json，绝不碰书库 / 书目 / 章节文件。
@@ -1199,6 +1228,7 @@ function createConfigStore(userDataDir, deps = {}) {
     setBookDisplay,
     resetBookDisplay,
     addProofreadWordlist,
+    removeProofreadWordlist,
     listFindBookmarks,
     upsertFindBookmark,
     removeFindBookmark,
