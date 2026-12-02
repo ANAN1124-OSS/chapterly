@@ -797,6 +797,15 @@ function getCrashDraftStore() {
   return crashDraftStore;
 }
 
+// A4-MAIN-01（第四轮审计·中）：编辑区即将被销毁 / 窗口即将被强制退出时，统一置「本次会话不干净」。
+// 以前只有 render-process-gone 置位；假死强制重载、重载失败后关闭窗口、8 秒看门狗点强制退出这三条
+// 出口都不置位，will-quit → endSession 会按干净退出把本进程草稿与运行标记一起删掉 —— 那正是编辑区
+// 失联后未保存正文唯一的磁盘副本，下次启动也不再提示。幂等；开关关着时只改内存标记，不写盘。
+function markCrashDraftUnclean() {
+  const store = getCrashDraftStore();
+  if (store) store.markUnclean();
+}
+
 // 按配置开 / 关崩溃草稿会话（幂等）：开 → 写运行标记并读上次是否异常退出；关 → 清标记 + 草稿。
 // 开关默认关，所以默认启动路径这里什么都不写。
 async function syncCrashDraftSession() {
@@ -1436,6 +1445,9 @@ function setupCloseFlow(session) {
       if (response === 1) {
         session.closePending = false;
         session.forceClose = true;
+        // A4-MAIN-01：8 秒没等到 close-ready = 渲染层可能已假死，强制退出会把编辑区里还没落盘的
+        // 正文丢掉；草稿是它唯一的磁盘副本，先置「本次会话不干净」，退出时 endSession 不许删。
+        markCrashDraftUnclean();
         // A1（审计 E-03）：点「强制退出」不再立刻 destroy —— 先 send('app:force-close') 通知
         // 渲染层把能存的存下来，等 500 ms 再 destroy。阈值 / 顺序 / 文案都在
         // core/close-guard.js，单测钉住（tests/close-guard.test.js）。
@@ -2969,6 +2981,8 @@ async function createWindow({ bookPath = null, cascade = false, runAutomationFlo
         if (action === 'logs') void openLogFolderForRecovery();
         // V221-CRASH-01：重载失败的窗口渲染进程不会再来 close-ready，关闭必须直接销毁。
         else if (action === 'close' && !browserWin.isDestroyed()) {
+          // A4-MAIN-01：页面没加载出来 = 原编辑区已经没了，未保存正文只剩草稿这一份。
+          markCrashDraftUnclean();
           session.forceClose = true;
           browserWin.destroy();
         }
@@ -2978,6 +2992,9 @@ async function createWindow({ bookPath = null, cascade = false, runAutomationFlo
   const reloadWindow = () => {
     if (browserWin.isDestroyed()) return false;
     try {
+      // A4-MAIN-01：reload 会销毁当前渲染进程，编辑区里还没落盘的正文只剩草稿这一份（假死强制
+      // 重载这条路径以前不置 unclean）。先置「本次会话不干净」，退出时 endSession 不许删草稿。
+      markCrashDraftUnclean();
       recoveryReloadPending = true;
       browserWin.webContents.reload();
       return true;

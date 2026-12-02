@@ -726,3 +726,31 @@ test('S2 / T6 接线闸门：归属由主进程注入、crash:* 只对本窗口�
   );
 });
 
+// A4-MAIN-01（第四轮审计·中）：unclean 以前只钉在 render-process-gone 上，另外三条「编辑区被
+// 销毁」的出口都没置位 —— 假死强制重载、重载失败后关闭窗口、8 秒看门狗点强制退出。这些路径下
+// 未保存正文只剩草稿里那一份，will-quit → endSession 却按干净退出把它删掉（下次启动也不再提示）。
+// main.js 依赖 electron 不能 require，这里用机器清单钉住三处接线（行为面由 crash-draft.test.js 的
+// A3-CRASH-02 用例覆盖：markUnclean 后 endSession 清 0 份且 session.json 仍在）。
+test('A4-MAIN-01 接线闸门：reload / 看门狗强退 / 重载失败关闭前都置「本次会话不干净」', () => {
+  const mainSrc = read('main.js');
+  assert.match(
+    mainSrc,
+    /function markCrashDraftUnclean\(\) \{[\s\S]{0,300}?store\.markUnclean\(\)/,
+    '统一置位助手：走草稿仓库的 markUnclean（幂等）'
+  );
+  assert.match(
+    mainSrc,
+    /const reloadWindow = \(\) => \{[\s\S]{0,500}?markCrashDraftUnclean\(\)[\s\S]{0,300}?browserWin\.webContents\.reload\(\)/,
+    '重载销毁编辑区之前先置「不干净」'
+  );
+  assert.match(
+    mainSrc,
+    /if \(response === 1\) \{[\s\S]{0,600}?markCrashDraftUnclean\(\)[\s\S]{0,800}?closeGuard\.runForceCloseSteps/,
+    '看门狗「强制退出」销毁窗口前先置「不干净」'
+  );
+  assert.match(
+    mainSrc,
+    /const offerReloadFailureExit = \(message\) => \{[\s\S]{0,1200}?action === 'close'[\s\S]{0,200}?markCrashDraftUnclean\(\)[\s\S]{0,200}?browserWin\.destroy\(\)/,
+    '重载失败后「关闭窗口」销毁前先置「不干净」'
+  );
+});
