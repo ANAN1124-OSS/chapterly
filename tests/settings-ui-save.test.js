@@ -640,3 +640,33 @@ test('A4-SETTINGS-02：预览字体加载失败时回退重载当前配置的字
   await flush();
   assert.equal(ctx.calls.loadCustomFont.at(-1)[0], '/字体/A.ttf', '预览失败后要恢复到配置里的 A');
 });
+
+// A4U-08（待确认→确认）：词表 / 日志的三趟回执以前在 openSettings 末尾 A3U-07 守卫之前就渲染 ——
+// 回执迟到到弹层关闭（或关掉又重开新世代）后，旧链照样往隐藏 DOM / 新一层里写状态。
+test('A4U-08：词表 / 日志回执迟到到弹层关闭后不再渲染', async () => {
+  let releaseInfo = () => {};
+  const gate = { promise: new Promise((resolve) => {
+    releaseInfo = resolve;
+  }) };
+  const ctx = build({
+    infoGate: gate.promise,
+    sensitiveWordsDraft: 'D:/词表/敏感词.txt',
+    proofreadWordsDraft: 'D:/词表/校对.txt',
+    sensitiveInfo: { ok: true, name: '敏感词.txt', count: 3 },
+    proofreadInfo: { ok: true, name: '校对.txt', count: 4 },
+    logResult: { files: [{ bytes: 2048 }] }
+  });
+  const opening = ctx.ui.openSettings({ scope: 'global' });
+  await flush();
+  ctx.ui.closeSettings({ restore: false });
+  const before = ctx.dom.map.get('settings-sensitive-status').textContent;
+  releaseInfo();
+  await opening;
+  await flush();
+  assert.equal(
+    ctx.dom.map.get('settings-sensitive-status').textContent,
+    before,
+    '关层后的旧回执不许再写词表状态'
+  );
+  assert.doesNotMatch(String(ctx.dom.map.get('settings-sensitive-status').textContent), /敏感词\.txt/);
+});

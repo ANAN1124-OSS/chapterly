@@ -545,7 +545,7 @@
   }
 
   // 打开设置时按已保存的路径读一次词表状态（刚选的草稿直接用 pick 返回的信息，不重读）
-  async function refreshSensitiveSettingsInfo() {
+  async function refreshSensitiveSettingsInfo(seq) {
     if (!state.sensitiveWordsDraft) {
       state.sensitiveWordsInfo = null;
       renderSensitiveSettings();
@@ -556,6 +556,9 @@
     } catch (err) {
       state.sensitiveWordsInfo = { ok: false, message: `读取词表失败：${err.message}` };
     }
+    // A4U-08（待确认→确认）：render 早于 openSettings 末尾的 A3U-07 守卫 —— 回执迟到时弹层可能
+    // 已被关掉 / 重新打开（新世代），旧链不许再往旧 / 新那一层写隐藏 DOM。调用方传 seq 时在这里就判。
+    if (seq !== undefined && (seq !== settingsOpenSeq || !settingsOpen)) return state.sensitiveWordsInfo;
     renderSensitiveSettings();
     return state.sensitiveWordsInfo;
   }
@@ -618,7 +621,7 @@
   }
 
   // 打开设置时按已保存的路径读一次校对词表状态（只读，不复制词表）
-  async function refreshProofreadSettingsInfo() {
+  async function refreshProofreadSettingsInfo(seq) {
     // 多份列表也走 words-info：旧单份路径为空（V52 的典型现场）时仍要读回份数与合计词数。
     if (!state.proofreadWordsDraft && !proofreadSettingsMulti()) {
       state.proofreadWordsInfo = null;
@@ -630,6 +633,8 @@
     } catch (err) {
       state.proofreadWordsInfo = { ok: false, message: `读取校对词表失败：${err.message}` };
     }
+    // A4U-08：同敏感词词表 —— 只在仍是同一世代且弹层开着时渲染。
+    if (seq !== undefined && (seq !== settingsOpenSeq || !settingsOpen)) return state.proofreadWordsInfo;
     renderProofreadSettings();
     return state.proofreadWordsInfo;
   }
@@ -658,12 +663,14 @@
   }
 
   // 打开设置弹层时读一次日志目录（只读；写作页的按书设置里不显示这一组）
-  async function refreshLogInfo() {
+  async function refreshLogInfo(seq) {
     try {
       state.logInfo = await call(api.logInfo);
     } catch (err) {
       state.logInfo = { error: err.message };
     }
+    // A4U-08：日志目录回执同样可能迟到到弹层关闭 / 重开之后。
+    if (seq !== undefined && (seq !== settingsOpenSeq || !settingsOpen)) return state.logInfo;
     renderLogSettings();
     return state.logInfo;
   }
@@ -873,9 +880,9 @@
       // 三者互不依赖，一次并发发起，省掉两趟串行 IPC；各自的返回值、状态字段与分区渲染都不变。
       if (state.settingsScope === 'global') {
         await Promise.all([
-          refreshSensitiveSettingsInfo(),
-          refreshProofreadSettingsInfo(),
-          refreshLogInfo()
+          refreshSensitiveSettingsInfo(seq),
+          refreshProofreadSettingsInfo(seq),
+          refreshLogInfo(seq)
         ]);
         // A3U-07：与上面 stats 那一段同口径 —— 台账回来时弹层可能已经被取消关掉，旧链不许再写隐藏 DOM。
         if (seq !== settingsOpenSeq || !settingsOpen) return state.settingsScope;
