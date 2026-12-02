@@ -109,6 +109,8 @@
       if (!api || typeof api.onReplaceProgress !== 'function') return;
       api.onReplaceProgress((progress) => {
         if (!state.replaceBookRunning || !progress || !progress.total) return;
+        // A4U-03：进度带书身份 —— 别的书（整本替换在途时切了书 / 多窗口）的进度不画到当前进度位。
+        if (progress.bookPath && state.bookPath && String(progress.bookPath) !== String(state.bookPath)) return;
         const total = Number(progress.total) || 0;
         const done = Math.max(0, Math.min(Number(progress.done) || 0, total));
         showReplaceProgress(`正在整本替换：${done}/${total} 章（编辑区已暂锁）`);

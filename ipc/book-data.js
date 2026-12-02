@@ -97,7 +97,9 @@ function registerBookDataIpc(host) {
       // A3-REPLACE-02（低）：与 book:format 对称 —— 千章书整本替换要几十秒到几分钟，
       // 逐章进度照 format:progress 的口径转发给渲染层（进度条 + 编辑区长操作锁由渲染层负责）。
       return await storage.replaceInBook(bookPath, ipcLimits.sanitizeReplaceOptions(options), (progress) => {
-        sendToFlow('replace:progress', progress);
+        // A4U-03（待确认→确认）：进度要带书身份 —— 整本替换在途时切书 / 换窗口，旧书的 done/total
+        // 会画到新书的进度位；渲染层按 bookPath 丢弃不属于当前书的进度。
+        sendToFlow('replace:progress', { ...progress, bookPath });
       });
     } finally {
       // T-08：整本替换逐章重写 txt，成功后标脏索引（否则 60 秒内搜索仍拿旧位图）。

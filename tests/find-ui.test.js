@@ -1097,6 +1097,11 @@ test('A3-REPLACE-02：整本替换在途锁编辑区并显示逐章进度，完�
     false,
     '完成前不许先报完成'
   );
+  // A4U-03：进度带书身份 —— 别的书的 done/total 不许画到当前书的进度位。
+  progressCb({ done: 6, total: 10, index: 5, name: '第六章', bookPath: '/另一本书' });
+  assert.match(progressText(), /10\/10/, '别的书的进度不改当前显示');
+  progressCb({ done: 7, total: 10, index: 6, name: '第七章', bookPath: ctx.state.bookPath });
+  assert.match(progressText(), /7\/10/, '同一本书的进度照常显示');
   release();
   await running;
   assert.equal(lock.count, 0, '回执后解锁编辑区');

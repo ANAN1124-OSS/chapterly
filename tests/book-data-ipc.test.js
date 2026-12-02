@@ -318,8 +318,9 @@ test('A3-REPLACE-02：整本替换的逐章进度转成 replace:progress', async
     chaptersChanged: 2
   });
   assert.deepEqual(sent, [
-    { channel: 'replace:progress', payload: { done: 1, total: 2, index: 0, name: '第一章' } },
-    { channel: 'replace:progress', payload: { done: 2, total: 2, index: 1, name: '第二章' } }
+    // A4U-03：进度带书身份（渲染层据此丢弃别的书的进度）
+    { channel: 'replace:progress', payload: { done: 1, total: 2, index: 0, name: '第一章', bookPath: 'D:\\书库\\书' } },
+    { channel: 'replace:progress', payload: { done: 2, total: 2, index: 1, name: '第二章', bookPath: 'D:\\书库\\书' } }
   ]);
 });
 
