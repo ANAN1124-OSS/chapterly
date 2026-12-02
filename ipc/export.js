@@ -140,7 +140,15 @@ function registerExportIpc(host) {
     if (index < 0 || !indexes.includes(index)) return { index: -1, override: null };
     const safeOverride = ipcLimits.sanitizeOverride(override);
     if (!safeOverride || typeof safeOverride.text !== 'string') return { index: -1, override: null };
-    return { index, override: safeOverride };
+    // A4-EXPORT-01（第四轮审计·低）：上面用**原始**身份找到了章，但 sanitizeOverride 会按 200 字上限
+    // 丢掉超长 chapterId（安全边界），下游导出 / 复制再用清洗后的身份重算 chapterIndexOf 就变成 -1，
+    // 退回磁盘旧正文 —— 预览说「含当前章未保存内容」、产物却是旧版。这里用书目里那一章的真实身份
+    // 回填（id 必填，file 有就给），下游解析与上游命中共用同一份事实。
+    const chapter = meta && Array.isArray(meta.chapters) ? meta.chapters[index] : null;
+    if (!chapter || typeof chapter.id !== 'string' || !chapter.id) return { index: -1, override: null };
+    const stamped = { ...safeOverride, chapterId: chapter.id };
+    if (typeof chapter.file === 'string' && chapter.file) stamped.chapterFile = chapter.file;
+    return { index, override: stamped };
   }
 
   // v0.9 C-5：override / range 先过 core/ipc-limits.js——正文超过 500 万字报 TEXT_TOO_LARGE，
@@ -593,7 +601,9 @@ function registerExportIpc(host) {
     // 上限与「能打开」同口径（core/limits.js 的 MAX_CHAPTER_RESCUE_CHARS）。
     const safeRef = ipcLimits.sanitizeOverride(ref, { maxText: ipcLimits.MAX_CHAPTER_RESCUE_CHARS });
     const meta = await storage.readBookMeta(bookPath);
-    const index = exporter.chapterRefIndex(meta, safeRef);
+    // A4-EXPORT-01：身份用**原始** ref 解析（sanitizeOverride 会按 200 字上限丢掉超长 chapterId，
+    // 拿清洗后的身份再算下标会 -1、报「找不到这一章」）。正文仍只认清洗过的 safeRef。
+    const index = exporter.chapterRefIndex(meta, ref);
     if (index < 0) throw new storage.StorageError('CHAPTER_NOT_FOUND', '找不到这一章（可能刚被删除）');
     const chapter = meta.chapters[index];
     const fromEditor = Boolean(safeRef && typeof safeRef.text === 'string');

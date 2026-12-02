@@ -567,3 +567,36 @@ test('A4-IPC-01：chapter:copy-platform 读盘挂起时有界失败（EXPORT_REA
     '复制本章：读盘挂起必须有界失败'
   );
 });
+// A4-EXPORT-01（第四轮审计·低）：override 的章身份上游用**原始** chapterId 算下标（能找到章），
+// 但 sanitizeOverride 会按 200 字上限丢掉超长 id，下游导出/复制再按清洗后的身份重算 → -1，退回磁盘
+// 旧正文 —— 预览说「含当前章未保存内容」，产物却是旧版。现在命中下标后用书目里那一章的真实身份回填。
+test('A4-EXPORT-01：超长 chapter id 的未保存 override 仍能命中，产物与预览一致', async () => {
+  const dir = await mkTmp();
+  const root = path.join(dir, '书库');
+  await fs.mkdir(root, { recursive: true });
+  const bookPath = await makeBook(root);
+  // 造一个 201 字的 chapter id（手工改 / 同步盘合并 / 第三方工具可能产生）
+  const metaPath = path.join(bookPath, '书目.json');
+  const raw = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+  const longId = 'ch_' + 'i'.repeat(201);
+  raw.chapters[0].id = longId;
+  await fs.writeFile(metaPath, JSON.stringify(raw, null, 2) + '\n', 'utf8');
+
+  const override = { chapterId: longId, text: '编辑区里还没保存的新正文' };
+  const target = path.join(dir, '超长id导出.txt');
+  const host = makeHost({ targetPath: target, booksRoot: root });
+  const plan = await host.channels.get('book:export-plan')(bookPath, override, null);
+  assert.equal(plan.includedUnsaved, true, '预览要如实说「含当前章未保存内容」');
+
+  const result = await host.channels.get('book:export')(bookPath, override, null);
+  assert.equal(result.canceled, false);
+  assert.equal(result.includedUnsaved, true, '产物回执与预览同一口径');
+  const written = await fs.readFile(target, 'utf8');
+  assert.ok(written.includes('编辑区里还没保存的新正文'), '产物必须含编辑区未保存正文（不许退回磁盘旧版）');
+
+  // 复制本章同一条身份解析：修好后不许再报「找不到这一章」
+  const copied = await host.channels.get('chapter:copy-platform')(bookPath, override);
+  assert.equal(copied.empty, false, '超长 id 的复制本章也要命中');
+  assert.equal(copied.includedUnsaved, true, '复制的是编辑区那一版');
+  assert.ok(copied.chars > 0);
+});
