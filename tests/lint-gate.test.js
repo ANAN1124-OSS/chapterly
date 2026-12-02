@@ -193,3 +193,30 @@ test('A3-GATE-03：扫描清单外的顶层目录里有 .js 必须报红，SKIP_
   // 真仓库当前结构不许有漏扫目录
   assert.deepEqual(lintGate.uncoveredScanDirs(ROOT), [], '真仓库的顶层 js 目录必须都在扫描清单 / SKIP_DIRS 里');
 });
+
+// A4-GATE-02（第四轮审计·低）：反查口径以前只定义「顶层目录 ⊇ 扫描目录」，根目录新增的 .js
+// （如 worker.js）只要不在 SCAN_FILES 里就同时漏过 lint-gate 与 eslint（flat config 的 files
+// 是同一份封闭清单，未匹配文件静默跳过）。现在根目录 .js 也必须 ⊆ SCAN_FILES，否则报红。
+test('A4-GATE-02：根目录新增 .js 不在扫描清单 → SCAN_FILE_UNCOVERED（不许静默漏扫）', () => {
+  const lintGate = require('../scripts/lint-gate.js');
+  const tmp = tmpCleanup.mkTmpSync('cw-lint-rootjs-');
+  try {
+    for (const dir of lintGate.SCAN_DIRS) fs.mkdirSync(path.join(tmp, dir), { recursive: true });
+    for (const file of lintGate.SCAN_FILES) fs.writeFileSync(path.join(tmp, file), '', 'utf8');
+    fs.writeFileSync(path.join(tmp, 'worker.js'), 'module.exports = 1;\n', 'utf8');
+    assert.throws(
+      () => lintGate.collectFiles(tmp),
+      /扫描清单漏了根目录文件.*worker\.js/,
+      '根目录新 .js 不许静默漏扫'
+    );
+    assert.deepEqual(lintGate.uncoveredScanFiles(tmp), ['worker.js']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  // 真仓库：每个根目录 .js 都在清单里（main / preload / eslint.config）
+  const rootJs = fs.readdirSync(ROOT).filter((name) => name.endsWith('.js'));
+  assert.deepEqual(lintGate.uncoveredScanFiles(ROOT), [], '真仓库根目录 .js 必须全在 SCAN_FILES');
+  for (const name of rootJs) {
+    assert.ok(lintGate.SCAN_FILES.includes(name), `根目录 ${name} 没进扫描清单`);
+  }
+});

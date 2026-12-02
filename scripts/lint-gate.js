@@ -23,7 +23,9 @@ const { lintSource, summarize, exitCodeFor, formatFinding } = require('./lint-ga
 
 const ROOT = path.join(__dirname, '..');
 const SCAN_DIRS = ['core', 'renderer', 'ipc', 'scripts', 'tests'];
-const SCAN_FILES = ['main.js', 'preload.js'];
+// A4-GATE-02：根目录 .js 也是封闭清单 —— 新增根级文件（如 worker.js / eslint.config.js）
+// 必须显式登记，否则 lint-gate 与 eslint 会同时静默放过它。
+const SCAN_FILES = ['main.js', 'preload.js', 'eslint.config.js'];
 // A3-GATE-03：SKIP_DIRS 是「显式排除」的唯一出口 —— 构建产物 / 忽略目录（内部文档/、shots/ 与
 // .gitignore 同口径）里的 .js 不算漏扫，其余顶层目录只要有 .js 就必须进 SCAN_DIRS。
 const SKIP_DIRS = new Set([
@@ -109,6 +111,25 @@ function uncoveredScanDirs(root) {
   return uncovered.sort();
 }
 
+// A4-GATE-02：根目录文件反查 —— 顶层目录已有 uncoveredScanDirs，这里补齐「顶层文件 ⊆ SCAN_FILES」。
+function uncoveredScanFiles(root) {
+  const base = root || ROOT;
+  let entries;
+  try {
+    entries = fs.readdirSync(base, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const uncovered = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    if (!entry.name.endsWith('.js')) continue;
+    if (SCAN_FILES.includes(entry.name)) continue;
+    uncovered.push(entry.name);
+  }
+  return uncovered.sort();
+}
+
 function collectFiles(root) {
   const base = root || ROOT;
   const absolute = [];
@@ -131,6 +152,15 @@ function collectFiles(root) {
         '请加进扫描清单，或在 SKIP_DIRS 里显式排除并说明理由'
     );
     error.code = 'SCAN_DIR_UNCOVERED';
+    throw error;
+  }
+  const uncoveredFiles = uncoveredScanFiles(base);
+  if (uncoveredFiles.length) {
+    const error = new Error(
+      `扫描清单漏了根目录文件：${uncoveredFiles.join('、')}（不在 SCAN_FILES）——` +
+        '请加进扫描清单（eslint.config.js 的 files 也要同步）'
+    );
+    error.code = 'SCAN_FILE_UNCOVERED';
     throw error;
   }
   if (absolute.length < MIN_SCAN_FILES) {
@@ -206,4 +236,5 @@ if (require.main === module) {
   }
 }
 
-module.exports = { collectFiles, lintRepo, uncoveredScanDirs, MIN_SCAN_FILES, SCAN_DIRS, SCAN_FILES };
+module.exports = {
+  uncoveredScanFiles, collectFiles, lintRepo, uncoveredScanDirs, MIN_SCAN_FILES, SCAN_DIRS, SCAN_FILES };
