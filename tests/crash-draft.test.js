@@ -1341,3 +1341,33 @@ test('A4-CRASH-01：keep 草稿不被 8 份轮转挤掉，也不占普通草稿�
   assert.equal(normal.length, 8, '8 份轮转名额只算普通草稿：保留草稿不把别的章草稿提前挤掉');
   assert.equal(list.some((entry) => entry.draftId === kept.draftId), true, '保留草稿仍在列表里');
 });
+
+// A4-CRASH-03（第四轮审计·低）：设置里关掉崩溃草稿 = 「不留数据」，但 forceClear 以前只跳过 unclean
+// 闸，后续仍按 ownerToken / keep 过滤 —— 作者选过「先留着」的那份（可达 500 万字）和上次运行留下的
+// 草稿会永久留在 crash-drafts：关掉后 crash:* 全 DISABLED、不再 prune，界面看不到也删不掉。
+// 现在 forceClear 清目录里的每一份草稿（注释与 E2E 的承诺）。
+test('A4-CRASH-03：forceClear 清掉全部草稿（含 keep / 上次运行留下的）', async () => {
+  const root = await newRoot();
+  const first = storeAt(root, { pid: 1501, ownerToken: 'token-old' });
+  await first.beginSession();
+  const oldDraft = await first.writeDraft(draft({ chapterId: 'ch_old', text: '上次运行留下的' }), {
+    ownerToken: 'token-old'
+  });
+  await first.markKeep(oldDraft.draftId);
+
+  const second = storeAt(root, { pid: 1602, ownerToken: 'token-new' });
+  await second.beginSession();
+  const ownDraft = await second.writeDraft(draft({ chapterId: 'ch_new', text: '本次运行的' }), {
+    ownerToken: 'token-new'
+  });
+  assert.equal(ownDraft.ok, true);
+
+  const purged = await second.endSession({ forceClear: true });
+  assert.equal(purged.ok, true);
+  assert.equal(purged.cleared, 2, 'keep 草稿与上次运行的草稿都要清掉（关开关 = 不留数据）');
+  assert.equal(fsSync.existsSync(path.join(second.dir, draftLib.SESSION_FILE_NAME)), false, '运行标记也删');
+  const left = await second.listDrafts();
+  assert.deepEqual(left, [], '一份草稿都不许留在 crash-drafts');
+  const files = fsSync.readdirSync(second.dir).filter((name) => name !== draftLib.SESSION_FILE_NAME);
+  assert.deepEqual(files, [], '目录里不许再有任何草稿文件（元数据 / 正文 / 临时文件）');
+});

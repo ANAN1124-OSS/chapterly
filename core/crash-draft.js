@@ -753,8 +753,14 @@ function createCrashDraftStore(baseDir, options = {}) {
       if (!unclean || forceClear) {
         const entries = await scan();
         for (const entry of entries) {
-          if (entry.ownerToken !== ownerToken) continue;
-          if (entry.keep === true) continue;
+          // A4-CRASH-03（第四轮审计·低）：forceClear = 作者在设置里关掉崩溃草稿（「不留数据」）——
+          // 这时不再按归属 / 保留标记过滤，目录里每一份草稿都清掉。以前它只跳过 unclean 闸，后面
+          // 仍 continue 掉「上次运行留下的」和 keep 草稿：关掉后 crash:* 全部 DISABLED、不再 prune，
+          // 那份（可达 500 万字的）未保存正文就永久留在 crash-drafts，界面看不到也删不掉。
+          if (!forceClear) {
+            if (entry.ownerToken !== ownerToken) continue;
+            if (entry.keep === true) continue;
+          }
           if (await unlinkDraft(entry.draftId)) cleared += 1;
         }
       }
