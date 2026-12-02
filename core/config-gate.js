@@ -127,6 +127,13 @@ function filterPathPatch(patch, options = {}) {
     }
     const trimmed = value.trim();
     if (!trimmed) {
+      // A4U-09（待确认→确认）：booksRoot 是书库根，空串不是「合法的清空」——落进 sanitize 会被
+      // 回落成默认目录，界面表现为「书架突然空了」（数据还在旧目录，但作者会先以为丢了）。
+      // 其它路径字段仍允许清空（配置清洗决定最终值）。
+      if (key === 'booksRoot') {
+        rejected.push(key);
+        continue;
+      }
       result[key] = ''; // 清空：允许（配置清洗决定最终落什么）
       continue;
     }

@@ -91,6 +91,22 @@ test('配置来源校验：清空（空串 / 纯空白）一律放行，交给�
   }
 });
 
+// A4U-09（待确认→确认）：booksRoot 空串不是「合法的清空」——进 sanitize 会回落默认书库，
+// 界面表现为「书架突然空了」。其它路径字段的清空口径不变（仍交给配置清洗决定）。
+test('A4U-09：booksRoot 空串 / 纯空白回拒（保留当前书库根），别的路径仍可清空', () => {
+  const current = { booksRoot: bookRoot, proofreadWordsPath: wordsA, sensitiveWordsPath: wordsB };
+  for (const value of ['', '   ', '\t']) {
+    const result = configGate.filterPathPatch({ booksRoot: value, sensitiveWordsPath: '' }, { current });
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(result.patch, 'booksRoot'),
+      false,
+      'booksRoot 空串不许进 patch'
+    );
+    assert.ok(result.rejected.includes('booksRoot'), 'booksRoot 空串要如实回拒');
+    assert.equal(result.patch.sensitiveWordsPath, '', '其它路径字段仍允许清空');
+  }
+});
+
 test('配置来源校验：对话框刚选中的值才放行（这就是「来源」）', () => {
   const current = { booksRoot: bookRoot, proofreadWordsPath: '', sensitiveWordsPath: '' };
   const result = configGate.filterPathPatch(
