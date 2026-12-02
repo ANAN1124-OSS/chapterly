@@ -56,16 +56,15 @@ test('X3：README 说明字数按 UTF-16 码元计（emoji / 扩展区汉字算 
   assert.ok(readme.includes('状态栏、章节列表、书架统计'), '要说明全应用同一口径（含统计与阈值）');
 });
 
-test('D12 / M3：README 只留当前文档，版本沿革 / 防丢稿逐轮记录 / 开发自检历史归档到内部文档', () => {
+// A4-DOC-04（第四轮审计·低）：公开文档不再硬编码「内部文档/归档-…」路径（基线上不存在）；历史分册
+// 的口径改为「可用 git 历史回溯」，仍保证 README 只留当前文档。
+test('D12 / M3：README 只留当前文档，历史分册改为可用 git 历史回溯', () => {
   const readme = read('README.md');
   // 审计 #28（M3）：历史分册不再进公开仓库，根目录不再有 沿革.md（归档到被 .gitignore 忽略的 内部文档/）。
   assert.equal(fs.existsSync(path.join(ROOT, '沿革.md')), false, '版本沿革分册不进公开仓库（已归档到 内部文档/）');
   assert.ok(!readme.includes('[沿革.md](沿革.md)'), 'README 不许再链 沿革.md');
-  assert.match(
-    readme,
-    /内部文档\/归档-2026-11-15\/沿革\.md/,
-    'README 要写明沿革归档路径（内部文档，不进公开仓库）'
-  );
+  assert.match(readme, /可用 git 历史回溯/, 'README 要说明历史分册可用 git 历史回溯（不再硬编码内部归档路径）');
+  assert.equal(readme.includes('内部文档/归档-2026-11-15'), false, '公开文档不许指向仓库里不存在的内部归档');
   for (const heading of ['## 版本沿革', '## 防丢稿设计逐轮记录', '## 开发自检历史说明']) {
     assert.ok(!readme.includes(heading), `README 不许再放历史分册小节 ${heading}`);
   }
@@ -86,27 +85,23 @@ test('D12 / M3：README 只留当前文档，版本沿革 / 防丢稿逐轮记�
   );
 });
 
-test('D12 / M3：README 的开发自检细节（目录树 / 截图命令）移出公开文档', () => {
+test('D12 / M3：README 的开发自检细节（目录树 / 截图命令）移出公开文档（历史改为 git 回溯）', () => {
   const readme = read('README.md');
   assert.ok(!readme.includes('## 目录结构'), 'README 不再放完整目录结构（已归档到内部文档）');
-  assert.ok(
-    readme.includes('内部文档/归档-2026-11-15/README-开发自检细节.md'),
-    'README 要写明开发自检细节的归档路径'
-  );
+  assert.ok(readme.includes('可用 git 历史回溯'), 'README 要说明开发自检细节可用 git 历史回溯');
+  assert.equal(readme.includes('内部文档/归档-2026-11-15'), false, '公开文档不许指向不存在的内部归档');
   // version-sync 的 E2E 组数门禁仍要能从 README 找到两处描述（checkE2eGroupDocs）。
   assert.match(readme, /场景与 \d+ 个组文件共用一份/, 'README 仍要有「场景与 N 个组文件共用一份」');
   assert.match(readme, /\*\*\d+ 个组文件（\d+–\d+）\*\*/, 'README 仍要有「N 个组文件（0–NN）」');
 });
 
-test('D12 / M3：验收清单只留当前手工步骤，历史增量归档到内部文档', () => {
+test('D12 / M3：验收清单只留当前手工步骤，历史增量改为 git 历史回溯', () => {
   const checklist = read('docs/验收清单.md');
   for (const legacy of ['## 版本沿革', '## 1.1.0 内容增量', '## 1.6.0 内容增量', '## 1.8.0 试用分支增量']) {
     assert.ok(!checklist.includes(legacy), `验收清单不许再放历史增量：${legacy}`);
   }
-  assert.ok(
-    checklist.includes('内部文档/归档-2026-11-15/验收清单-历史增量.md'),
-    '验收清单要写明历史增量的归档路径'
-  );
+  assert.ok(checklist.includes('可用 git 历史回溯'), '验收清单要说明历史增量可用 git 历史回溯');
+  assert.equal(checklist.includes('内部文档/归档-2026-11-15'), false, '验收清单不许指向不存在的内部归档');
   assert.ok(checklist.includes('## 验收步骤'), '当前版本的手工验收步骤仍在');
   // 计数锚点仍各有 1 处（version-sync 的 CHECKLIST_COUNT_RULES 同口径）。
   assert.equal((checklist.match(/`pnpm test`（\d+ 项）/g) || []).length, 1, '验收清单单测计数 1 处');

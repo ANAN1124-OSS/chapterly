@@ -465,7 +465,10 @@ test('静态闸门：renderer.js 不再内嵌测试钩子', () => {
   // M1 第十三刀（第 16 轮）：其余 6 条通知订阅（配置变更 / 睡眠唤醒 / 内部错误 / 排版进度 / 搜索索引进度）
   //   从 bindEvents 整段搬进 renderer/notify-events-ui.js 的 bind()；configChangeUi / crashRecoveryUi 的
   //   实例创建提前到装配区（start() 仍在 bindEvents 原位）→ 3742。
-  const RENDERER_LINE_MEASURED = 3742; // 2026-11-22 实测（第 16 轮 M1 第十三刀搬走通知订阅之后；split 口径）
+  // A4-RENDER-01（第四轮审计·低）：装配期失败兜底必须装在「第一个模块装配之前」，这段最小上报器
+    // （节流标记 / notifyFailure / showStartupFailureNotice / 早装调用）只能留在编排器里 —— 它不能依赖
+    // 任何模块，也不能等 renderer/startup-*.js 被加载。实测基准随之上调（2026-12-03）。
+  const RENDERER_LINE_MEASURED = 3776; // 2026-12-03 实测（A4-RENDER-01 早装上报器之后；split 口径）
   const RENDERER_LINE_MARGIN = 2;
   const RENDERER_LINE_BUDGET = RENDERER_LINE_MEASURED + RENDERER_LINE_MARGIN;
   assert.ok(
