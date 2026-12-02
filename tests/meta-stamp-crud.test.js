@@ -333,6 +333,49 @@ test('A3-STORAGE-04：同尺寸同 mtime 的外部改写也会被 META_CHANGED �
   assert.equal((await storage.readBookMeta(bookPath)).title, '墨迹');
 });
 
+// A4-STORAGE-01（第四轮审计·中）：读侧身份指纹用「带 encoding:'utf8' 读出来的字符串」重新编码，
+// 写侧轮换分支用磁盘原始字节 —— 合法 UTF-8 下两份字节相等，非 UTF-8（ANSI/GBK 书目，非法字节落在
+// JSON 字符串里，JSON.parse 仍成功）就永远不等：结构性保存（增删改章，每次必轮换 .bak）永久
+// META_CHANGED，提示「再按一次保存」也永远无效。这里用等长的非法 UTF-8 字节替换书名，钉住
+// 「结构保存照常成功」；size / mtime 不变，排除「本来就会被 size 拦下」的干扰。
+test('A4-STORAGE-01：非 UTF-8 书目（字符串内非法字节）也能通过读时身份写回，不再永久 META_CHANGED', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await makeBook(root);
+  const metaPath = path.join(bookPath, META_FILE);
+  const original = await fs.readFile(metaPath);
+  const titleBytes = Buffer.from('邮戳书', 'utf8');
+  const at = original.indexOf(titleBytes);
+  assert.ok(at > 0, '前置：书目里带着书名（按 UTF-8 找到那段字节）');
+  const broken = Buffer.from(original);
+  for (let i = 0; i < titleBytes.length; i += 1) broken[at + i] = 0xff; // 0xFF 不是任何合法 UTF-8 序列的首字节
+  assert.equal(broken.length, original.length, '用例前提：字节数不变（排除 size 变化导致的必然拒绝）');
+  await fs.writeFile(metaPath, broken);
+  const stampDate = new Date(Math.floor((await fs.stat(metaPath)).mtimeMs / 1000) * 1000);
+  await fs.utimes(metaPath, stampDate, stampDate);
+
+  // 读侧照常解析（U+FFFD 替换非法字节；JSON 结构没坏）。
+  const snap = await storage.readBookMeta(bookPath);
+  const stamp = storage.stampOfMeta(snap);
+  assert.ok(stamp && stamp.fingerprint, '读侧身份必须带内容指纹');
+
+  // 结构性保存（建章，必走 .bak 轮换分支）：旧实现下读写两侧指纹口径不同 → 永久 META_CHANGED。
+  const created = await storage.createChapter(bookPath, 1, '第二章');
+  assert.equal(created.chapter.name, '第二章');
+  const after = await storage.readBookMeta(bookPath);
+  assert.equal(after.chapters.length, 2, '非 UTF-8 书目也要能正常建章（不再永久 META_CHANGED）');
+  assert.equal(after.chapters[1].name, '第二章');
+  assert.equal(
+    await storage.exists(path.join(bookPath, created.chapter.file)),
+    true,
+    '章节文件与新书目都要真的落盘'
+  );
+
+  // 回归：同一份非 UTF-8 书目上的普通（不轮换）写盘也不许误拦 —— 读写两侧必须同一口径。
+  const fresh = await storage.readBookMeta(bookPath);
+  await storage.writeBookMeta(bookPath, { ...fresh, title: '外部改过的书名' }, { expectedStamp: storage.stampOfMeta(fresh) });
+  assert.equal((await storage.readBookMeta(bookPath)).title, '外部改过的书名');
+});
+
 // A3-STORAGE-05（第三轮审计·低）：写前核对里「书目被删 / 移走」与「书目被改过」共用 META_CHANGED，
 // 但两者的恢复路径完全不同：被改过 → 重读最新书目即可；被删掉 → 再按一次保存会撞 NO_BOOK（读侧
 // 根本没有书目可读），必须先用书架上的修复入口从 .bak 恢复 / 按目录重建。缺失单独回 META_MISSING，

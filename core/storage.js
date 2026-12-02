@@ -630,17 +630,22 @@ async function readBookMeta(bookPath, options = {}) {
   // 旧实现 stat 之后按路径 readFile，两步之间文件被换成大文件就绕过上限。
   // open 失败（ENOENT / EACCES / 被占用）按既有错误码 / 文案处理，保证「读不到」的对外语义不变。
   let stat = null;
-  let raw;
+  // A4-STORAGE-01：身份指纹必须用**磁盘原始字节**算（与写侧轮换分支同一口径）。以前带 encoding:'utf8'
+  // 读，指纹是对解码后的字符串重新 Buffer.from —— 非法 UTF-8 字节会被换成 U+FFFD 再编码成另一串字节，
+  // ANSI/GBK 书目（JSON.parse 仍成功）的读 / 写两侧指纹永远对不上；结构性保存每次必轮换 .bak，
+  // stamp 检查又先于轮换，于是永久 META_CHANGED、再按一次保存也没用。解析仍走解码串，语义不变。
+  let rawBytes = null;
+  let raw = null;
   try {
     const opened = await readFileWithSizeGate(metaPath, {
       code: 'META_TOO_LARGE',
       label: BOOK_FILE,
       limit: MAX_META_READ_BYTES,
-      tail: '没有读进内存',
-      encoding: 'utf8'
+      tail: '没有读进内存'
     });
     stat = opened.stat;
-    raw = opened.buffer;
+    rawBytes = opened.buffer;
+    raw = rawBytes.toString('utf8');
   } catch (err) {
     if (err instanceof StorageError) throw err;
     if (err.code === 'ENOENT') {
@@ -694,7 +699,7 @@ async function readBookMeta(bookPath, options = {}) {
   // 同 size + 同 mtime 的外部改写只比 size + mtime 是看不出来的。
   if (stat && stat.isFile && stat.isFile()) {
     Object.defineProperty(cleanMeta, BOOK_META_STAMP, {
-      value: { size: stat.size, mtimeMs: stat.mtimeMs, fingerprint: fingerprintFromBuffer(raw, stat.size) },
+      value: { size: stat.size, mtimeMs: stat.mtimeMs, fingerprint: fingerprintFromBuffer(rawBytes, stat.size) },
       enumerable: false,
       configurable: true
     });
@@ -831,8 +836,10 @@ async function writeBookMeta(
         currentStat = await handle.stat();
         // A3-STORAGE-04：尺寸与身份一致、且身份带指纹时才读回同一份字节（大小已 ≤ 32MB 才可能一致）；
         // 大小不同 → 后面必然 META_CHANGED，不必多读。
+        // A4-STORAGE-01：读回原始字节（不带 encoding）—— 读侧指纹已改成磁盘字节口径，这里若仍按
+        // utf8 解码再重编码，非 UTF-8 书目在「不轮换」分支上又会永远对不上。
         if (currentStat && expectedStamp.fingerprint && currentStat.size === Number(expectedStamp.size)) {
-          currentMetaBytes = await handle.readFile('utf8');
+          currentMetaBytes = await handle.readFile();
         }
       } finally {
         try {
