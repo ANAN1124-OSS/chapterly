@@ -1423,11 +1423,14 @@ test('T3：整本一章超 500 万字 → 写盘前拒绝、不留半本书，�
   const leftovers = await fs.readdir(booksRoot).catch(() => []);
   assert.deepEqual(leftovers, [], '拒绝导入不产生暂存残留 / 正式书目录');
 
-  // 走 importFolders 的整批路径：失败如实进 failed（界面汇总显示原因），不会静默丢
+  // 走 importFolders 的整批路径：A4-IMPORT-02 起与分类表同口径 —— TEXT_TOO_LARGE 是「跳过」，
+  // 不是「失败」（界面汇总仍显示原因，不会静默丢）。
   const throughFolders = await importer.importFolders(booksRoot, [src], { mode: 'raw' });
   assert.equal(throughFolders.imported.length, 0);
-  assert.equal(throughFolders.failed.length, 1);
-  assert.match(throughFolders.failed[0].message, /超过单章上限/);
+  assert.equal(throughFolders.failed.length, 0, '体量超限归「跳过」，不再是「失败」');
+  assert.equal(throughFolders.skipped.length, 1);
+  assert.equal(throughFolders.skipped[0].tooLarge, true);
+  assert.match(throughFolders.skipped[0].reason, /超过单章上限/);
   assert.deepEqual((await fs.readdir(booksRoot)).filter((name) => !name.startsWith('.import-')), [], '书架里没有书');
 });
 
@@ -1977,3 +1980,42 @@ test('A4-IMPORT-03：复制后的超限复核按 8 路并发 stat（两趟都不
   }
 });
 
+// A4-IMPORT-02（第四轮审计·低）：novels 逐文件 catch 以前无条件 failed.push，不查 IMPORT_ERROR_CLASS ——
+// 128MB 超限的 FILE_TOO_LARGE 被记成「失败」，回包说失败、文案却说「已跳过」，skippedTooLarge 也不计数。
+// 整源全跳过时还只有「全字数 / 其它一律字节」两态，混合原因统一说「全部超过 128MB」。
+test('A4-IMPORT-02：novels 混批里 129MB 文件按「跳过」回包（不是失败）', async () => {
+  const base = await mkTmp();
+  const source = path.join(base, '小说收藏');
+  await fs.mkdir(source);
+  await fs.writeFile(path.join(source, '正常小说.txt'), '第一章\n正文一段。', 'utf8');
+  const huge = path.join(source, '超大日志.txt');
+  await fs.writeFile(huge, '', 'utf8');
+  // 稀疏文件：只改文件长度，瞬间到位（导入的大小闸门在 readFile 之前，不会真读 129MB）
+  await fs.truncate(huge, 129 * 1024 * 1024);
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [source]);
+  assert.equal(res.imported.length, 1, '正常小说照常导入');
+  assert.equal(res.failed.length, 0, '超限不是失败（分类表里是 skip）');
+  const skippedHuge = res.skipped.find((entry) => String(entry.source).includes('超大日志'));
+  assert.ok(skippedHuge, '超限文件要如实进 skipped');
+  assert.equal(skippedHuge.code, 'FILE_TOO_LARGE');
+  assert.equal(skippedHuge.tooLarge, true, 'skippedTooLarge 要把它算进去');
+});
+
+test('A4-IMPORT-02：章节目录整源全跳过时，混合原因不再说「全部超过 128MB」', async () => {
+  const base = await mkTmp();
+  const source = path.join(base, '章节书');
+  await fs.mkdir(source);
+  // 一个字节超限（稀疏 129MB）、一个字数超限（超过单章 500 万字，~15MB 文本）
+  const huge = path.join(source, '001-超大.txt');
+  await fs.writeFile(huge, '', 'utf8');
+  await fs.truncate(huge, 129 * 1024 * 1024);
+  await fs.writeFile(path.join(source, '002-超长.txt'), '字'.repeat(5_000_001), 'utf8');
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [source]);
+  assert.equal(res.imported.length, 0);
+  assert.equal(res.skipped.length, 1);
+  const reason = String(res.skipped[0].reason);
+  assert.match(reason, /单章|拆/, '要提到字数超限（混合原因）');
+  assert.equal(/全部超过单本导入上限/.test(reason), false, '混合原因不许一律说成字节超限');
+});

@@ -753,13 +753,24 @@ async function importBookFolder(booksRoot, sourceDir, analysis, options = {}) {
       // A3-IMPORT-01：全是「字数超单章上限」时说成 TEXT_TOO_LARGE —— 作者才知道该拆卷；仍按
       // 128 MB 字节上限去查的提示在这个场景是错的（20 MB 的文件离 128 MB 很远）。
       const allTextTooLarge = skippedEntries.every((entry) => entry.code === 'TEXT_TOO_LARGE');
+      const allByteTooLarge = skippedEntries.every((entry) => entry.code === 'FILE_TOO_LARGE');
+      // A4-IMPORT-02：整源全跳过要分三态 —— 全字数 / 全字节 / 混合。以前只有前两态，混合原因
+      // （一个字节超限、一个字数超限）被统一说成「全部超过 128MB」，作者会按错方向拆文件。
+      if (allTextTooLarge) {
+        throw new storage.StorageError(
+          'TEXT_TOO_LARGE',
+          `《${path.basename(sourceDir)}》里的章节都超过单章上限 ${formatCount(
+            MAX_IMPORT_CHAPTER_CHARS
+          )} 字，没有导入；请先在来源里拆成多章再试`
+        );
+      }
       throw new storage.StorageError(
-        allTextTooLarge ? 'TEXT_TOO_LARGE' : 'FILE_TOO_LARGE',
-        allTextTooLarge
-          ? `《${path.basename(sourceDir)}》里的章节都超过单章上限 ${formatCount(
-              MAX_IMPORT_CHAPTER_CHARS
-            )} 字，没有导入；请先在来源里拆成多章再试`
-          : `《${path.basename(sourceDir)}》里的文件全部超过单本导入上限 ${formatImportSize(MAX_IMPORT_BYTES)}，已跳过`
+        'FILE_TOO_LARGE',
+        allByteTooLarge
+          ? `《${path.basename(sourceDir)}》里的文件全部超过单本导入上限 ${formatImportSize(MAX_IMPORT_BYTES)}，已跳过`
+          : `《${path.basename(sourceDir)}》里的文件全部被跳过：部分超过单本导入上限 ${formatImportSize(
+              MAX_IMPORT_BYTES
+            )}、部分超过单章上限 ${formatCount(MAX_IMPORT_CHAPTER_CHARS)} 字，没有导入；请先拆大文件或分卷后再试`
       );
     }
     const rebuilt = await repair.rebuildFromFiles(staging);
@@ -1337,7 +1348,21 @@ async function importFolders(booksRoot, sources, options = {}) {
           imported.push(result);
         } catch (err) {
           // V69：失败项同样只回相对名（以前是 path.join(plan.sourceDir, file) 的本机绝对路径）
-          failed.push({ source: file, message: errorText.describeForUi(err).message });
+          const message = errorText.describeForUi(err).message;
+          const code = String((err && err.code) || '');
+          // A4-IMPORT-02：novels 是第三个入口，以前漏了分类表 —— 128MB 超限（FILE_TOO_LARGE）本该
+          // 是「跳过」却被记成「失败」：回包说失败、文案说已跳过，skippedTooLarge 也不计数。
+          if (classifyImportError(code) === 'skipped') {
+            skipped.push({
+              source: file,
+              reason: message,
+              code,
+              // 体量类（字节 / 字数）都算超限，与 withSkippedEntries 的默认口径一致
+              tooLarge: code === 'FILE_TOO_LARGE' || code === 'TEXT_TOO_LARGE'
+            });
+          } else {
+            failed.push({ source: file, message });
+          }
         }
         bump(file);
       }
