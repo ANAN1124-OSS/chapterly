@@ -305,11 +305,17 @@
     // WP-03（V101）：保存只认「编辑区里真正载入的那一章」。索引可能已经被另一次开书 / 切章推着走，
     // 但编辑区还是别处的内容——这种情况拒绝写盘并从磁盘重载，绝不把别书 / 别章的正文写进来。
     if (state.loadedChapterId !== chapter.id) {
-      const message = '编辑区内容不属于当前章节，已拒绝保存并重新载入';
+      // A4U-13（待确认→确认）：这里以前无条件 loadChapterAt —— 编辑区若有不属于当前章的未保存
+      // 正文（程序化写入 / 载章失败残留），会被磁盘版本静默顶掉。只有编辑区确实没有未保存修改
+      // （或内容就是基线）时才自动重载；否则保留这一版正文并明确告诉作者怎么处理。
+      const canReload = !state.dirty || editorEl.value === state.baseText;
+      const message = canReload
+        ? '编辑区内容不属于当前章节，已拒绝保存并重新载入'
+        : '编辑区内容不属于当前章节，已拒绝保存；这一版正文没有写盘，请先复制留存或切回它所属的章节';
       state.saveError = message;
       updateStatus();
       if (!silent) toast(message, 'warn');
-      await loadChapterAt(state.index);
+      if (canReload) await loadChapterAt(state.index);
       return { ok: false, code: 'CHAPTER_MISMATCH', message };
     }
     // C1（审计高优先级）：await 前先拍正文快照，之后只认这一份——以前回执到达后重读活值并把

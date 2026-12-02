@@ -1009,3 +1009,31 @@ test('A4-PANEL-03 接线闸门：resetChapterScopedUi 调 invalidateChapterScope
     'renderer.js 要把两个面板的作废出口都接上'
   );
 });
+
+// A4U-13（待确认→确认）：CHAPTER_MISMATCH 分支以前直接 loadChapterAt —— 编辑区里不属于当前章的
+// 未保存正文会被磁盘版本静默顶掉。现在只在「没有未保存修改（或内容就是基线）」时自动重载。
+test('A4U-13：章节身份不符时，有未保存正文就保留不重载；干净时才自动重载', async () => {
+  const dirtyCase = makeHost();
+  dirtyCase.state.loadedChapterId = 'c-other';
+  dirtyCase.state.dirty = true;
+  dirtyCase.editorEl.value = '不属于当前章的未保存正文';
+  const dirtyResult = await dirtyCase.ui.saveCurrent();
+  assert.equal(dirtyResult.code, 'CHAPTER_MISMATCH');
+  assert.deepEqual(dirtyCase.counts.loadCalls, [], '有未保存正文时不许自动重载（否则这一版被顶掉）');
+  assert.equal(dirtyCase.editorEl.value, '不属于当前章的未保存正文', '正文原样保留');
+  assert.equal(dirtyCase.state.dirty, true, '脏标记也保留，关窗仍会提醒');
+  assert.ok(
+    dirtyCase.counts.toast.some(([message]) => /复制留存|切回/.test(String(message))),
+    '要告诉作者怎么处理这一版正文'
+  );
+
+  // 内容就是基线（没有真正未保存的改动）→ 照旧自动重载到当前章
+  const cleanCase = makeHost();
+  cleanCase.state.loadedChapterId = 'c-other';
+  cleanCase.state.dirty = true;
+  cleanCase.state.baseText = '第一章正文快照';
+  cleanCase.editorEl.value = '第一章正文快照';
+  const cleanResult = await cleanCase.ui.saveCurrent();
+  assert.equal(cleanResult.code, 'CHAPTER_MISMATCH');
+  assert.deepEqual(cleanCase.counts.loadCalls, ['001.txt'], '内容就是基线时照旧自动重载');
+});
