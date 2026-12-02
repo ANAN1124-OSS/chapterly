@@ -2946,10 +2946,21 @@ async function createWindow({ bookPath = null, cascade = false, runAutomationFlo
     session.dirty = false;
     session.dirtyAt = 0;
     if (reloaded) {
+      // A4U-07（待确认→确认）：?open= 的窗口重载后会重新跑启动自动开书；旧实现无条件先释放预登记，
+      // 到自动开书成功之间有一段空窗 —— 别的窗口可以在这时抢走这本书（或被本窗口反过来顶掉）。
+      // 有 open 参数时先留着预登记，等渲染层的自动开书结果：失败由 startupOpenNeedsRelease 回滚。
+      let hasStartupOpen = false;
       try {
-        storage.releaseOpenBook(session.id);
+        hasStartupOpen = new URL(browserWin.webContents.getURL()).searchParams.has('open');
       } catch {
-        /* 登记表清理失败不影响重载后的渲染 */
+        hasStartupOpen = false;
+      }
+      if (!hasStartupOpen) {
+        try {
+          storage.releaseOpenBook(session.id);
+        } catch {
+          /* 登记表清理失败不影响重载后的渲染 */
+        }
       }
       session.bookId = '';
       applyWindowChrome(session);

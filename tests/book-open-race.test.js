@@ -341,3 +341,24 @@ test('A4-SHELF-03：连点两本书时只有最新一次 book:open 登记（旧�
     storage.releaseOpenBook('win-a');
   }
 });
+
+// A4U-07（待确认→确认）：?open= 的第二窗口崩溃重载会重新跑启动自动开书，预登记不能先无条件释放
+// （释放到自动开书成功之间的空窗会被别的窗口抢走这本书 / 反过来顶掉对方）。
+test('A4U-07 静态闸门：?open= 重载时不先释放预登记，失败仍由 StartupOpenNeedsRelease 回滚', () => {
+  const main = require('node:fs')
+    .readFileSync(require('node:path').join(__dirname, '..', 'main.js'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  const start = main.indexOf('if (reloaded) {');
+  assert.ok(start > 0, '找不到 did-finish-load 的重载分支');
+  const block = main.slice(start, start + 1200);
+  assert.match(block, /searchParams\.has\('open'\)/, '要按 URL 的 open 参数判断');
+  assert.match(block, /if \(!hasStartupOpen\) \{[\s\S]{0,240}?storage\.releaseOpenBook\(session\.id\)/, '只有非 ?open= 重载才先释放');
+  const renderer = require('node:fs')
+    .readFileSync(require('node:path').join(__dirname, '..', 'renderer', 'renderer.js'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  assert.match(
+    renderer,
+    /startupOpenNeedsRelease\(started\)[\s\S]{0,400}?call\(api\.releaseBook\)/,
+    '自动开书失败仍要回滚预登记'
+  );
+});
