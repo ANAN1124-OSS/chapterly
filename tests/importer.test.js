@@ -2019,3 +2019,50 @@ test('A4-IMPORT-02：章节目录整源全跳过时，混合原因不再说「�
   assert.match(reason, /单章|拆/, '要提到字数超限（混合原因）');
   assert.equal(/全部超过单本导入上限/.test(reason), false, '混合原因不许一律说成字节超限');
 });
+
+// A4-IMPORT-01（第四轮审计·低）：listSourceLinks 只接「现成书」分支；章节目录 / novels 按 Dirent 过滤
+// 时把链接当「不是文件」静默丢弃 —— 链接内容不导入也不进 skipped，整源只有链接时报「没有 txt」。
+// 现在所有形态都扫一次链接，命中的逐条进 skipped（不跟随），整源只有链接时文案说明原因。
+test('A4-IMPORT-01：章节目录里的目录联接进 skipped（不静默丢弃）', async () => {
+  const base = await mkTmp();
+  const outside = path.join(base, '另一块盘');
+  await fs.mkdir(outside, { recursive: true });
+  await fs.writeFile(path.join(outside, '003-外链.txt'), '外链章节正文', 'utf8');
+  const source = path.join(base, '章节书');
+  await fs.mkdir(source, { recursive: true });
+  await fs.writeFile(path.join(source, '001-起风.txt'), '第一章正文', 'utf8');
+  await fs.writeFile(path.join(source, '002-落雨.txt'), '第二章正文', 'utf8');
+  const link = path.join(source, '外链目录');
+  await fs.symlink(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+  try {
+    const res = await importer.importFolders(path.join(base, '书架'), [source]);
+    assert.equal(res.imported.length, 1, '真章节照常导入');
+    const skip = res.skipped.find((entry) => String(entry.source).includes('外链目录'));
+    assert.ok(skip, '链接要如实进 skipped（' + JSON.stringify(res.skipped) + '）');
+    assert.equal(skip.code, 'SOURCE_LINK');
+    assert.match(String(skip.reason), /链接/);
+  } finally {
+    await fs.rm(link, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('A4-IMPORT-01：整源只有链接 → skipped 文案说明「不跟随链接」', async () => {
+  const base = await mkTmp();
+  const outside = path.join(base, '外部小说');
+  await fs.mkdir(outside, { recursive: true });
+  await fs.writeFile(path.join(outside, '某本小说.txt'), '正文', 'utf8');
+  const source = path.join(base, '只有链接');
+  await fs.mkdir(source, { recursive: true });
+  const link = path.join(source, '小说链接');
+  await fs.symlink(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+  try {
+    const res = await importer.importFolders(path.join(base, '书架'), [source]);
+    assert.equal(res.imported.length, 0);
+    assert.equal(res.skipped.length, 1);
+    const reason = String(res.skipped[0].reason);
+    assert.match(reason, /链接/, '要说明是链接（不是「没有 txt」）');
+    assert.match(reason, /不跟随/, '说明导入口径');
+  } finally {
+    await fs.rm(link, { recursive: true, force: true }).catch(() => {});
+  }
+});

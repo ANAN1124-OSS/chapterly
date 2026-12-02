@@ -243,6 +243,9 @@ function looksLikeChapterFile(fileName) {
 
 async function analyzeSource(sourceDir) {
   const txtFiles = await storage.listTxtFiles(sourceDir).catch(() => []);
+  // A4-IMPORT-01：链接清单对所有形态都算一次（以前只有现成书分支在复制前扫）。Dirent 过滤会把
+  // 符号链接 / 目录联接当「既不是文件也不是目录」静默丢掉 —— 这里如实带上，由 importFolders 记 skipped。
+  const links = await listSourceLinks(sourceDir).catch(() => []);
   // X-N6（WP18 / 五-M24）：同步盘冲突副本（`*conflicted*` / `*-冲突副本*`）既不是章节，
   // 也不是一本独立小说 —— 形态判定与 novels 导入清单都必须先剔掉，否则「一堆真章 + 一堆
   // 冲突副本」会被判成 novels、每个冲突副本各导成一本书（与 copyAsTexts / rebuildFromFiles
@@ -251,7 +254,7 @@ async function analyzeSource(sourceDir) {
   const excludedConflicts = txtFiles.filter((file) => isCopyExcludedName(path.basename(file)));
   try {
     const meta = await storage.readBookMeta(sourceDir);
-    return { kind: 'book', meta, txtFiles };
+    return { kind: 'book', meta, txtFiles, links };
   } catch {
     // A2-IMPORT-01（2026-11-26 审计）：章节目录形态只读顶层 txt（copyAsTexts / 闸门 / 重建都只认
     // 这份清单），按卷分文件夹的来源（`我的书/第一卷/001-起风.txt`）会被静默丢掉子目录里的章；
@@ -265,23 +268,23 @@ async function analyzeSource(sourceDir) {
     // 读不到书目就是「不是现成书」，形态由下面的 txt 清单决定。
     if (!txtFiles.length) {
       if (nestedTxt.length) return { kind: 'nested-only', nestedTxt };
-      return { kind: 'nothing' };
+      return { kind: 'nothing', links };
     }
     // 只有冲突副本：沿用「整源复制后 rebuild 报 NO_FILES」的既有路径与「只有同步冲突副本」提示
     // A3-IMPORT-02：冲突副本清单跟着形态结果走 —— 章节目录分支要把它们逐条记进 skipped，不再静默漏导。
-    if (!importable.length) return { kind: 'chapter-folder', txtFiles, nestedTxt, excludedConflicts };
+    if (!importable.length) return { kind: 'chapter-folder', txtFiles, nestedTxt, excludedConflicts, links };
     if (importable.length === 1) {
       // 只有一个可导入 txt：文件名像章节（001-xxx.txt）就当「一本书的章节目录」，
       // 否则当成一本完整的独立小说（例如「书名 - 作者.txt」）
       return looksLikeChapterFile(importable[0])
-        ? { kind: 'chapter-folder', txtFiles, nestedTxt, excludedConflicts }
-        : { kind: 'novels', files: importable, excludedConflicts, nestedTxt };
+        ? { kind: 'chapter-folder', txtFiles, nestedTxt, excludedConflicts, links }
+        : { kind: 'novels', files: importable, excludedConflicts, nestedTxt, links };
     }
     const chapterLike = importable.filter(looksLikeChapterFile).length;
     if (chapterLike >= Math.ceil(importable.length * 0.6)) {
-      return { kind: 'chapter-folder', txtFiles, nestedTxt, excludedConflicts };
+      return { kind: 'chapter-folder', txtFiles, nestedTxt, excludedConflicts, links };
     }
-    return { kind: 'novels', files: importable, excludedConflicts, nestedTxt };
+    return { kind: 'novels', files: importable, excludedConflicts, nestedTxt, links };
   }
 }
 
@@ -1287,12 +1290,28 @@ async function importFolders(booksRoot, sources, options = {}) {
       });
       continue;
     }
+    const sourceLinks = analysis.links || [];
     if (analysis.kind === 'nothing') {
       skipped.push({
         source: relativeSourceLabel(sourceDir),
-        reason: '既没有可用的 书目.json，也没有 txt 文件'
+        reason: sourceLinks.length
+          ? `只有指向外部的符号链接 / 目录联接（${sourceLinks.length} 个），导入不跟随链接（会绕过单本导入上限、把书库外内容带进来）；请换成真实文件 / 目录后重试`
+          : '既没有可用的 书目.json，也没有 txt 文件'
       });
       continue;
+    }
+    // A4-IMPORT-01：非「现成书」形态同样扫到了链接 —— 逐条记进 skipped（不跟随、不静默丢弃）。
+    // 现成书分支由 importBookFolder 整源拒绝（SOURCE_LINK），这里不重复记。
+    if (analysis.kind !== 'book') {
+      for (const link of sourceLinks) {
+        skipped.push({
+          source: link,
+          reason:
+            '符号链接 / 目录联接：导入不跟随链接（会绕过单本导入上限、把书库外的内容带进来），这一项没有导入',
+          code: 'SOURCE_LINK',
+          tooLarge: false
+        });
+      }
     }
     // A3-IMPORT-06 收尾（B0 的 A3-IMPORT-02 遗留）：这里以前对所有形态都记一遍冲突副本，而章节目录
     // 形态的 importBookFolder 回包也会逐条记 CONFLICT_COPY —— 同一个文件在 skipped 里出现两遍。
