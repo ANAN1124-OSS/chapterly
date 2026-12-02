@@ -24,6 +24,8 @@ const { assertHost } = require('../core/assert-host');
 const { READ_ONLY } = require('./book-mutations');
 // I7（三审）：软错误包络的唯一构造器（成功回包里的「这次没做成」统一成 { ok:false, code, message }）。
 const { softFailure } = require('./soft-error');
+// A4-IPC-01：整本校对 / 敏感词预检逐章读盘有界（网络盘挂起时租约不能常驻、面板不能永远转圈）。
+const readDeadline = require('./read-deadline');
 
 const REQUIRED_HOST = [
   'handle',
@@ -235,6 +237,9 @@ function registerProofreadIpc(host) {
   // P2-2（1.5.0）：再按 CHAPTER_BATCH_SIZE 章一批读（批内仍限并发、批间串行）——一批的回调跑完，
   // 这批正文就可以回收，整本书的正文不再同时常驻。回调顺序 / 跳过计数与「一次读完再逐章」完全一致；
   // 读盘抛错仍然整本失败（整本检查只读，失败时上层不产出任何结果，不会留下半份统计）。
+  // A4-IPC-01：单章读的截止（host.readDeadlineMs 只给单测注入小值，生产默认 30 秒）。
+  const READ_DEADLINE_MS = readDeadline.resolveReadDeadlineMs(host.readDeadlineMs);
+
   async function walkChapterTexts(bookPath, meta, override, onChapter) {
     const overrideIndex = exporter.chapterIndexOf(meta, override);
     const chapters = meta.chapters;
@@ -245,7 +250,17 @@ function registerProofreadIpc(host) {
         const index = start + offset;
         if (index === overrideIndex) return { text: override.text };
         try {
-          return { text: (await storage.loadChapterText(bookPath, chapter.file)).text };
+          // A4-IPC-01：单章读放截止 —— 网络盘挂起时整次检查在 30 秒内失败，finally 照常释放租约，
+          // 面板不会永远停在「正在检查…」。
+          return {
+            text: (
+              await readDeadline.readWithinDeadline(() => storage.loadChapterText(bookPath, chapter.file), {
+                ms: READ_DEADLINE_MS,
+                code: 'CHAPTER_READ_TIMEOUT',
+                message: '读取章节超时（整本校对途中磁盘可能已断开或无响应），本次检查已中止；请检查目录后重试'
+              })
+            ).text
+          };
         } catch (err) {
           if (err.code === 'CHAPTER_MISSING') {
             // I4（三审）：缺一章并跳过是既有语义（书里本来就没有这一章的 txt）；但**整本书都不在了**

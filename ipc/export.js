@@ -14,6 +14,8 @@
 const { assertHost } = require('../core/assert-host');
 // N-10：导出 / 救稿前的「上次导出目录还在不在」要异步 + 有界等待（见 defaultExportDir）。
 const closeGuard = require('../core/close-guard');
+// A4-IPC-01：有界读盘下沉到域间共享模块（导出 / 校对 / 查找 / 载章同一份实现）。
+const readDeadline = require('./read-deadline');
 // MAIN-01：本域 8 个 handleBook 全部是只读（导出 / 复制只读正文与书目，写的是用户选定的外部文件 /
 // 剪贴板），显式传 READ_ONLY —— 不再靠「省略第三个参数」碰巧只读，与 ipc/book-data.js 同一纪律。
 const { READ_ONLY } = require('./book-mutations');
@@ -65,23 +67,14 @@ function registerExportIpc(host) {
   // 「正在导出…」，同书删除一直 READ_LEASE_BUSY，只能重启。每章读盘给 30 秒截止（大章 + 慢盘也够），
   // 超时抛 EXPORT_READ_TIMEOUT，错误照常回到 IPC 层；现有的 try/finally 保证租约释放。
   // host.exportReadDeadlineMs 只给单测注入小值用（生产不传）。
-  const EXPORT_CHAPTER_READ_MS =
-    Number.isFinite(Number(host.exportReadDeadlineMs)) && Number(host.exportReadDeadlineMs) > 0
-      ? Number(host.exportReadDeadlineMs)
-      : 30000;
+  const EXPORT_CHAPTER_READ_MS = readDeadline.resolveReadDeadlineMs(host.exportReadDeadlineMs);
 
   async function loadChapterTextWithinDeadline(bookPath, file) {
-    const outcome = await closeGuard.withDeadline(() => storage.loadChapterText(bookPath, file), {
-      ms: EXPORT_CHAPTER_READ_MS
+    return readDeadline.readWithinDeadline(() => storage.loadChapterText(bookPath, file), {
+      ms: EXPORT_CHAPTER_READ_MS,
+      code: 'EXPORT_READ_TIMEOUT',
+      message: '读取章节超时（书所在磁盘可能已断开或无响应），本次导出 / 复制已中止；请检查目录后重试'
     });
-    if (outcome.timedOut) {
-      throw new storage.StorageError(
-        'EXPORT_READ_TIMEOUT',
-        '读取章节超时（书所在磁盘可能已断开或无响应），本次导出 / 复制已中止；请检查目录后重试'
-      );
-    }
-    if (outcome.error) throw outcome.error;
-    return outcome.value;
   }
 
   // 拼导出/复制用的正文：默认读磁盘；override 是编辑区里当前章的最新内容（未保存也算，只参与拼接不写盘）
@@ -606,7 +599,7 @@ function registerExportIpc(host) {
     const fromEditor = Boolean(safeRef && typeof safeRef.text === 'string');
     const text = fromEditor
       ? safeRef.text
-      : (await storage.loadChapterText(bookPath, chapter.file)).text;
+      : (await loadChapterTextWithinDeadline(bookPath, chapter.file)).text;
     const result = exporter.platformChapterText(text);
     const title = chaptersLib.formatTitle(meta, index, chapter.name);
     if (result.empty) {

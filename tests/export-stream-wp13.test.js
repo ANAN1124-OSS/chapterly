@@ -697,6 +697,8 @@ test('R9 静态闸门：ipc/export 流式接线 + 三个 core 模块不物化整
   assert.match(kernel, /readText: async \(index, chapter\)/, '共享内核要提供逐章读取回调');
   // A3-EXPORT-02（第三轮审计）：逐章读取仍走 storage.loadChapterText，但套上了有界等待（网络盘挂起
   // 时不能永不回执、只读租约不能常驻）—— 断言改成新的唯一出口，并钉住有界等待确实包住读盘。
+  // A4-IPC-01：有界等待从导出私有 helper 下沉到 ipc/read-deadline.js（校对 / 查找 / 载章共用）；
+  // 这里仍要求导出这条路经共享 helper 包住读盘，helper 本身由 tests/ipc-read-deadline.test.js 覆盖。
   assert.match(
     kernel,
     /loadChapterTextWithinDeadline\(bookPath, chapter\.file\)/,
@@ -705,7 +707,7 @@ test('R9 静态闸门：ipc/export 流式接线 + 三个 core 模块不物化整
   const boundedRead = sliceFrom(ipcSource, '  async function loadChapterTextWithinDeadline(bookPath, file) {');
   assert.match(
     boundedRead,
-    /closeGuard\.withDeadline\(\(\) => storage\.loadChapterText\(bookPath, file\)/,
+    /readDeadline\.readWithinDeadline\(\(\) => storage\.loadChapterText\(bookPath, file\)/,
     '有界等待必须真的包住 storage.loadChapterText'
   );
   assert.match(boundedRead, /EXPORT_READ_TIMEOUT/, '超时要回可判别的错误码（界面据 code 分支）');

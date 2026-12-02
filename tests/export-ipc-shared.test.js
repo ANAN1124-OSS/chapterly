@@ -545,3 +545,25 @@ test('A3-EXPORT-03：override 章不在导出范围时不再被 5M 闸封死（i
     '范围内的超大未保存正文仍必须报 TEXT_TOO_LARGE'
   );
 });
+
+// A4-IPC-01（第四轮审计·中）：chapter:copy-platform 的「按磁盘读本章」也是读盘出口 —— 网络盘挂起时
+// 旧实现永久转圈（面板锁 + 只读租约常驻）。现在与三个导出共用同一份有界读盘。
+test('A4-IPC-01：chapter:copy-platform 读盘挂起时有界失败（EXPORT_READ_TIMEOUT）', async () => {
+  const dir = await mkTmp();
+  const root = path.join(dir, '书库');
+  await fs.mkdir(root, { recursive: true });
+  const bookPath = await makeBook(root);
+  const meta = await storage.readBookMeta(bookPath);
+  const chapter = meta.chapters[0];
+  const host = makeHost({
+    targetPath: path.join(dir, 'unused.txt'),
+    booksRoot: root,
+    hangsOnRead: true,
+    exportDeadlineMs: 30
+  });
+  await assert.rejects(
+    () => waitWithLoopGuard(host.channels.get('chapter:copy-platform')(bookPath, { chapterId: chapter.id }), 5000),
+    (err) => err && err.code === 'EXPORT_READ_TIMEOUT' && /超时/.test(err.message),
+    '复制本章：读盘挂起必须有界失败'
+  );
+});

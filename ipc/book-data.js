@@ -23,6 +23,8 @@
 const { assertHost } = require('../core/assert-host');
 const deletePlanToken = require('../core/delete-plan-token');
 const { MUTATION, READ_ONLY } = require('./book-mutations');
+// A4-IPC-01：整本查找 / 排版预览的读盘总预算（网络盘挂起时面板不能永远转圈、租约不能常驻）。
+const readDeadline = require('./read-deadline');
 
 const REQUIRED_HOST = [
   'handleBook',
@@ -63,6 +65,12 @@ function registerBookDataIpc(host) {
   // WP4（审计 S-N1）：清理备份的一次性计划令牌（进程内、只在主进程）。每次 register 一份 ——
   // 模块本身不缓存全局状态（单测各自装配，互不串令牌）。
   const deletePlanTokens = deletePlanToken.createStore();
+  // A4-IPC-01：整本读的总截止（host.bookReadDeadlineMs / readDeadlineMs 只给单测注入小值，
+  // 生产默认 120 秒 —— 2 万章的正常整本读也够用）。
+  const BOOK_READ_DEADLINE_MS = readDeadline.resolveReadDeadlineMs(
+    host.bookReadDeadlineMs == null ? host.readDeadlineMs : host.bookReadDeadlineMs,
+    readDeadline.DEFAULT_BOOK_READ_DEADLINE_MS
+  );
 
   // 全书查找 / 替换：替换写盘前 storage 会把原章节备份到书内 _trash。
   // v0.9 C-5：options 由 core/ipc-limits.js 清洗——查找词 / 替换词必须是文本且各限 1 万字，
@@ -73,7 +81,13 @@ function registerBookDataIpc(host) {
   handleBook('book:search', async (bookPath, options) => {
     const releaseLease = beginReadLease(bookPath);
     try {
-      return await storage.searchBook(bookPath, ipcLimits.sanitizeSearchOptions(options));
+      const cleaned = ipcLimits.sanitizeSearchOptions(options);
+      // A4-IPC-01：整本逐章读盘有界 —— 挂起时回可判别错误，finally 照常释放租约。
+      return await readDeadline.readWithinDeadline(() => storage.searchBook(bookPath, cleaned), {
+        ms: BOOK_READ_DEADLINE_MS,
+        code: 'BOOK_READ_TIMEOUT',
+        message: '查找超时（整本读取太久没有响应，书所在磁盘可能已断开或卡住），本次查找已中止；请检查目录后重试'
+      });
     } finally {
       releaseLease();
     }
@@ -213,7 +227,12 @@ function registerBookDataIpc(host) {
   handleBook('book:format-preview', async (bookPath, options) => {
     const releaseLease = beginReadLease(bookPath);
     try {
-      return await storage.previewFormatBook(bookPath, options);
+      // A4-IPC-01：与 book:search 同一份整本读总预算（挂起时有界失败，租约照常释放）。
+      return await readDeadline.readWithinDeadline(() => storage.previewFormatBook(bookPath, options), {
+        ms: BOOK_READ_DEADLINE_MS,
+        code: 'BOOK_READ_TIMEOUT',
+        message: '排版预览超时（整本读取太久没有响应，书所在磁盘可能已断开或卡住），本次预览已中止；请检查目录后重试'
+      });
     } finally {
       releaseLease();
     }
