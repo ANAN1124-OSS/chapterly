@@ -419,7 +419,15 @@ async function pollClipboardWatch() {
       // 现在借一次 notify 的机会把原因说清楚（仍只发数字，不发正文）；冷却期内不重复打扰。
       if (!added.added && added.reason === 'too-large') {
         if (decision.notify) {
-          const tooLargePayload = { tooLarge: true, chars: added.chars, queued: captureQueue.size() };
+          // A4-TEXT-01：把「为什么太大」与原文长度一起带给界面 —— 字数超限与原文（空行空格）超长
+          // 是两种不同的事实，提示词不能都写成「N 字超过单条上限」。
+          const tooLargePayload = {
+            tooLarge: true,
+            tooLongBy: added.tooLongBy === 'raw' ? 'raw' : 'chars',
+            chars: added.chars,
+            rawLength: added.rawLength,
+            queued: captureQueue.size()
+          };
           broadcast('clipboard:changed', tooLargePayload);
         }
         return;

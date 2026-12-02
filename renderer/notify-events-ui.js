@@ -97,6 +97,17 @@
         if (!Number.isFinite(chars) || chars <= 0) return;
         // 单条超限（主进程 captureQueue.add 拒了）：明说原因，别让作者以为「复制了却没记上」是灵异事件。
         if (payload && payload.tooLarge === true) {
+          // A4-TEXT-01：两个原因两种事实 —— 原文含大量空行 / 空格时是「原文长度超缓冲预算」，
+          // 说成「N 字超过单条上限」与事实矛盾，建议的 Ctrl+Alt+V 也必然失败。
+          if (payload.tooLongBy === 'raw') {
+            toast(
+              `这段原文 ${formatCount(Number(payload.rawLength) || 0)} 个字符（空行 / 空格较多），` +
+                '超过单条缓冲上限（300 万字符），没有自动记录；请先精简空行或拆成多段，' +
+                '或用「导入小说…」按章节拆',
+              'warn'
+            );
+            return;
+          }
           toast(
             `这段 ${formatCount(chars)} 字超过单条上限（30 万字），没有自动记录；` +
               '按 Ctrl+Alt+V 可直接捕获，或用「导入小说…」按章节拆',

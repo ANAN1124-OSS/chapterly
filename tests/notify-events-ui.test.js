@@ -266,6 +266,35 @@ test('剪贴板变化：单条超限给 warn 文案，不再弹「要捕获吗�
   ]);
 });
 
+// A4-TEXT-01（第四轮审计·低）：后台监听记不上的原因有两种 —— 字数超单条上限 / 原文（空行空格多）
+// 超队列缓冲预算。旧实现一律说「这段 N 字超过单条上限」，原文超长时把原因说错、建议的 Ctrl+Alt+V
+// 也必然失败。主进程把 tooLongBy / rawLength 一起发来，这里按原因给两句中的一句。
+test('A4-TEXT-01：原文超长（tooLongBy=raw）走「原文 N 个字符」文案，不再说成字数超限', () => {
+  const h = makeHost();
+  h.emit('onClipboardChanged', { chars: 250000, tooLarge: true, tooLongBy: 'raw', rawLength: 3100000 });
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0][0], 'toast');
+  const message = String(h.calls[0][1]);
+  assert.ok(message.includes('3100000'), '按原文长度报原因');
+  assert.ok(message.includes('字符'), '单位是字符（不是「字」）');
+  assert.equal(/250000 字超过单条上限/.test(message), false, '不许把原文超长说成字数超限');
+  assert.equal(h.calls[0][2], 'warn');
+
+  // 对照：字数超限仍是原来的文案
+  const charsCase = makeHost();
+  charsCase.emit('onClipboardChanged', { chars: 400000, tooLarge: true, tooLongBy: 'chars' });
+  assert.match(String(charsCase.calls[0][1]), /这段 400000 字超过单条上限/);
+});
+
+test('A4-TEXT-01 接线闸门：main.js 的 too-large 广播要带 tooLongBy / rawLength', () => {
+  const MAIN = require('node:fs')
+    .readFileSync(require('node:path').join(__dirname, '..', 'main.js'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  const block = MAIN.slice(MAIN.indexOf("if (!added.added && added.reason === 'too-large')"), MAIN.indexOf('const recordedPayload'));
+  assert.match(block, /tooLongBy: added\.tooLongBy/, '要把「为什么太大」原样带给界面');
+  assert.match(block, /rawLength: added\.rawLength/, '原文长度也要带（文案按它报数）');
+});
+
 test('剪贴板变化：单条超限优先于「面板开着 / 询问框开着」', () => {
   const h = makeHost({ captureOpen: true, modal: true });
   h.emit('onClipboardChanged', { chars: 1200, tooLarge: true });

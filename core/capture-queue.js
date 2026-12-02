@@ -281,10 +281,11 @@ function createCaptureQueue(options = {}) {
     const rawLength = source.length;
     if (!source.trim()) return { added: false, reason: 'empty' };
     const chars = countChars(source);
-    if (chars > maxEntryChars) return { added: false, reason: 'too-large', chars, rawLength };
+    // A4-TEXT-01：两个 too-large 分支的原因不同，调用方要能分辨（字数超限 vs 原文含空行空格超缓冲）。
+    if (chars > maxEntryChars) return { added: false, reason: 'too-large', tooLongBy: 'chars', chars, rawLength };
     // 单条原文比整个队列的预算还大：放进会被 evictOverflow 立刻淘汰（等于白记一条），
     // 这里直接按 too-large 拒 —— 不然 add 会返回 added:true，而列表里什么都没有（静默）。
-    if (rawLength > maxTotalChars) return { added: false, reason: 'too-large', chars, rawLength };
+    if (rawLength > maxTotalChars) return { added: false, reason: 'too-large', tooLongBy: 'raw', chars, rawLength };
     const newest = entries[entries.length - 1];
     if (newest && newest.text === source) {
       return { added: false, reason: 'duplicate', entry: metaOf(newest) };
