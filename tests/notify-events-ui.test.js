@@ -106,7 +106,9 @@ function makeHost(options = {}) {
     },
     writeTimerUi: {
       handleSystemSuspend: () => calls.push(['handleSystemSuspend']),
-      handleSystemResume: () => calls.push(['handleSystemResume'])
+      handleSystemResume: () => calls.push(['handleSystemResume']),
+      // A4-SAVEUI-02：配置广播落地后要重新应用写作时长设置（幂等）
+      applyWriteTimerConfig: () => calls.push(['applyWriteTimerConfig'])
     },
     showFormatBookProgress: record('showFormatBookProgress'),
     shelfQueryText: () => (options.shelfQuery === undefined ? '关键词' : options.shelfQuery),
@@ -243,6 +245,20 @@ test('捕获触发：超限元数据只提示「拆段 / 导入小说」，不�
   raw.emit('onCaptureTriggered', { tooLarge: true, reason: 'raw', chars: null, rawLength: 3100000, queued: false });
   assert.deepEqual(namesOf(raw.calls), ['hideHeaderMenus', 'toast'], '原文超长同样只提示');
   assert.ok(String(raw.calls[1][1]).includes('3100000 个字符'), '原文超长按原文长度报原因');
+});
+
+// A4-SAVEUI-02（第四轮审计·低）：别的窗口关掉「写作时长」并保存后，本窗口只刷新了 state.config，
+// 秒表仍在跑（按钮隐藏、flush 不写盘）：不可见地累计数小时，之后重开开关会把积压补记，与作者意图相反。
+// 配置广播落地后要补一次 applyWriteTimerConfig()（幂等，按最新配置停表 / 复位）。
+test('A4-SAVEUI-02：别的窗口改配置后本窗口重新应用写作时长设置（秒表停）', async () => {
+  const h = makeHost();
+  h.emit('onConfigChanged', { reason: 'config', changed: ['writeDurationEnabled'] });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(
+    h.calls.some((item) => item[0] === 'applyWriteTimerConfig'),
+    '配置广播后要调用 writeTimerUi.applyWriteTimerConfig（实际调用：' + JSON.stringify(h.calls) + '）'
+  );
 });
 
 // ------------------------------------------------------------------ 剪贴板变化
@@ -388,7 +404,12 @@ test('配置变更：换根 → configChangeUi + 表单重定基；非换根先�
   const plain = makeHost();
   plain.emit('onConfigChanged', { reason: 'config', changed: ['theme'] });
   await flush();
-  assert.deepEqual(namesOf(plain.calls), ['refreshGlobalConfigFromMain', 'handleExternalConfigChange'], '非换根：先刷新 globalConfig 快照再重定基');
+  // A4-SAVEUI-02：配置落地后还要重新应用写作时长设置（停掉别窗关开关后本窗口的秒表）。
+  assert.deepEqual(
+    namesOf(plain.calls),
+    ['refreshGlobalConfigFromMain', 'handleExternalConfigChange', 'applyWriteTimerConfig'],
+    '非换根：先刷新 globalConfig 快照再重定基，最后应用写作时长设置'
+  );
 
   const bad = makeHost();
   bad.emit('onConfigChanged', null);

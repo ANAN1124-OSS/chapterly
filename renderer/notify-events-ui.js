@@ -162,6 +162,16 @@
         }
         void refreshGlobalConfigFromMain()
           .then(() => handleExternalConfigChange())
+          // A4-SAVEUI-02：配置广播只刷新了 globalConfig / 设置表单；「写作时长」是配置项的域内副作用 ——
+          // 别的窗口把它关掉后，本窗口必须按最新配置停表（否则按钮隐藏、flush 不写盘，秒表不可见地
+          // 累计数小时，之后重开开关还会把积压补记）。applyWriteTimerConfig 幂等，开着时无副作用。
+          .then(() => {
+            try {
+              writeTimerUi.applyWriteTimerConfig();
+            } catch {
+              /* 计时器收尾失败不影响配置已生效的事实 */
+            }
+          })
           .catch(() => {});
       });
       // 五-M32（PM-3）：系统睡眠 / 唤醒 → 写作计时先结算再冻结 / 唤醒后从当前时刻续算。
