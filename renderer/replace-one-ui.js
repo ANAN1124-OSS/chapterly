@@ -70,6 +70,13 @@
         $('find-summary').textContent = replaceOneGuard.staleHint('loading');
         return { ok: false, code: 'STALE_TARGET', reason: 'loading' };
       }
+      // A4-PANEL-01（第四轮审计·低）：整本替换 / 整理在途时编辑区被长操作锁成只读，但只读拦不住
+      // .value 赋值 —— 这时替换会把编辑区写脏，回执走 keep-edits，下一次 Ctrl+S 会把刚写盘的整本
+      // 替换结果静默回退。与插入守卫同口径：只读时直接拒绝（不动焦点、不发 findNext、不写正文）。
+      if (editorEl.readOnly === true) {
+        $('find-summary').textContent = '整本替换 / 整理正在进行，编辑区暂时只读；等它结束再替换这一处';
+        return { ok: false, code: 'STALE_TARGET', reason: 'readonly' };
+      }
       // 活绑定：E2E 通过测试钩子把 findNext 换成带延迟的实现，create 时就解构会拿到 null 的旧快照。
       const testFindNext = getTestFindNext();
       // 发起查找时拍下「这本书 + 这一章 + 这版正文」：findNext 回执迟到（切章 / 换书 / 改正文）就整段作废。
