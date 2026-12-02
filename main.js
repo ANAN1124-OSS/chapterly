@@ -2956,7 +2956,9 @@ async function createWindow({ bookPath = null, cascade = false, runAutomationFlo
     pickedConfigPaths.forget(session.id);
     // B18（v1.8.0 WP-29）：字体路径登记同属「只在内存里、按窗口」的临时值；以前只在 font:read
     // 时清，选了字体但没读就关窗会残留一条（窗口 id 可能被系统复用）。与 pickedConfigPaths 同步清理。
-    pickedFontPaths.delete(session.id);
+    // A4-MAIN-02：写入 / 读取都用 String(windowId) 归一 —— Map.delete(number) 删不掉 string 键，
+    // 旧写法让这条清理恒 no-op（选了字体但没读过就关窗会一直残留）。
+    pickedFontPaths.delete(String(session.id));
     // S1（一轮·中）：这扇窗口的捕获队列记录与「读剪贴板」凭证随窗口一起丢弃（隐私口径：
     // 剪贴板历史只在本进程内存里、只在本窗口可见、关窗即弃）。别的窗口的记录不受影响。
     try {
@@ -3029,6 +3031,12 @@ async function createWindow({ bookPath = null, cascade = false, runAutomationFlo
       // A4-MAIN-01：reload 会销毁当前渲染进程，编辑区里还没落盘的正文只剩草稿这一份（假死强制
       // 重载这条路径以前不置 unclean）。先置「本次会话不干净」，退出时 endSession 不许删草稿。
       markCrashDraftUnclean();
+      // A4-MAIN-03：reload 换的是文档 —— 旧文档那次「等渲染层回执」的关窗请求连同 8 秒看门狗一起
+      // 作废。不复位的话，新文档上点 X 会被 closePending 直接 return 静默吞掉，随后旧看门狗还会把
+      // 「保存卡住」的模态弹到新文档上（错误归因，还可能强制退出）。
+      session.closePending = false;
+      clearTimeout(session.closeTimer);
+      session.closeTimer = null;
       recoveryReloadPending = true;
       browserWin.webContents.reload();
       return true;

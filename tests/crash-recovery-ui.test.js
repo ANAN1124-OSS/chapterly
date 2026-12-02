@@ -740,7 +740,7 @@ test('A4-MAIN-01 接线闸门：reload / 看门狗强退 / 重载失败关闭前
   );
   assert.match(
     mainSrc,
-    /const reloadWindow = \(\) => \{[\s\S]{0,500}?markCrashDraftUnclean\(\)[\s\S]{0,300}?browserWin\.webContents\.reload\(\)/,
+    /const reloadWindow = \(\) => \{[\s\S]{0,500}?markCrashDraftUnclean\(\)[\s\S]{0,700}?browserWin\.webContents\.reload\(\)/,
     '重载销毁编辑区之前先置「不干净」'
   );
   assert.match(

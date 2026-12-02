@@ -463,3 +463,15 @@ test('A4-CRASH-02 接线闸门：close-asking 停看门狗、close-saving 重新
   assert.match(PRELOAD, /'app:close-asking'/, 'preload 要暴露 close-asking');
   assert.match(PRELOAD, /'app:close-saving'/, 'preload 要暴露 close-saving');
 });
+
+// A4-MAIN-03（第四轮审计·低）：reloadWindow 只换了文档，主进程却仍记着旧文档的关窗请求
+// （closePending=true + 8 秒看门狗在跑）。重载完成后 8 秒内点 X 会被 if (session.closePending) return
+// 静默吞掉，随后看门狗弹「编辑器无响应」并可能强制退出。重载前必须作废旧请求。
+test('A4-MAIN-03 静态闸门：重载前复位 closePending / closeTimer（旧文档的关窗请求不许留到新文档）', () => {
+  const reloadSrc = extractBlock(MAIN, 'const reloadWindow = () => {');
+  assert.match(reloadSrc, /session\.closePending = false;/, '重载要把旧文档的关窗请求作废');
+  assert.match(reloadSrc, /clearTimeout\(session\.closeTimer\)/, '旧文档的 8 秒看门狗要停');
+  const pendingAt = reloadSrc.indexOf('session.closePending = false;');
+  const reloadAt = reloadSrc.indexOf('.reload()');
+  assert.ok(pendingAt > -1 && reloadAt > pendingAt, '先作废旧请求，再 reload');
+});
