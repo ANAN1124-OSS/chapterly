@@ -337,7 +337,12 @@ test('R21 A1：剪贴板监听三处通知复用 broadcast（发送策略单点�
   );
   assert.equal(/webContents\.send\(/.test(body), false, '轮询体内不许再直接 webContents.send');
   // 载荷形状不变：只带字数 / 条数（和审计 A1 的安全口径一起钉住）。
-  assert.match(body, /const tooLargePayload = \{ tooLarge: true, chars: added\.chars, queued: captureQueue\.size\(\) \}/);
+  // A4-TEXT-01：载荷追加 tooLongBy / rawLength（只多两个数字，仍然不带正文）。
+  assert.match(
+    body,
+    /const tooLargePayload = \{\s*tooLarge: true,\s*tooLongBy: added\.tooLongBy === 'raw' \? 'raw' : 'chars',\s*chars: added\.chars,\s*rawLength: added\.rawLength,\s*queued: captureQueue\.size\(\)\s*\}/,
+    '超限载荷：原因 + 字数 + 原文长度 + 队列条数（不带正文）'
+  );
   assert.match(body, /const recordedPayload = \{ queued: captureQueue\.size\(\) \}/);
   assert.match(body, /const payload = \{ chars: decision\.chars, queued: captureQueue\.size\(\) \}/);
   assert.equal(/clipboard:(changed|recorded)'[^)]*\btext\b/i.test(body), false, '通知载荷绝不许带正文');

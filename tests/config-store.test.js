@@ -1022,3 +1022,30 @@ test('A3U-08：get() 的 bookGroups 是独立数组，就地改不污染缓存 /
   const fresh = createConfigStore(await mkTmp());
   assert.deepEqual((await fresh.get()).bookGroups || [], [], 'DEFAULTS.bookGroups 不许被就地修改污染');
 });
+
+// A4-CONFIG-01（第四轮审计·低）：bookGroupsAdd 没有体量闸 —— sanitize 在 200 条按插入序截断，新加组
+// 被静默丢掉，set() 却回成功（界面 toast「已新建分组」但实际不存在）。现在增量添加也到上限即停，
+// 写盘前发现 add 有项没进最终清单就回 BOOK_GROUPS_FULL 软错误，一个字节都不写。
+test('A4-CONFIG-01：分组满 200 后再添加 → BOOK_GROUPS_FULL，磁盘仍是 200 组', async () => {
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  const full = Array.from({ length: 200 }, (_, i) => '组' + String(i + 1).padStart(3, '0'));
+  await store.set({ bookGroups: full });
+  assert.equal((await store.get()).bookGroups.length, 200, '前置：先填满 200 组');
+
+  const err = await store.set({ bookGroupsAdd: ['第 201 组'] }).then(() => null, (e) => e);
+  assert.ok(err, '第 201 组必须明确失败（不许假成功）');
+  assert.equal(err.code, 'BOOK_GROUPS_FULL', '要回可判别错误码');
+  assert.match(err.message, /上限/, '文案要讲清上限');
+  const after = await store.get();
+  assert.equal(after.bookGroups.length, 200, '磁盘仍是 200 组');
+  assert.equal(after.bookGroups.includes('第 201 组'), false, '被拒的组不许落盘');
+
+  // 未满额时正常增加（199 → 200）
+  const almost = full.slice(0, 199);
+  await store.set({ bookGroups: almost });
+  const added = await store.set({ bookGroupsAdd: ['补满组'] });
+  assert.equal(added.bookGroups.length, 200);
+  assert.equal(added.bookGroups.at(-1), '补满组');
+});
+

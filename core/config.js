@@ -488,7 +488,11 @@ function mergeBookGroups(currentRaw, patch) {
   for (const name of sanitizeBookGroups(currentRaw)) {
     if (!remove.has(name.toLowerCase())) push(name);
   }
-  for (const item of patch.add) push(item);
+  for (const item of patch.add) {
+    // A4-CONFIG-01：到上限即停 —— 不再「先展开整段 add，再被 sanitize 静默截断」。
+    if (out.length >= MAX_BOOK_GROUPS) break;
+    push(item);
+  }
   return out;
 }
 
@@ -977,6 +981,24 @@ function createConfigStore(userDataDir, deps = {}) {
         },
         { unknownKeysFrom: current }
       );
+      // A4-CONFIG-01（第四轮审计·低）：增量添加的组没进最终清单 = 超出上限（或名字清洗后为空之外
+      // 的异常）—— 旧实现让 sanitize 在 200 条按插入序截断，set() 照样回成功，界面 toast「已新建分组」
+      // 而磁盘上没有这个组。这里在写盘之前如实拒绝，一个字节都不写。
+      if (groupsPatch) {
+        const present = new Set((next.bookGroups || []).map((name) => name.toLowerCase()));
+        const missing = [];
+        for (const item of groupsPatch.add) {
+          const name = sanitizeBookGroups([item])[0];
+          if (name && !present.has(name.toLowerCase())) missing.push(name);
+        }
+        if (missing.length) {
+          const err = new Error(
+            `分组数量已达上限（${MAX_BOOK_GROUPS} 个），这次新建的分组没有保存；可以先删掉不用的分组再试。`
+          );
+          err.code = 'BOOK_GROUPS_FULL';
+          throw err;
+        }
+      }
       if (beforeWrite) await beforeWrite({ current, next });
       // 先写盘：失败就抛出，cache 保持旧值（内存不再「假装已保存」）
       await writeJson(file, next);
