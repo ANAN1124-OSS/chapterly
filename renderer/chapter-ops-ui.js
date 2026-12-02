@@ -596,7 +596,21 @@
   // 1.4.0 P0-2（撤销优先）：删除改为「直接执行 + 10 秒撤销」——不再弹「确定删除？」确认框。
   // 只有「删的是当前章且还有没保存的字」仍走未保存拦截（两处保留确认之一）：撤销找得回磁盘上
   // 那一版，但找不回编辑区里还没写盘的字，所以这一步不能省。skipConfirm 只给自动化钩子用。
+  // A4-SHELF-02（第四轮审计·中）：删章是一次「旧下标 + 旧书身份」的破坏性往返。回包前一拍内连按
+  // 两次 Delete 会用同一个旧下标再发一次 IPC —— 第二次删掉的是第一次删空后顶上来的那章。入口加
+  // 一次性在途闸：在途时直接返回 false（挡掉重复触发，不是失败，不弹任何失败提示）。
+  let deleteInFlight = false;
   async function deleteChapterAt(index, skipConfirm = false) {
+    if (deleteInFlight) return false;
+    deleteInFlight = true;
+    try {
+      return await deleteChapterAtInner(index, skipConfirm);
+    } finally {
+      deleteInFlight = false;
+    }
+  }
+
+  async function deleteChapterAtInner(index, skipConfirm = false) {
     const chapter = state.chapters[index];
     if (!chapter) return false;
     const bookPath = state.bookPath;

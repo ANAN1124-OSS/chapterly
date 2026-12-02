@@ -1522,3 +1522,37 @@ test('A3-EXPORT-04：复制选中章在途时连点只发一次 copyBook（与�
   assert.equal(rt.state.copying, false, '结束后放行');
   assert.equal(copyCalls, 1);
 });
+
+
+// A4-SHELF-02（第四轮审计·中）：删章是一次「旧下标 + 旧书身份」的破坏性往返。回包前一拍内连按
+// 两次 Delete 会用同一个旧下标再发一次 IPC —— 第二次删掉的是被第一次删空后顶上来的那一章。
+// 入口加一次性在途闸：在途时直接返回 false（挡掉重复触发，不是失败，不许弹失败提示）。
+test('A4-SHELF-02：删除在途时第二次调用不再发 IPC、不弹失败提示', async () => {
+  const rt = makeHost();
+  rt.state.index = 0;
+  let release = null;
+  let calls = 0;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  rt.host.api.deleteChapter = async () => {
+    calls += 1;
+    await gate;
+    return { ok: true, data: { index: 0, meta: { title: '书', chapters: [{ id: 'c2', name: '第二章' }] }, trashPath: 'C:/x/_trash/t.txt', undoToken: 'tk' } };
+  };
+  const first = rt.ui.deleteChapterAt(0);
+  await new Promise((resolve) => setImmediate(resolve));
+  const secondPromise = rt.ui.deleteChapterAt(0);
+  await new Promise((resolve) => setImmediate(resolve));
+  const callsWhileInFlight = calls;
+  release();
+  const second = await secondPromise;
+  await first;
+  assert.equal(callsWhileInFlight, 1, '在途时不许再发一次 deleteChapter IPC');
+  assert.equal(second, false, '在途时第二次删除直接拒绝');
+  assert.equal(
+    rt.counts.toast.some((item) => /失败/.test(String(item[0]))),
+    false,
+    '在途拦截不是失败，不许弹「删除失败」'
+  );
+});
