@@ -183,6 +183,57 @@ test('保存前校验：书目读不出来 → 阻止保存（解析失败给出
   assert.match(broken.message, /修复/);
 });
 
+// A4-STORAGE-02（第四轮审计·低）：书目读不出来不只有「被删了」一种现场 —— 权限 / 被占用 /
+// 超限 / 格式坏都要按 metaCode 分档：损坏类指向「修复这本书」，占用类保留原错误码并给出可执行下一步。
+// 旧实现把除 PARSE_ERROR 以外的一切都说成 BOOK_MISSING「书目已经不在了」，会诱导作者拿更旧的 .bak
+// 去覆盖当前书目。
+test('A4-STORAGE-02：书目读失败按 metaCode 分档 —— 占用不回 BOOK_MISSING，损坏类指向修复', () => {
+  const busy = openBooks.verifySaveTarget({
+    bookPath: BOOK_A,
+    bookExists: true,
+    meta: null,
+    metaCode: 'EBUSY',
+    chapterId: 'ch_001',
+    chapterExists: true
+  });
+  assert.equal(busy.ok, false);
+  assert.equal(busy.code, 'EBUSY', '权限 / 占用要保留原错误码');
+  assert.match(busy.message, /占用|重试|权限/, '要讲清「关掉占用程序后重试」');
+  assert.doesNotMatch(busy.message, /已经不在了|影子文件/, '不许把被占用说成被删');
+
+  const tooLarge = openBooks.verifySaveTarget({
+    bookPath: BOOK_A,
+    bookExists: true,
+    meta: null,
+    metaCode: 'META_TOO_LARGE',
+    chapterId: 'ch_001',
+    chapterExists: true
+  });
+  assert.equal(tooLarge.code, 'META_TOO_LARGE', '超限是书目的问题，不是书没了');
+  assert.match(tooLarge.message, /修复/, '损坏类要指向修复入口');
+
+  const tooMany = openBooks.verifySaveTarget({
+    bookPath: BOOK_A,
+    bookExists: true,
+    meta: null,
+    metaCode: 'META_TOO_MANY_CHAPTERS',
+    chapterId: 'ch_001',
+    chapterExists: true
+  });
+  assert.equal(tooMany.code, 'META_TOO_MANY_CHAPTERS');
+  assert.match(tooMany.message, /修复/);
+
+  const gone = openBooks.verifySaveTarget({
+    bookPath: BOOK_A,
+    bookExists: true,
+    meta: null,
+    metaCode: 'NO_BOOK',
+    chapterId: 'ch_001',
+    chapterExists: true
+  });
+  assert.equal(gone.code, openBooks.CODE.BOOK_MISSING, '真的没有书目才回 BOOK_MISSING');
+});
+
 test('保存前校验：章节已不在书目里 → 阻止保存', () => {
   const meta = { chapters: [{ id: 'ch_001', file: '001-未命名.txt' }] };
   const result = openBooks.verifySaveTarget({
