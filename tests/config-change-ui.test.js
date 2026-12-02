@@ -393,7 +393,7 @@ test('R8（N2）：装配接线——index 顺序 / 清单 / renderer 订阅 / p
 // A4-SETTINGS-01（第四轮审计·中）：发起窗口自己换了书架目录（广播按 except 跳过它），要复用同一套
 // 孤岛判据 / 提示 / 救稿出口，只把措辞换成「本窗口」—— 否则写作页里换根后当前书静默变成不可保存。
 test('A4-SETTINGS-01：本窗口换根后的孤岛自查用「本窗口」措辞并给出救稿出口', async () => {
-  const { host, state, calls } = makeHost({ view: 'editor', bookPath: OLD_ROOT_BOOK, config: { booksRoot: NEW_ROOT } });
+  const { host, calls } = makeHost({ view: 'editor', bookPath: OLD_ROOT_BOOK, config: { booksRoot: NEW_ROOT } });
   const ui = create(host);
   const result = await ui.handleOwnBooksRootChange({ previousRoot: 'C:/旧书架', booksRoot: NEW_ROOT });
   assert.deepEqual(result, { handled: true, prompted: true, action: 'stay' });
