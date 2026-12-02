@@ -476,7 +476,9 @@ function createCrashDraftStore(baseDir, options = {}) {
         metaCache.set(draftId, meta);
       }
       seen.add(draftId);
-      if (!meta.invalid) out.push({ draftId, at: meta.at });
+      // A4-CRASH-01：keep 必须随条目一起交给 prune —— 否则写路径这条清理通道根本不知道哪一份是
+      // 作者要求「先留着，下次再恢复」的（缓存里已有标记，scan / markKeep / releaseKeep 都维护它）。
+      if (!meta.invalid) out.push({ draftId, at: meta.at, keep: meta.keep === true });
     }
     for (const key of Array.from(metaCache.keys())) {
       if (!seen.has(key)) metaCache.delete(key); // 文件已被手工删掉：缓存跟着清
@@ -535,6 +537,16 @@ function createCrashDraftStore(baseDir, options = {}) {
 
   async function unlinkDraft(draftId) {
     return withDraftLock(draftId, () => unlinkDraftLocked(draftId));
+  }
+
+  // A4-CRASH-01：prune 的删除口。决策用的 keep 可能来自 scan / metaEntries 的快照，markKeep 若在
+  // 「算清要删哪些」与「真的删」之间插进来，快照就过期了 —— 这里在同一把锁里再读一次 keep
+  // （缓存命中不额外读盘，CGRD-01 的写放大口径不变），刚写的保留标记不会被这次删除抹掉。
+  async function unlinkDraftUnlessKept(draftId) {
+    return withDraftLock(draftId, async () => {
+      if (await readKeepFlag(draftId)) return false;
+      return unlinkDraftLocked(draftId);
+    });
   }
 
   // P2：删元数据失败时留下的「孤儿正文」清理。只删**同 id 的元数据文件都不存在**的 .txt ——
@@ -608,17 +620,27 @@ function createCrashDraftStore(baseDir, options = {}) {
   // 只留最近 maxDrafts 份；beginSession 时顺带清 >7 天的过期草稿。
   // entries 可传入已扫描 / 已缓存元数据的列表（写路径走 metaEntries，不再全量读回正文）；
   // 不传则退回一次完整 scan。返回被删掉的 draftId 数组（beginSession 据此过滤列表）。
+  // A4-CRASH-01：keep 是作者在恢复提示里明确选的「先留着，下次再恢复」—— 那份正文是唯一副本，
+  // 既不过期也不参与轮转（不占名额、不被挤掉）。prune 以前只按 at 清理，是排在写入 / 保存回执 /
+  // 恢复 / endSession 之后的第三条清理通道，会把保留草稿静默 unlink。
   async function prune({ nowMs = null, entries = null } = {}) {
     const list = Array.isArray(entries) ? entries.slice().sort(compareByAtNewestFirst) : await scan();
+    const keptIds = new Set();
+    for (const entry of list) {
+      if (entry.keep === true) keptIds.add(entry.draftId);
+    }
     const remove = [];
     for (const entry of list) {
+      if (keptIds.has(entry.draftId)) continue;
       if (nowMs != null && Number.isFinite(nowMs) && Date.parse(entry.at) < nowMs - staleMs) {
         remove.push(entry.draftId);
       }
     }
-    const kept = list.filter((entry) => !remove.includes(entry.draftId));
-    for (let index = maxDrafts; index < kept.length; index += 1) remove.push(kept[index].draftId);
-    for (const draftId of remove) await unlinkDraft(draftId);
+    // 轮转名额只算普通草稿：保留草稿不占位，否则作者每留一份，就会把另一章还没保存的周期草稿
+    // 提前挤掉（同样是唯一副本）。
+    const rotatable = list.filter((entry) => !remove.includes(entry.draftId) && !keptIds.has(entry.draftId));
+    for (let index = maxDrafts; index < rotatable.length; index += 1) remove.push(rotatable[index].draftId);
+    for (const draftId of remove) await unlinkDraftUnlessKept(draftId);
     // P2：顺带回收「元数据已没、正文还在」的孤儿 .txt（写入中途崩 / 删除半途失败留下的）。
     await sweepOrphanBodies();
     return remove;

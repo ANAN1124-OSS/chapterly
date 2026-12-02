@@ -1268,3 +1268,76 @@ test('A3-CRASH-02：崩溃会话（unclean）退出不删本进程草稿；干�
   assert.equal((await forced.readDraft(forcedDraft.draftId)).ok, false);
 });
 
+// A4-CRASH-01（第四轮审计·中）：prune 是第三条清理通道，两条清理分支都不读 keep —— 作者选了
+// 「先留着，下次再恢复」的那份唯一未保存正文，会在 8 天后启动时被当过期草稿静默 unlink，或在同一
+// 会话继续写满 9 个不同章节后被 8 份轮转挤掉。这里钉死：保留草稿既不过期，也不被轮转挤掉。
+test('A4-CRASH-01：keep 草稿不受 7 天过期约束，8 天后启动仍提示恢复', async () => {
+  const root = await newRoot();
+  const first = storeAt(root, {
+    pid: 1212,
+    ownerToken: 'token-keep',
+    now: () => new Date('2026-11-17T21:00:00.000Z')
+  });
+  assert.equal((await first.beginSession()).ok, true);
+  const kept = await first.writeDraft(draft({ text: '先留着、8 天后还要恢复的唯一副本' }), { ownerToken: 'token-keep' });
+  assert.equal(kept.ok, true);
+  assert.deepEqual(await first.markKeep(kept.draftId), { ok: true, kept: 1 });
+  assert.equal((await first.endSession()).cleared, 0, '带保留标记的草稿干净退出不删');
+
+  // 8 天后启动：beginSession → scan → prune 的过期分支以前只看 at，保留草稿被静默删掉。
+  const later = storeAt(root, {
+    pid: 1313,
+    ownerToken: 'token-later',
+    now: () => new Date('2026-11-25T21:00:00.000Z')
+  });
+  const began = await later.beginSession();
+  assert.equal(began.ok, true);
+  assert.equal(
+    began.drafts.some((entry) => entry.draftId === kept.draftId),
+    true,
+    '保留草稿不过期：8 天后启动仍要提示恢复'
+  );
+  const readBack = await later.readDraft(kept.draftId);
+  assert.equal(readBack.ok, true, '作者明确要留的那份正文不许被 prune 静默删掉');
+  assert.equal(readBack.draft.text, '先留着、8 天后还要恢复的唯一副本');
+  await later.endSession();
+});
+
+test('A4-CRASH-01：keep 草稿不被 8 份轮转挤掉，也不占普通草稿的轮转名额', async () => {
+  const root = await newRoot();
+  const store = storeAt(root, {
+    pid: 1414,
+    ownerToken: 'token-rot',
+    now: () => new Date('2026-11-17T22:30:00.000Z')
+  });
+  assert.equal((await store.beginSession()).ok, true);
+  const kept = await store.writeDraft(
+    draft({ chapterId: 'ch_keep', chapterName: '保留章', text: '第 1 章那份保留草稿', at: '2026-11-17T21:00:00.000Z' }),
+    { ownerToken: 'token-rot' }
+  );
+  assert.equal(kept.ok, true);
+  assert.deepEqual(await store.markKeep(kept.draftId), { ok: true, kept: 1 });
+
+  // 同一会话继续写 8 个不同章节：写路径每次末尾都 prune（只留最近 8 份）。
+  for (let i = 1; i <= 8; i += 1) {
+    const written = await store.writeDraft(
+      draft({
+        chapterId: `ch_${String(i).padStart(3, '0')}`,
+        chapterName: `第 ${i} 章`,
+        chapterIndex: i,
+        text: `另一章的周期草稿 ${i}`,
+        at: `2026-11-17T22:0${i}:00.000Z`
+      }),
+      { ownerToken: 'token-rot' }
+    );
+    assert.equal(written.ok, true);
+  }
+
+  const keptRead = await store.readDraft(kept.draftId);
+  assert.equal(keptRead.ok, true, '保留草稿不许被轮转当最旧的一份挤掉');
+  assert.equal(keptRead.draft.text, '第 1 章那份保留草稿');
+  const list = await store.listDrafts();
+  const normal = list.filter((entry) => entry.draftId !== kept.draftId);
+  assert.equal(normal.length, 8, '8 份轮转名额只算普通草稿：保留草稿不把别的章草稿提前挤掉');
+  assert.equal(list.some((entry) => entry.draftId === kept.draftId), true, '保留草稿仍在列表里');
+});
