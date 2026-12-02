@@ -2908,7 +2908,12 @@
     getTestLoadChapter: () => testLoadChapter,
     getTestSaveChapter: () => testSaveChapter,
     getTestVerifyBook: () => testVerifyBook,
-    getCrashRecoveryUi: () => crashRecoveryUi
+    getCrashRecoveryUi: () => crashRecoveryUi,
+    // A4-PANEL-03：切章后作废校对 / 敏感词面板里属于旧章的「本章」明细（整本结果不动）。
+    invalidateChapterScopedPanels: () => {
+      proofreadUi.invalidateChapterScopedProofread();
+      sensitiveUi.invalidateChapterScopedSensitive();
+    }
   });
   // ---------- A3 第三刀：书架视图模块装配（host 里全是已绑定的 const / 提升函数） ----------
   // 为什么放这里：本刀 host 依赖 renderShelf（bookinfo-ui 的 const）/ shelfSearchUi 的七个入口 /

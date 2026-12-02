@@ -650,6 +650,15 @@
       setBulkWriteUndo(null);
       setFallbackWriteUndo(null);
       if (state.find.total) clearFindSession();
+      // A4-PANEL-03：校对 / 敏感词的「本章」明细属于旧章 —— 面板开着切章时清掉并提示重新检查
+      // （整本结果不受影响）。可选 host 成员：老宿主 / 老单测没有它就不做，不影响保存链本体。
+      if (typeof host.invalidateChapterScopedPanels === 'function') {
+        try {
+          host.invalidateChapterScopedPanels();
+        } catch {
+          /* 面板收尾失败不影响切章 */
+        }
+      }
       if (state.focus.on) {
         state.focus.savedScrollTop = 0;
         state.focus.savedCaret = 0;

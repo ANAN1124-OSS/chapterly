@@ -518,7 +518,19 @@
   }
 
 
+    // A4-PANEL-03：与校对同一条口径 —— 切章后「本章」预检明细作废并提示重新检查（整本结果不动）。
+    function invalidateChapterScopedSensitive() {
+      if (sensitiveScope() !== 'current') return false;
+      if (!state.sensitive || state.sensitive.scope === 'book') return false;
+      state.sensitive = null;
+      $('sensitive-results').innerHTML = '';
+      $('sensitive-summary').textContent =
+        '已经切到另一章：上一章的预检结果已作废，点「开始预检」重新检查这一章';
+      return true;
+    }
+
     return {
+      invalidateChapterScopedSensitive,
       sensitiveWordListText,
       refreshSensitiveWordList,
       openSensitivePanel,

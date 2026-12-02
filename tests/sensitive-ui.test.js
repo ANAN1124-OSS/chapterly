@@ -249,13 +249,13 @@ test('host 契约：10 个成员 + 分组内每个真实依赖；缺任何一个
   assert.throws(() => sensitiveUi.create({ ...ctx.host, peers: 'x' }), /host\.peers 必须是对象/);
 });
 
-test('create() 只建表：不碰 DOM / 不注册事件 / 不建定时器，交出 8 个入口', () => {
+test('create() 只建表：不碰 DOM / 不注册事件 / 不建定时器，交出 9 个入口（A4-PANEL-03 增作废出口）', () => {
   const dom = makeDocument();
   const ctx = build({ dom });
   assert.equal(dom.lookups, 0, 'create() 一次 $ 都不该调');
   assert.deepEqual(Object.keys(ctx.ui).sort(), [
-    'closeSensitivePanel', 'openSensitivePanel', 'pickSensitiveWords', 'refreshSensitiveWordList',
-    'runSensitiveCheck', 'sensitiveScope', 'sensitiveWordListText', 'setupSensitiveUi'
+    'closeSensitivePanel', 'invalidateChapterScopedSensitive', 'openSensitivePanel', 'pickSensitiveWords',
+    'refreshSensitiveWordList', 'runSensitiveCheck', 'sensitiveScope', 'sensitiveWordListText', 'setupSensitiveUi'
   ]);
   assert.equal(moduleCode.includes('setInterval'), false);
 });
@@ -903,4 +903,22 @@ test('A2-PANEL-01：换书后打开敏感词面板不许沿用上一本书的结
   assert.equal(ctx.state.sensitive, null, '上一本书的结果不许留在面板上');
   assert.equal(dom.map.get('sensitive-results').children.length, 0, '结果列表要清空');
   assert.equal(dom.map.get('sensitive-summary').textContent, '这本书里还没有章节');
+});
+
+// A4-PANEL-03（第四轮审计·低）：敏感词面板与校对同一条口径 —— 切章后「本章」明细作废并提示重检。
+test('A4-PANEL-03：切章后「本章」预检结果作废并提示重新检查（整本结果不动）', async () => {
+  const ctx = build({ scope: 'current' });
+  const summary = ctx.dom.map.get('sensitive-summary');
+  ctx.state.sensitive = { scope: 'current', matches: [], byWord: [], total: 1 };
+  summary.textContent = '本章命中 1 处，涉及 1 个词：血 1';
+  assert.equal(ctx.ui.invalidateChapterScopedSensitive(), true);
+  assert.equal(ctx.state.sensitive, null, '旧章的明细必须清掉');
+  assert.equal(ctx.dom.map.get('sensitive-results').children.length, 0);
+  assert.match(summary.textContent, /已经切到另一章/);
+  assert.match(summary.textContent, /重新检查/);
+
+  const book = build({ scope: 'book' });
+  book.state.sensitive = { scope: 'book', matches: [], byWord: [], total: 1 };
+  assert.equal(book.ui.invalidateChapterScopedSensitive(), false);
+  assert.ok(book.state.sensitive, '整本结果保留');
 });

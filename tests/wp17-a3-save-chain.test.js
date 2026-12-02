@@ -990,3 +990,22 @@ test('A4-SAVEUI-01：关窗「不保存退出」同样清掉 saveError', async (
   assert.equal(rt.state.saveError, null, '关窗丢弃后状态栏不许再显示保存失败');
   await pending;
 });
+
+// A4-PANEL-03 接线闸门：切章统一出口 resetChapterScopedUi 必须调用校对 / 敏感词的「本章」作废钩子。
+test('A4-PANEL-03 接线闸门：resetChapterScopedUi 调 invalidateChapterScopedPanels', () => {
+  const source = require('node:fs')
+    .readFileSync(require('node:path').join(__dirname, '..', 'renderer', 'save-chain-ui.js'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  const start = source.indexOf('function resetChapterScopedUi()');
+  assert.ok(start > 0, '找不到 resetChapterScopedUi');
+  const body = source.slice(start, source.indexOf('\n    }', start));
+  assert.match(body, /host\.invalidateChapterScopedPanels\(\)/, '切章出口要作废旧章的校对 / 敏感词明细');
+  const mainSrc = require('node:fs')
+    .readFileSync(require('node:path').join(__dirname, '..', 'renderer', 'renderer.js'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  assert.match(
+    mainSrc,
+    /invalidateChapterScopedPanels: \(\) => \{[\s\S]{0,300}?invalidateChapterScopedProofread\(\)[\s\S]{0,200}?invalidateChapterScopedSensitive\(\)/,
+    'renderer.js 要把两个面板的作废出口都接上'
+  );
+});

@@ -287,14 +287,15 @@ test('host 契约：10 个成员 + 分组内每个真实依赖；缺任何一个
   assert.throws(() => proofreadUi.create({ ...ctx.host, peers: 'x' }), /host\.peers 必须是对象/);
 });
 
-test('create() 只建表：不碰 DOM / 不注册事件 / 不建定时器，交出 10 个入口', () => {
+test('create() 只建表：不碰 DOM / 不注册事件 / 不建定时器，交出 11 个入口（A4-PANEL-03 增作废出口）', () => {
   const dom = makeDocument();
   const ctx = build({ dom });
   assert.equal(dom.lookups, 0, 'create() 一次 $ 都不该调');
   assert.deepEqual(Object.keys(ctx.ui).sort(), [
-    'addProofreadWordlist', 'closeProofreadPanel', 'currentChapterRef', 'matchRangeAt', 'openProofreadPanel',
-    'pickProofreadWords', 'proofreadScope', 'proofreadWordListText', 'refreshProofreadWordList',
-    'removeProofreadWordlist', 'renderProofreadWordList', 'runProofread', 'setupProofreadUi', 'toggleProofreadList'
+    'addProofreadWordlist', 'closeProofreadPanel', 'currentChapterRef', 'invalidateChapterScopedProofread',
+    'matchRangeAt', 'openProofreadPanel', 'pickProofreadWords', 'proofreadScope', 'proofreadWordListText',
+    'refreshProofreadWordList', 'removeProofreadWordlist', 'renderProofreadWordList', 'runProofread',
+    'setupProofreadUi', 'toggleProofreadList'
   ]);
   assert.equal(moduleCode.includes('setInterval'), false);
 });
@@ -1282,4 +1283,24 @@ test('A2-PANEL-01：换书后打开校对面板不许沿用上一本书的结果
   assert.equal(ctx.state.proofread, null, '上一本书的结果不许留在面板上');
   assert.equal(dom.map.get('proofread-results').children.length, 0, '结果列表要清空');
   assert.equal(dom.map.get('proofread-summary').textContent, '这本书里还没有章节');
+});
+// A4-PANEL-03（第四轮审计·低）：校对面板（默认当前章）结果出来后切章，面板仍开着 —— 上一章的可疑
+// 条目继续标成「本章」、点条目会跳回上一章。切章链路现在会调这里的作废出口：清结果 + 提示重新检查。
+// （整本结果按书归属，不受切章影响。）
+test('A4-PANEL-03：切章后「本章」校对结果作废并提示重新检查（整本结果不动）', async () => {
+  const ctx = build({ scope: 'current' });
+  const summary = ctx.dom.map.get('proofread-summary');
+  ctx.state.proofread = { scope: 'current', issues: [], chapters: [], total: 2 };
+  summary.textContent = '本章共 2 处可疑：半角标点 2';
+  assert.equal(ctx.ui.invalidateChapterScopedProofread(), true);
+  assert.equal(ctx.state.proofread, null, '旧章的明细必须清掉');
+  assert.equal(ctx.dom.map.get('proofread-results').children.length, 0);
+  assert.match(summary.textContent, /已经切到另一章/, '摘要要说明结果为什么没了');
+  assert.match(summary.textContent, /重新检查/, '给出下一步');
+
+  // 整本结果与切章无关：不清理
+  const book = build({ scope: 'book' });
+  book.state.proofread = { scope: 'book', issues: [], chapters: [], total: 2 };
+  assert.equal(book.ui.invalidateChapterScopedProofread(), false);
+  assert.ok(book.state.proofread, '整本结果保留');
 });
