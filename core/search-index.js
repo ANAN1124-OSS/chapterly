@@ -1447,8 +1447,15 @@ function createSearchStore(options = {}) {
     );
     const qBigrams = queryBigrams(normalized);
 
+    // A4-SEARCH-02（第四轮审计·低）：「展开本章全部」也是一次 search()（带 opts.focus）。任何提前
+    // 返回（词太短 / 建索引中 / 超时 / 书被替换 / 换根 / 被本窗口新查询顶掉）都必须带 focus 形状 +
+    // 一句可执行的 focusError —— 旧实现只回普通空结果，渲染层按「主进程没有返回本章结果」报错，
+    // 把「索引还没建好」说成主进程违约。
+    const wantsFocus = opts.focus !== undefined && opts.focus !== null;
+    const focusProblem = (message) => (wantsFocus ? { focusError: message } : {});
     const makeBase = (indexInfo) => ({
       query: normalized,
+      ...(wantsFocus ? { focus: true } : {}),
       results: [],
       limit,
       candidateBooks: 0,
@@ -1467,7 +1474,8 @@ function createSearchStore(options = {}) {
       const state = await statusResult();
       return {
         ...makeBase({ books: state.books, chapters: state.chapters, building: state.building }),
-        tooShort: true
+        tooShort: true,
+        ...focusProblem('查找词太短：换一个更长的词再展开这一章')
       };
     }
 
@@ -1496,7 +1504,12 @@ function createSearchStore(options = {}) {
         problem: state.problem || '',
         bytes: state.bytes
       };
-      return { ...makeBase(buildingInfo), truncated: true, elapsedMs: 0 };
+      return {
+        ...makeBase(buildingInfo),
+        truncated: true,
+        elapsedMs: 0,
+        ...focusProblem('索引正在建立，建好后会自动重搜；稍等片刻再点展开')
+      };
     }
     const reuseIndex =
       loaded &&
@@ -1566,16 +1579,28 @@ function createSearchStore(options = {}) {
         ...makeBase({ ...indexInfo, books: 0, chapters: 0, problem: state.error }),
         error: state.error,
         truncated: true,
-        elapsedMs: 0
+        elapsedMs: 0,
+        ...focusProblem(`书架目录读不出来（${state.error}），修好后再展开这一章`)
       };
     }
     if (normalizePath(booksRoot) !== index.root) {
-      return { ...makeBase(indexInfo), truncated: true, index: { ...indexInfo, books: 0, chapters: 0 } };
+      return {
+        ...makeBase(indexInfo),
+        truncated: true,
+        index: { ...indexInfo, books: 0, chapters: 0 },
+        ...focusProblem('书架目录已经换了，请重新查找后再展开这一章')
+      };
     }
     // P4：等 ensure / 签名探测期间**本窗口**又来了更新的搜索 → 这一趟直接收工（旧回执渲染层按令牌丢弃）。
     // A4-SEARCH-01：别的窗口的新搜索不再让这一趟作废。
     if (!isSearchTicketCurrent(ownerId, ticket)) {
-      return { ...makeBase(indexInfo), superseded: true, truncated: true, elapsedMs: 0 };
+      return {
+        ...makeBase(indexInfo),
+        superseded: true,
+        truncated: true,
+        elapsedMs: 0,
+        ...focusProblem('这次查询已被更新的查询替代，请重试')
+      };
     }
 
     const startedAt = Date.now();

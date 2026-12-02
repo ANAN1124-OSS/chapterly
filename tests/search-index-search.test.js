@@ -624,6 +624,39 @@ test('P4（一轮·低）：同根并发搜索「最近一次胜出」，旧查�
 // A4-SEARCH-01（第四轮审计·中）：票号以前是全进程共享的一枚 —— B 窗口发起搜索会把 A 窗口在途的
 // 查询顶成 superseded（回空 results），界面据此显示「正文里没有找到」的假阴性。现在按窗口
 // （ownerId）分票：别的窗口发起搜索不再作废本窗口的在途结果，本窗口自己的新查询照旧顶掉旧查询。
+// A4-SEARCH-02（第四轮审计·低）：「展开本章全部」是带 opts.focus 的一次 search()。任何提前返回
+// （词太短 / 建索引中 / 超时 / 换根 / 被新查询顶掉）以前只回普通空结果，渲染层按「主进程没有返回
+// 本章结果」报错 —— 把「索引还没建好」说成主进程违约。现在提前返回也带 focus 形状 + 可执行的 focusError。
+test('A4-SEARCH-02：focus 请求的提前返回也带 focus 形状与 focusError（不再让界面报「没有返回本章结果」）', async () => {
+  const base = await mkTmp('cw-search-focus-early-');
+  const { userData, booksRoot } = await makeWorld(base);
+  const { bookPath } = await makeBook(booksRoot, '书甲', '书甲', [{ name: '第一章', text: '青柠色的雨伞' }]);
+  const store = makeStore(userData);
+  const storage = require('../core/storage');
+  const meta = await storage.readBookMeta(bookPath);
+  const chapterFile = meta.chapters[0].file;
+
+  // ① 查找词太短：提前返回（不读盘）
+  const short = await store.search({
+    booksRoot,
+    query: '雨',
+    focus: { bookPath, chapterFile }
+  });
+  assert.equal(short.tooShort, true);
+  assert.equal(short.focus, true, 'focus 请求的回执必须带 focus 形状');
+  assert.match(String(short.focusError), /太短|更长的词/, '要说明为什么没展开、下一步做什么');
+
+  // ② 正常路径不受影响：有结果时仍是 focus:true + rows
+  const ok = await store.search({ booksRoot, query: '青柠色', focus: { bookPath, chapterFile } });
+  assert.equal(ok.focus, true);
+  assert.equal(ok.focusError, undefined);
+  assert.ok(Array.isArray(ok.results) && ok.results.length >= 1);
+
+  // ③ 非 focus 的普通搜索不带 focus 形状（不许污染普通回执）
+  const plain = await store.search({ booksRoot, query: '雨' });
+  assert.equal(plain.focus, undefined);
+});
+
 test('A4-SEARCH-01：不同窗口的并发搜索互不作废（票号按 ownerId 分开记）', async () => {
   const base = await mkTmp('cw-search-owner-');
   const { userData, booksRoot } = await makeWorld(base);
