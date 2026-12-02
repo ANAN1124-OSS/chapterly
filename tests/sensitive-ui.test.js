@@ -922,3 +922,10 @@ test('A4-PANEL-03：切章后「本章」预检结果作废并提示重新检查
   assert.equal(book.ui.invalidateChapterScopedSensitive(), false);
   assert.ok(book.state.sensitive, '整本结果保留');
 });
+
+// A4U-10：面板摘要要说明「只检查了前 100 万字」，不能让作者以为全章都查过。
+test('A4U-10：预检回执 tooLarge 时摘要说明只检查了前 100 万字', async () => {
+  const ctx = build({ scope: 'current', textResult: { total: 1, wordHitCount: 1, byWord: [{ word: '血', count: 1 }], truncated: false, tooLarge: true, issues: [] } });
+  await ctx.ui.runSensitiveCheck();
+  assert.match(ctx.dom.map.get('sensitive-summary').textContent, /只检查了前 100 万字/);
+});

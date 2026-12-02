@@ -295,3 +295,22 @@ test('敏感词：chars 是去空白字数、rawLength 是含空白原文长度�
   // 无命中 / 有命中的 chars 与正文有关、与词表无关
   assert.equal(sensitive.scanText(text, ['空格']).chars, result.chars);
 });
+
+// A4U-10（待确认→确认）：敏感词预检缺少校对 / 朗读同款规模闸 —— 500 万字正文 × 5000 词实测
+// 19–20 秒，单章预检会把主进程同步扫到卡死。现在只扫前 100 万字并如实回 tooLarge。
+test('A4U-10：正文超过 100 万字只扫前 100 万字并回 tooLarge（命中在闸外不算）', () => {
+  const sensitive = require('../core/sensitive');
+  assert.equal(sensitive.MAX_SOURCE_CHARS, 1000000, '与校对 / 朗读同一口径');
+  const prefix = '甲'.repeat(sensitive.MAX_SOURCE_CHARS);
+  const text = prefix + '禁词';
+  const result = sensitive.scanText(text, ['禁词']);
+  assert.equal(result.tooLarge, true);
+  assert.equal(result.scannedChars, sensitive.MAX_SOURCE_CHARS);
+  assert.equal(result.rawLength, text.length, 'rawLength 仍是真实原文长度');
+  assert.equal(result.total, 0, '闸外的命中不算（不假装全章都查过）');
+
+  const small = sensitive.scanText('前甲后禁词丁', ['禁词']);
+  assert.equal(small.tooLarge, false);
+  assert.equal(small.total, 1);
+  assert.equal(small.scannedChars, small.rawLength);
+});

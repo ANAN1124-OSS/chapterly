@@ -403,6 +403,8 @@ function registerProofreadIpc(host) {
       const byWordMap = new Map();
       let total = 0;
       let truncated = false;
+      // A4U-10：任一章正文超过 100 万字时只检查了前缀，整本回包如实汇总。
+      let tooLarge = false;
       // B5（审计 #14）：整本明细预算（1500 条）用完后，后面的章只需要 total / byWord ——
       // scanText 走 details:false（不建明细 / 不算行号 / 不拼片段），计数口径完全不变。
       let detailsWanted = true;
@@ -427,6 +429,7 @@ function registerProofreadIpc(host) {
           });
         }
         if (result.truncated) truncated = true;
+        if (result.tooLarge) tooLarge = true;
         for (const match of result.issues) {
           if (matches.length >= sensitiveLib.BOOK_ISSUE_LIMIT) {
             truncated = true;
@@ -458,6 +461,8 @@ function registerProofreadIpc(host) {
         chapterHitCount: chapters.length,
         skippedChapters,
         truncated: truncated || total > matches.length,
+        // A4U-10：有章超过 100 万字（只检查了前 100 万字）时如实告知，界面据此说明。
+        tooLarge,
         wordList,
         options: limits
       };
