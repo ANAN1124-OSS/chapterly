@@ -612,7 +612,9 @@ async function recoverInterruptedRepair(bookPath) {
       if (statErr.code !== 'ENOENT') return false;
     }
     const next = prepareBookMeta(checked.meta, { touchUpdatedAt: false });
-    await atomicWriteFile(metaPath, `${JSON.stringify(next, null, 2)}\n`);
+    // A4-STORAGE-03：中断恢复是把书目写回**已存在的书**；书文件夹被移走时 ensureDir 默认值会把
+    // 它整条重建回来（影子书目录）。这里关掉，写不进去就按「恢复失败」处理（调用方已有 catch）。
+    await atomicWriteFile(metaPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8', { ensureDir: false });
     // 写回成功后旧临时文件已经没有用处；删不掉也不影响书已可读。
     try { await fs.unlink(tempPath); } catch { /* 忽略 */ }
     return true;
@@ -2781,7 +2783,7 @@ async function restoreReplaceBackup(bookPath, backupName, options = {}) {
         label: `替换备份里的「${entry.name}」`,
         tail: '没有覆盖书里的正文'
       });
-      await atomicWriteFile(target, buffer);
+      await atomicWriteFile(target, buffer, 'utf8', { ensureDir: false });
       restored += 1;
     }
 
@@ -2900,7 +2902,9 @@ async function takeDailySnapshot(bookPath, file, { keepDays, now = new Date() } 
       bytes = 0; // 快照刚被外部删 / 读不到：如实报 0，不冒充源文件的尺寸
     }
   } else {
-    await ensureDir(snapshotDir);
+    // A4-STORAGE-03（第四轮审计·低）：书内目录的 mkdir 必须先确认书文件夹还在 —— 书被同步盘 /
+    // 资源管理器移走时裸 ensureDir 会把它整条重建回来，留下没有书目、书架不列的影子目录。
+    await ensureBookTrashDir(bookPath, snapshotDir);
     // B19（v1.8.0 WP-29）：改成流式复制 —— 不再把 ≤128 MB 的整章读进内存再原子写。
     // 目标不存在才复制（当天已经有一份就跳过，与旧行为一致）；读源失败的 ENOENT 仍按 MISSING 处理。
     try {
@@ -2992,7 +2996,7 @@ async function restoreDeletedChapter(bookPath, group, entry) {
     label: `备份文件「${entry.name}」`,
     tail: '没有还原到书里'
   });
-  await atomicWriteFile(target, buffer);
+  await atomicWriteFile(target, buffer, 'utf8', { ensureDir: false });
   return {
     restored: 1,
     skipped: 0,
@@ -3032,7 +3036,8 @@ async function backupCurrentToRestoreDir(bookPath, fileName, restoreDir) {
   // entry.name 来自扫描、外部不可直接注入，但那条「还原路径不拦退化名」的口子不该留着。
   const target = assertChapterFile(bookPath, fileName);
   if (!(await exists(target))) return false;
-  await ensureDir(restoreDir);
+  // A4-STORAGE-03：书内 _trash 目录同样先确认书还在（不许重建影子书目录）。
+  await ensureBookTrashDir(bookPath, restoreDir);
   // 审计修复 #3（E3）：还原前备份同样是「退路」，必须原子写完并核对字节数
   await copyReadableChapterToBackup(target, path.join(restoreDir, fileName));
   return true;
@@ -3055,7 +3060,7 @@ async function copyHistoryEntryToBook(bookPath, group, entry, restoreDir) {
     label: `备份文件「${entry.name}」`,
     tail: '没有覆盖书里的正文'
   });
-  await atomicWriteFile(target, buffer);
+  await atomicWriteFile(target, buffer, 'utf8', { ensureDir: false });
 }
 
 async function restoreHistoryFile(bookPath, groupId, fileName) {
@@ -3083,7 +3088,8 @@ async function restoreHistoryFile(bookPath, groupId, fileName) {
   );
   const trashDir = path.join(bookPath, TRASH_DIR);
   const restoreDir = await uniqueTrashDir(trashDir, RESTORE_BACKUP_PREFIX);
-  await ensureDir(restoreDir);
+  // A4-STORAGE-03：书内 _trash 目录先确认书还在（书被移走时不许重建影子目录）。
+  await ensureBookTrashDir(bookPath, restoreDir);
   await copyHistoryEntryToBook(bookPath, group, entry, restoreDir);
   await refreshChapterChars(bookPath, meta, [entry.name]);
   // CSTO-A01：历史还原同样核对书目身份（外部改过的章名 / 分卷不能被旧快照覆盖）。
