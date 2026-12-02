@@ -2641,10 +2641,14 @@ function registerIpc() {
     const safeQuery = ipcLimits.assertQuery(query);
     const focus = sanitizeSearchFocus(options && options.focus);
     const cfg = await getConfig();
+    const session = flowSession();
     return getSearchIndexStore().search({
       booksRoot: cfg.booksRoot,
       query: safeQuery,
       limit: options && options.limit,
+      // A4-SEARCH-01：票号按窗口分开记 —— 别的窗口发起搜索不再把本窗口在途查询顶成 superseded
+      // （那会让本窗口的界面把空回执画成「正文里没有找到」）。
+      ownerId: session ? session.id : '',
       // T-06：搜索侧隐式 ensure 也要把「正在校验索引」的进度转给渲染层（与 search:ensure-index
       // 同一份事件）；大书架 / 网络盘上首搜不再是无声等待，建完后界面自动重搜。
       onEnsureProgress: sendSearchProgress,

@@ -99,6 +99,10 @@
     try {
       const data = await call(api.searchContent, query, { limit: CONTENT_RESULT_LIMIT });
       if (token !== content.token || state.view !== 'shelf') return;
+      // A4-SEARCH-01：主进程回 superseded = 这张票被本窗口更新的一次查询顶掉了，空 results 是
+      // 「回执作废」而不是「正文里没有这个词」。不写 state、不关 loading、不渲染 —— 等最新那次
+      // 查询的回执来画结果；否则界面会把假阴性结论（没有找到）当最终答案。
+      if (data && data.superseded === true) return;
       content.loading = false;
       content.results = Array.isArray(data.results) ? data.results : [];
       content.meta = data;

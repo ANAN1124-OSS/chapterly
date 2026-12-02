@@ -621,6 +621,63 @@ test('P4（一轮·低）：同根并发搜索「最近一次胜出」，旧查�
   }
 });
 
+// A4-SEARCH-01（第四轮审计·中）：票号以前是全进程共享的一枚 —— B 窗口发起搜索会把 A 窗口在途的
+// 查询顶成 superseded（回空 results），界面据此显示「正文里没有找到」的假阴性。现在按窗口
+// （ownerId）分票：别的窗口发起搜索不再作废本窗口的在途结果，本窗口自己的新查询照旧顶掉旧查询。
+test('A4-SEARCH-01：不同窗口的并发搜索互不作废（票号按 ownerId 分开记）', async () => {
+  const base = await mkTmp('cw-search-owner-');
+  const { userData, booksRoot } = await makeWorld(base);
+  await makeBook(booksRoot, '书甲', '书甲', [
+    { name: '一', text: '青柠色的段落'.repeat(200) },
+    { name: '二', text: '灰蓝色的段落'.repeat(200) }
+  ]);
+  const store = makeStore(userData);
+  // 先建好索引（首建期搜索按设计只回 building:true，不参与本项竞态）；预热查询属于 A 窗口。
+  await store.search({ booksRoot, query: '预热', ownerId: 'win-A' });
+  const storage = require('../core/storage');
+  const realLoad = storage.loadChapterText;
+  let delayed = false;
+  storage.loadChapterText = async (...args) => {
+    if (!delayed) {
+      delayed = true;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    }
+    return realLoad(...args);
+  };
+  try {
+    const a = store.search({ booksRoot, query: '青柠色', ownerId: 'win-A' });
+    await new Promise((resolve) => setImmediate(resolve));
+    const b = store.search({ booksRoot, query: '灰蓝色', ownerId: 'win-B' });
+    const [aResult, bResult] = await Promise.all([a, b]);
+    assert.equal(aResult.superseded, undefined, 'B 窗口的搜索不许把 A 窗口在途查询顶掉');
+    assert.ok(aResult.results.length >= 1, 'A 窗口要拿到完整结果（界面才不会被误导成「没有找到」）');
+    assert.equal(bResult.superseded, undefined, 'B 窗口自己的查询不受影响');
+    assert.ok(bResult.results.length >= 1);
+  } finally {
+    storage.loadChapterText = realLoad;
+  }
+
+  // 对照：同一窗口的旧查询照旧被本窗口的新查询顶掉（P4 的省资源语义不许丢）。
+  let delayedAgain = 0;
+  storage.loadChapterText = async (...args) => {
+    if (delayedAgain === 0) {
+      delayedAgain = 1;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    }
+    return realLoad(...args);
+  };
+  try {
+    const older = store.search({ booksRoot, query: '青柠色', ownerId: 'win-A' });
+    await new Promise((resolve) => setImmediate(resolve));
+    const newer = store.search({ booksRoot, query: '灰蓝色', ownerId: 'win-A' });
+    const [oldResult, newResult] = await Promise.all([older, newer]);
+    assert.equal(oldResult.superseded, true, '同一窗口的新查询仍要顶掉旧查询（P4 语义不变）');
+    assert.equal(newResult.superseded, undefined);
+  } finally {
+    storage.loadChapterText = realLoad;
+  }
+});
+
 // T-06（三次审查）：搜索侧隐式 ensure 加独立短超时 + 转发进度。空闲 60 秒后的首搜不再内联等一整趟
 // 校验（大书架 / 网络盘数秒无反馈）：到点先回 building 快照，校验在后台继续；完成后由 done 进度
 // 驱动界面自动重搜。这里用「书架根 stat 被闸门卡住」模拟慢盘，注入 40ms 超时。

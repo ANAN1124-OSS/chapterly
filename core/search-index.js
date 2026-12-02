@@ -897,7 +897,28 @@ function createSearchStore(options = {}) {
   // P4（一轮·低）：搜索的「最近一次胜出」票号。渲染层已有 320ms 防抖 + 查询令牌丢弃旧回执，
   // 但主进程这一侧旧查询的全文扫描仍会把 CPU / 磁盘跑完；同根下每次 search 领一张新票，
   // 在 await / 逐书扫描的边界核票，票过期就提前收工，把资源留给最新查询。
-  let searchTicket = 0;
+  // A4-SEARCH-01（第四轮·中）：票号按**窗口**分开记。以前是一枚全进程共享的票：B 窗口一发起搜索，
+  // A 窗口在途的查询就被判 superseded 回空 results，A 的界面据此显示「正文里没有找到」——
+  // 假阴性且不会自愈。ownerId 由主进程用发送方窗口 id 注入；没传的老调用方共用 ''，与旧行为一致。
+  const searchTickets = new Map();
+  const MAX_SEARCH_OWNERS = 64;
+  const ownerKeyOf = (value) => (value == null ? '' : String(value));
+  function nextSearchTicket(ownerId) {
+    const key = ownerKeyOf(ownerId);
+    const next = (searchTickets.get(key) || 0) + 1;
+    searchTickets.set(key, next);
+    // 窗口 id 数量就是进程里的窗口数（很少），这里仍留一个上限：极端多窗口 / 反复开关窗
+    // 不让这张表只增不减。
+    while (searchTickets.size > MAX_SEARCH_OWNERS) {
+      const oldest = searchTickets.keys().next().value;
+      if (oldest === key) break;
+      searchTickets.delete(oldest);
+    }
+    return next;
+  }
+  function isSearchTicketCurrent(ownerId, ticket) {
+    return ticket === (searchTickets.get(ownerKeyOf(ownerId)) || 0);
+  }
   // P1（审计修复 #9）：当前在途 / 排队校验对应的书架根（归一化后）。搜索靠它判断
   // 「同一个根已经有校验在飞」，避免首建期再排到它后面等一遍完整校验。
   let ensureRoot = '';
@@ -1406,8 +1427,9 @@ function createSearchStore(options = {}) {
 
   async function search(opts = {}) {
     const booksRoot = String(opts.booksRoot == null ? '' : opts.booksRoot);
-    // P4：领票（见 searchTicket 声明处的口径）。
-    const ticket = (searchTicket += 1);
+    // P4 / A4-SEARCH-01：领本窗口的票（见 searchTickets 声明处的口径）。
+    const ownerId = ownerKeyOf(opts.ownerId);
+    const ticket = nextSearchTicket(ownerId);
     const normalized = normalizeQuery(opts.query);
     const requestedLimit = Number(opts.limit);
     const limit = Math.max(
@@ -1550,8 +1572,9 @@ function createSearchStore(options = {}) {
     if (normalizePath(booksRoot) !== index.root) {
       return { ...makeBase(indexInfo), truncated: true, index: { ...indexInfo, books: 0, chapters: 0 } };
     }
-    // P4：等 ensure / 签名探测期间又来了更新的搜索 → 这一趟直接收工（旧回执渲染层本来就按令牌丢弃）。
-    if (ticket !== searchTicket) {
+    // P4：等 ensure / 签名探测期间**本窗口**又来了更新的搜索 → 这一趟直接收工（旧回执渲染层按令牌丢弃）。
+    // A4-SEARCH-01：别的窗口的新搜索不再让这一趟作废。
+    if (!isSearchTicketCurrent(ownerId, ticket)) {
       return { ...makeBase(indexInfo), superseded: true, truncated: true, elapsedMs: 0 };
     }
 
@@ -1714,7 +1737,7 @@ function createSearchStore(options = {}) {
 
     for (const book of scanTarget) {
       if (results.length >= limit) break;
-      if (ticket !== searchTicket) {
+      if (!isSearchTicketCurrent(ownerId, ticket)) {
         supersededSearch = true;
         break;
       }
@@ -1748,7 +1771,7 @@ function createSearchStore(options = {}) {
           }
         });
         // P4：这批读盘完成时票已过期 → 不再扫描 / 拼结果（读盘本身无法中途取消，能省的是后半程）。
-        if (ticket !== searchTicket) {
+        if (!isSearchTicketCurrent(ownerId, ticket)) {
           supersededSearch = true;
           stopBook = true;
           break;

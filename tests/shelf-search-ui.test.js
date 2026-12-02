@@ -300,6 +300,21 @@ test('runContentSearch：results 不是数组 → 当空结果（不把非数组
   assert.deepEqual(state.shelfContent.indexStatus, { ready: true });
 });
 
+test('A4-SEARCH-01：superseded 空结果是「回执作废」，不许当成「正文没有找到」写进 state', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { host, state, calls } = makeHost({
+    onCall: () => Promise.resolve({ superseded: true, results: [], truncated: true, index: { ready: true } })
+  });
+  const ui = shelfSearchUi.create(host);
+  ui.scheduleContentSearch();
+  t.mock.timers.tick(320);
+  await flush();
+  assert.equal(state.shelfContent.loading, true, '被顶掉的回执不许把 loading 关掉（等本窗口最新一次查询回执）');
+  assert.deepEqual(state.shelfContent.results, [], '作废回执不许写结果');
+  assert.equal(state.shelfContent.meta, null, '作废回执不许当成搜索结果（否则界面画「没有找到」）');
+  assert.equal(calls.renderShelf, 0, '作废回执不触发渲染');
+});
+
 test('ensureSearchIndex：默认 force:false / deep:true，状态落到 state 且只在书架视图渲染', async () => {
   const shelfCase = makeHost();
   shelfCase.host.call = (fn, ...args) => {
