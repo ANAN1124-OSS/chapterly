@@ -136,6 +136,14 @@ const SPECS = {
       ui: true
     },
     {
+      // A4-RENDER-03：焦点环画在 toast 自己的底色上（paper 深底 / night 浅底），必须单独量。
+      key: 'token.toastActionFocusRing',
+      label: '通用：toast 动作按钮焦点环',
+      token: '--focus-ring-inverse',
+      bgToken: '--folio-btn-bg',
+      ui: true
+    },
+    {
       key: 'token.scrollThumb',
       label: '通用：滚动条滑块',
       token: '--scroll-thumb',

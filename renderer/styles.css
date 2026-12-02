@@ -31,6 +31,9 @@
    * 替换成具体值了，夜间主题在 body 上覆盖 --accent 对 --focus-ring 完全无效（审计脚本量出来
    * 夜间焦点环只有 2.54:1，就是这个坑），所以浅色 / 夜间各写一份具体颜色。 */
   --focus-ring: #8d3a2a;
+  /* A4-RENDER-03：画在深色底（toast / 反色按钮）上的焦点环 —— 纸面焦点环在 toast 深底只有 2.12:1。
+     用与 toast 文字同族的反色，实测 14.7:1；夜间 toast 是浅底，单独覆盖下面。 */
+  --focus-ring-inverse: #f8f5ec;
   /* 滚动条滑块（v0.9 A-4）：原来直接用 --line-strong，在纸色上只有 1.34–1.54:1（几乎看不见）；
    * #85827c 在标准纸 3.51:1、牛皮纸 3.11:1、夜间 4.10:1，过界面图形 3:1。同样不用 var() 混色。 */
   --scroll-thumb: #8a8273;
@@ -245,6 +248,7 @@ body.theme-night {
   /* 夜间焦点环与滚动条滑块（v0.9 A-4）：浅色主题那两行用的是具体颜色而不是 var(--accent)，
    * 所以夜间要各写一份（原因见 :root 里的注释）。 */
   --focus-ring: #c9806a;
+  --focus-ring-inverse: #17181a;
   --scroll-thumb: #817f7d;
   /* 夜间当前章高亮：混色写在 .chapter-item.active 的 body.theme-night 覆盖规则里
    * （夜间纸色深，百分比要比浅色主题高一档；原因见 :root 里「当前章高亮」那段注释）。 */
@@ -3944,7 +3948,9 @@ body:has(#tts-bar:not(.hidden)) #toast-area {
   text-decoration: underline;
 }
 .toast .toast-action:focus-visible {
-  outline: 2px solid var(--focus-ring);
+  /* A4-RENDER-03：toast 自己的底色（--folio-btn-bg）是深底，纸面焦点环在这里只有 2.12:1 /
+     夜间 2.46:1；换反向令牌（对 toast 底 ≥ 3:1）。 */
+  outline: 2px solid var(--focus-ring-inverse);
   outline-offset: 2px;
 }
 /* toast 淡出（v0.9 A-6）：透明度与时长都放在这里，renderer.js 只负责加这个 class。
