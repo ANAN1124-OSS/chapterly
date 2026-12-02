@@ -370,3 +370,37 @@ test('MAIN-03：接线闸门 —— main.js 只装配，channel:save 的注册�
   assert.match(save, /handleBook\('chapter:save'/, 'ipc/save.js 要自己登记 chapter:save');
   assert.match(save, /require\('\.\/book-mutations'\)/, '保存域要引 mutation 常量表');
 });
+
+// A4U-04（待确认→确认）：书目在保存途中被删（META_MISSING）时正文已落盘；修复 / 从目录重建之后
+// 书目没有 chars 缓存，下一次保存的基线会读成新正文 → delta=0，这次增量永久丢失。现在抛救稿指引
+// 之前先把这次增量记进当日统计（失败只留痕）。
+test('A4U-04：META_MISSING 抛错前先把已落盘的这次字数增量记进统计', async () => {
+  const missing = Object.assign(new Error('书目被删了'), { code: 'META_MISSING' });
+  const { channels, calls } = makeHost({
+    storage: {
+      withBookLock: async (bookPath, fn) => fn(),
+      prepareChapterSave: async () => ({
+        meta: { id: 'b1', title: '演练', chapters: [{ id: 'c1', name: '第一章', file: '001.md', chars: 4 }] },
+        chapter: { id: 'c1', name: '第一章', file: '001.md', chars: 4 },
+        metaStamp: 'stamp-1'
+      }),
+      loadChapterText: async () => ({ text: '旧文' }),
+      recheckChapterSaveTarget: async () => {},
+      takeDailySnapshot: async () => ({ taken: true }),
+      saveChapterText: async () => ({ mtimeMs: 1234, chars: 6, bytes: 6 }),
+      writeBookMeta: async () => {
+        throw missing;
+      },
+      openBookRegistry: { touch: () => {} }
+    }
+  });
+  const before = calls.stats.length;
+  await assert.rejects(
+    () => channels.get('chapter:save').fn('D:\\书库\\书', 'c1', '新正文', 555),
+    (err) => err.code === 'META_MISSING'
+  );
+  assert.equal(calls.stats.length, before + 1, '正文已落盘：增量要在抛错前记入当日统计');
+  assert.equal(calls.stats.at(-1).delta, 2, '记的是这次保存的真实增量');
+  assert.equal(calls.stats.at(-1).day, '2026-11-22');
+  assert.equal(calls.stats.at(-1).bookId, 'b1');
+});

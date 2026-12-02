@@ -147,6 +147,25 @@ function registerSaveIpc(host) {
         // 前者再按一次保存会撞 NO_BOOK（readBookMeta 读不到书目），指引必须指向书架上的修复入口，
         // 不许说「再按一次保存」。正文已落盘这一点与 META_CHANGED 相同，dirty 保持、进救稿出口。
         if (metaErr.code === 'META_MISSING') {
+          // A4U-04（待确认→确认）：正文已经落盘，这次字数增量如果等到「修复 / 从目录重建」之后就再也
+          // 算不出来（重建书目没有 chars 缓存，下一次保存的基线会读成新正文 → delta=0）。先把这次
+          // 增量尽力记进当日统计（失败只留痕，不改变 META_MISSING 的救稿指引）。
+          try {
+            const lostDelta = statsLib.saveCharsDelta(previousChars, result.chars).delta;
+            const recorded = await statsLib.recordSaveChars(getStatsStore(), {
+              day: statsLib.localDayKey(),
+              bookId: meta.id,
+              delta: lostDelta
+            });
+            if (!recorded || recorded.ok !== true) {
+              logError('save-derived', (recorded && recorded.error) || new Error('统计记录失败'), {
+                level: 'warn',
+                code: 'STATS_RECORD_FAILED'
+              });
+            }
+          } catch (statsErr) {
+            logError('save-derived', statsErr, { level: 'warn', code: 'STATS_RECORD_FAILED' });
+          }
           throw Object.assign(
             new Error(
               '正文已写入磁盘，但 书目.json 在保存途中被移走或删掉了，这次没有重建它；' +
