@@ -233,13 +233,33 @@ function registerProofreadIpc(host) {
   // 读盘抛错仍然整本失败（整本检查只读，失败时上层不产出任何结果，不会留下半份统计）。
   // A4-IPC-01：单章读的截止（host.readDeadlineMs 只给单测注入小值，生产默认 30 秒）。
   const READ_DEADLINE_MS = readDeadline.resolveReadDeadlineMs(host.readDeadlineMs);
+  // A4U-05：整本批读的单批字数预算（≈16MB UTF-16）；宿主可用 chapterBatchChars 注入更小值（单测）。
+  const DEFAULT_BATCH_CHARS = 8000000;
 
   async function walkChapterTexts(bookPath, meta, override, onChapter) {
     const overrideIndex = exporter.chapterIndexOf(meta, override);
     const chapters = meta.chapters;
     let skippedChapters = 0;
-    for (let start = 0; start < chapters.length; start += CHAPTER_BATCH_SIZE) {
-      const batch = chapters.slice(start, start + CHAPTER_BATCH_SIZE);
+    // A4U-05（待确认→确认）：批大小只按章数（32）时，32 章 × 500 万字的病态书一批就要常驻
+    // 上亿字符。再按书目里的字数缓存加一条「单批累计字数预算」（默认 800 万字 ≈ 16MB UTF-16），
+    // 至少 1 章；缓存缺失按 0 不阻塞。批内仍是 CHAPTER_READ_CONCURRENCY 路并发，回调顺序不变。
+    const batchBudget = Number(host.chapterBatchChars) > 0 ? Number(host.chapterBatchChars) : DEFAULT_BATCH_CHARS;
+    const takeBatch = (start) => {
+      const picked = [];
+      let budgetUsed = 0;
+      for (let index = start; index < chapters.length; index += 1) {
+        const size = Math.max(0, Number(chapters[index].chars) || 0);
+        if (picked.length && budgetUsed + size > batchBudget) break;
+        picked.push(index);
+        budgetUsed += size;
+        if (picked.length >= CHAPTER_BATCH_SIZE) break;
+      }
+      return picked;
+    };
+    for (let start = 0, batchLen = 0; start < chapters.length; start += batchLen) {
+      const indexes = takeBatch(start);
+      batchLen = indexes.length;
+      const batch = indexes.map((index) => chapters[index]);
       const loaded = await mapLimit(batch, CHAPTER_READ_CONCURRENCY, async (chapter, offset) => {
         const index = start + offset;
         if (index === overrideIndex) return { text: override.text };
