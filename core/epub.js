@@ -262,10 +262,17 @@ function normalizeInput(input) {
       : `#${plan.mode}:${
           plan.mode === 'volume' ? plan.volumeId || 'none' : `${plan.from}-${plan.to}`
         }`;
+  // A4U-02（待确认→确认）：没有 meta.id 时，种子以前直接用 title —— 简繁档导出前会先
+  // convertMeta(title)，同一本书导两档会得到两个 dc:identifier，阅读器当成两本不同的书。
+  // 调用方可以传 identitySeed（用转换前的原始书目身份）；没传时保持旧口径（title）。
+  const identitySeed =
+    typeof (input && input.identitySeed) === 'string' && input.identitySeed.trim()
+      ? input.identitySeed.trim()
+      : String(meta.id || title);
   const identifier =
     typeof (input && input.identifier) === 'string' && input.identifier.trim()
       ? input.identifier.trim()
-      : bookIdentifier(`${meta.id || title}${rangeSeed}`);
+      : bookIdentifier(`${identitySeed}${rangeSeed}`);
   return { meta, chapters, texts, title, lang, identifier, stamp, plan, labels: normalizeLabels(input) };
 }
 

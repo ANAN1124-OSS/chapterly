@@ -600,3 +600,15 @@ test('A4-EXPORT-01：超长 chapter id 的未保存 override 仍能命中，产�
   assert.equal(copied.includedUnsaved, true, '复制的是编辑区那一版');
   assert.ok(copied.chars > 0);
 });
+
+// A4U-02 接线闸门：EPUB 导出必须用**转换前**的书目身份做 identifier 种子 —— 否则无 meta.id 的书
+// 简 / 繁两档会得到两个 dc:identifier（阅读器当成两本书）。
+test('A4U-02 接线闸门：EPUB 导出把转换前 meta 的 id/title 作为 identitySeed 传下去', () => {
+  const src = require('node:fs')
+    .readFileSync(require('node:path').join(__dirname, '..', 'ipc', 'export.js'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  const metaConvertAt = src.indexOf('const exportMeta = s2tLib.convertMeta(meta, conversion);');
+  assert.ok(metaConvertAt > 0, '找不到简繁转换点');
+  const seedAt = src.indexOf("identitySeed: String(meta.id || meta.title || '')");
+  assert.ok(seedAt > metaConvertAt, 'identitySeed 要用原始 meta（不是 exportMeta）');
+});

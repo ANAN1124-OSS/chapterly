@@ -488,6 +488,9 @@ function registerExportIpc(host) {
             meta: exportMeta,
             range: safeRange,
             labels,
+            // A4U-02：用**转换前**的书目身份做 identifier 种子 —— 没有 meta.id 时，简繁两档
+            // 不能因为 title 被转换而得到两个 dc:identifier。
+            identitySeed: String(meta.id || meta.title || ''),
             // A2-EPUB-01（低）：EPUB 的 dc:language 以前恒为 zh-CN —— core/epub 认 language 入参，
             // 但这里一直没传。简体→繁体档导出后正文是繁体、元数据还写 zh-CN，阅读器会按简体规则
             // 选字形 / 断行 / 朗读。现在按转换档位给（s2t → zh-TW，其余 zh-CN）；DOCX 的 w:lang
