@@ -1601,3 +1601,31 @@ test('A4-STORAGE-03 静态闸门：书内 mkdir 走 ensureBookTrashDir、写盘�
   );
 });
 
+
+// A4U-14（待确认→确认）：还原回执的 restoreBackupDir 以前可能指向一个根本没建出来的目录 ——
+// 书里那一章已经不在时，还原过程没有「当前内容」可备份，界面却照样显示「撤销」，点下去落空。
+test('A4U-14：还原时书里没有原章 → 不建空的还原前备份目录、restoreBackupDir 回 null', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await storage.createBook(root, '还原前备份缺失');
+  const meta = await storage.readBookMeta(bookPath);
+  const chapter = meta.chapters[0];
+  await storage.saveChapterText(bookPath, chapter.file, '被删掉的正文');
+  await storage.deleteChapter(bookPath, chapter.id);
+  const history = await storage.listBookHistory(bookPath);
+  const group = history.groups.find((item) => item.source === 'delete');
+  assert.ok(group, '删除的章要能在历史里看到');
+  const restored = await storage.restoreHistoryFile(bookPath, group.id, chapter.file);
+  assert.equal(restored.restored, 1);
+  assert.equal(
+    restored.restoreBackupDir,
+    null,
+    '书里没有原章可备份：不许回一个不存在的目录（界面点「撤销」会落空）'
+  );
+  const trashNames = await fs.readdir(path.join(bookPath, '_trash')).catch(() => []);
+  assert.equal(
+    trashNames.filter((name) => String(name).includes('还原前备份-')).length,
+    0,
+    '不许留下空的「还原前备份」目录'
+  );
+  assert.equal((await storage.loadChapterText(bookPath, chapter.file)).text, '被删掉的正文');
+});

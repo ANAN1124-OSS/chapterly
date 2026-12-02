@@ -3053,8 +3053,13 @@ async function restoreHistoryFile(bookPath, groupId, fileName) {
   );
   const trashDir = path.join(bookPath, TRASH_DIR);
   const restoreDir = await uniqueTrashDir(trashDir, RESTORE_BACKUP_PREFIX);
-  // A4-STORAGE-03：书内 _trash 目录先确认书还在（书被移走时不许重建影子目录）。
-  await ensureBookTrashDir(bookPath, restoreDir);
+  // A4U-14（待确认→确认）：书里已经没有这一章时，这次还原没有「当前内容」可备份 —— 不建空目录，
+  // 回执也不给 restoreBackupDir（给了界面就会显示「撤销」按钮，点下去却找不到目录）。
+  const hasCurrentChapter = await exists(path.join(bookPath, entry.name));
+  if (hasCurrentChapter) {
+    // A4-STORAGE-03：书内 _trash 目录先确认书还在（书被移走时不许重建影子目录）。
+    await ensureBookTrashDir(bookPath, restoreDir);
+  }
   await copyHistoryEntryToBook(bookPath, group, entry, restoreDir);
   await refreshChapterChars(bookPath, meta, [entry.name]);
   // CSTO-A01：历史还原同样核对书目身份（外部改过的章名 / 分卷不能被旧快照覆盖）。
@@ -3063,7 +3068,7 @@ async function restoreHistoryFile(bookPath, groupId, fileName) {
     restored: 1,
     skipped: group.fileCount - 1,
     total: group.fileCount,
-    restoreBackupDir: restoreDir,
+    restoreBackupDir: hasCurrentChapter ? restoreDir : null,
     file: entry.name,
     sourceLabel: group.sourceLabel
   };
@@ -3124,11 +3129,14 @@ async function restoreHistoryGroup(bookPath, groupId) {
       ]
     });
   }
+  // A4U-14：restored 只表示「写回了正文」；若组里每一章的当前文件都不在了，还原前的备份目录
+  // 根本没建出来 —— 回 null，别让界面给一个点不开的「撤销」入口。
+  const backupDirExists = restored > 0 && (await exists(restoreDir));
   return {
     restored,
     skipped,
     total: group.fileCount,
-    restoreBackupDir: restored ? restoreDir : null,
+    restoreBackupDir: backupDirExists ? restoreDir : null,
     sourceLabel: group.sourceLabel
   };
 }

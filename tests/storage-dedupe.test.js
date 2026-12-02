@@ -56,10 +56,12 @@ test('copyHistoryEntryToBook / backupCurrentToRestoreDir：三处还原共用「
 test('单文件还原仍先建好带时间戳的反向备份目录（restoreBackupDir 返回值语义不变）', () => {
   // A4-STORAGE-03：书内 _trash 目录统一经 ensureBookTrashDir（先确认书还在、不重建影子目录）；
   // 语义不变：还原前先建好带时间戳的反向备份目录，再写回。
+  // A4U-14：书里已经没有这一章时不再建空的还原前备份目录；有当前内容时仍先建好再写回。
   assert.ok(
-    /const restoreDir = await uniqueTrashDir\(trashDir, RESTORE_BACKUP_PREFIX\);[\s\S]{0,240}?await ensureBookTrashDir\(bookPath, restoreDir\);[\s\S]{0,80}?await copyHistoryEntryToBook\(/.test(
+    /const restoreDir = await uniqueTrashDir\(trashDir, RESTORE_BACKUP_PREFIX\);[\s\S]{0,400}?const hasCurrentChapter = await exists\(path\.join\(bookPath, entry\.name\)\);[\s\S]{0,200}?if \(hasCurrentChapter\) \{[\s\S]{0,160}?await ensureBookTrashDir\(bookPath, restoreDir\);[\s\S]{0,120}?await copyHistoryEntryToBook\(/.test(
       SRC
     ),
-    '单文件还原必须先建好 restoreDir 再写回 —— 旧行为会留下这个目录并作为 restoreBackupDir 返回'
+    '单文件还原：有当前内容时先建好 restoreDir 再写回（没内容时不建空目录）'
   );
+  assert.match(SRC, /restoreBackupDir: hasCurrentChapter \? restoreDir : null/, 'restoreBackupDir 只在真的建了目录时返回');
 });
