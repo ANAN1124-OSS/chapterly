@@ -45,6 +45,14 @@ function timeoutDumpDecision(input) {
   return { dump: true, text: parts.join('\n') };
 }
 
+// A4-GATE-03（第四轮审计·低）：E2E 实测计数的「是否可作全量锚」判定。旧实现只看 --skip-visual，
+// 失败 / 中途被销毁的半截运行照样写 full:true，会被 --write 固化成错锚；现在失败运行只留诊断。
+function countRecordDecision(input) {
+  const skipVisual = Boolean(input && input.skipVisual);
+  const ok = Boolean(input && input.ok);
+  return { full: !skipVisual && ok };
+}
+
 // 进程树 kill 计划：Windows 走 `taskkill /PID <pid> /T /F`（/T 才会连 Electron 孙进程一起杀）；
 // 其它平台退回单进程 kill（POSIX 的进程组清理不在本窗口范围）。拿不到合法 pid 就不乱杀。
 function killPlan(input) {
@@ -62,5 +70,6 @@ module.exports = {
   timeoutBudgetMs,
   cleanupDecision,
   timeoutDumpDecision,
-  killPlan
+  killPlan,
+  countRecordDecision
 };

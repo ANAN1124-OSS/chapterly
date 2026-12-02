@@ -518,3 +518,52 @@ test('DOC-01：README 只允许一处 E2E 总数表述，第二个句式出现�
   // 干净样例（只有唯一锚点句式）不误报
   assert.doesNotThrow(() => versionSync.syncReadme(readmeSample(), { unitCount: 2500, e2eCount: 1881 }));
 });
+
+// A4-GATE-03（第四轮审计·低）：--check 以前对「没有实测记录」静默跳过 —— 计数核对可以在 CI
+// 全绿的前提下彻底失效。--require-counts 要求本次必须核对过：missing / 过期都算问题。
+test('A4-GATE-03：--require-counts 下记录缺失 / 过期即红（unit / e2e / all 三种粒度）', () => {
+  const sample = { readme: readmeSample(), checklist: checklistSample(), indexHtml: '', version: '1.7.2' };
+  const countProblems = (options) =>
+    versionSync.checkDocs({ ...sample, ...options }).filter((problem) => /计数/.test(problem));
+
+  // 没有记录文件：默认放行（CI 没跑过本地门禁），--require-counts unit 必须报红
+  assert.deepEqual(countProblems({ recordedCounts: null }), [], '未开启强校验时保持原行为');
+  assert.match(
+    countProblems({ recordedCounts: null, requireCounts: 'unit' }).join('\n'),
+    /单测计数没有本次实测记录/,
+    'requireCounts=unit 时缺单测记录必须报红'
+  );
+  assert.match(
+    countProblems({ recordedCounts: { unitCount: 2235 }, requireCounts: 'all' }).join('\n'),
+    /E2E 计数没有本次实测记录/,
+    'requireCounts=all 时缺 E2E 记录也必须报红'
+  );
+  assert.deepEqual(
+    countProblems({ recordedCounts: { unitCount: 2235, e2eCount: 1828 }, requireCounts: 'all' }),
+    [],
+    '两份记录都在且一致时不报'
+  );
+  // 过期记录（>24h）在强校验下也是问题，不能再只 warning
+  const old = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+  assert.match(
+    countProblems({
+      recordedEntries: {
+        unitCount: { value: 2235, at: old, full: true },
+        e2eCount: { value: 1828, at: old, full: true }
+      },
+      requireCounts: 'all'
+    }).join('\n'),
+    /超过 24 小时/,
+    '过期记录不能充当本次证据'
+  );
+  assert.deepEqual(
+    countProblems({
+      recordedEntries: {
+        unitCount: { value: 2235, at: old, full: true },
+        e2eCount: { value: 1828, at: old, full: true }
+      }
+    }),
+    [],
+    '未开启强校验时过期记录仍只 warning（不改变默认口径）'
+  );
+});

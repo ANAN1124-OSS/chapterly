@@ -215,3 +215,13 @@ test('A4-GATE-01：只传 killPlan 决策（无 pid）也真杀 —— pid 从 c
   assert.equal(r2.method, 'process-group', 'POSIX 要真杀进程组');
   assert.deepEqual(groupCalls, [5151], '组杀用回填后的真实 pid');
 });
+
+// A4-GATE-03：失败 / 半截运行不许写全量计数锚（旧实现只看 --skip-visual）。
+test('A4-GATE-03：countRecordDecision 只在成功且未跳视觉时算全量', () => {
+  const logic = require('../scripts/e2e-runner-logic');
+  assert.deepEqual(logic.countRecordDecision({ skipVisual: false, ok: true }), { full: true });
+  assert.deepEqual(logic.countRecordDecision({ skipVisual: true, ok: true }), { full: false }, '跳视觉不是全量');
+  assert.deepEqual(logic.countRecordDecision({ skipVisual: false, ok: false }), { full: false }, '失败运行不是全量');
+  assert.deepEqual(logic.countRecordDecision({ skipVisual: true, ok: false }), { full: false });
+  assert.deepEqual(logic.countRecordDecision({}), { full: false }, '缺字段按不完整处理');
+});

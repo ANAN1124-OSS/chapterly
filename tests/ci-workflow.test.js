@@ -185,12 +185,13 @@ test('A3-GATE-01：verify.yml 在单测之后跑 version-sync --check（计数�
   const text = readVerify().replace(/\r\n/g, '\n');
   assert.match(
     text,
-    /\n {6}- name: [^\n]*\n {8}run: node scripts\/version-sync\.js --check\n/,
-    'verify.yml 必须有独立一步 run: node scripts/version-sync.js --check'
+    // A4-GATE-03：这一步还要带 --require-counts unit（记录缺失 / 过期即红，不许静默跳过）。
+    /\n {6}- name: [^\n]*\n {8}run: node scripts\/version-sync\.js --check --require-counts unit\n/,
+    'verify.yml 必须有独立一步 run: node scripts/version-sync.js --check --require-counts unit'
   );
   const commands = commandsOf(text);
   const testAt = commands.indexOf('npm test');
-  const checkAt = commands.indexOf('node scripts/version-sync.js --check');
+  const checkAt = commands.indexOf('node scripts/version-sync.js --check --require-counts unit');
   assert.ok(testAt >= 0, 'verify.yml 缺 npm test 步骤');
   assert.ok(checkAt > testAt, '计数核对必须排在 npm test 之后（计数文件在子进程结束后才写）');
   assert.equal(/continue-on-error/.test(text), false, '计数核对失败必须让 CI 红，不许 continue-on-error');
@@ -499,5 +500,15 @@ test('A3-GATE-05：CI 扫描面下限与 lint-gate 同源、e2e-pr 只有一个 
     /只核对 README 与验收清单互相对得上/.test(readme),
     false,
     'README 不能再写「只核对两处文档」的旧口径'
+  );
+});
+
+// A4-GATE-03（第四轮审计·低）：CI 的 --check 必须带「本次必须核对过」的强校验开关。
+test('A4-GATE-03：verify.yml 的计数核对带 --require-counts', () => {
+  const verify = readVerify();
+  assert.match(
+    commandsOf(verify),
+    /version-sync\.js --check --require-counts unit/,
+    'CI 计数核对要要求本次真的核对过单测记录'
   );
 });

@@ -534,6 +534,17 @@ function checkDocs(options) {
         ? gateCounts.readAllEntries()
         : null;
   const recordedCounts = options.recordedCounts;
+  // A4-GATE-03（第四轮审计·低）：--check 以前只表达「没发现问题」，记录缺失 / 过期时静默跳过 ——
+  // 计数核对可以在 CI 全绿的前提下彻底失效。--require-counts 明确要求「本次必须核对过」：
+  // unit / e2e / all 三种粒度，缺失或过期都算问题（CI verify 只跑单测，传 unit）。
+  const requireCounts =
+    options.requireCounts === 'all' || options.requireCounts === true
+      ? ['unitCount', 'e2eCount']
+      : options.requireCounts === 'unit'
+        ? ['unitCount']
+        : options.requireCounts === 'e2e'
+          ? ['e2eCount']
+          : [];
   const headCommit = options.headCommit || null;
   for (const key of Object.keys(COUNT_LABELS)) {
     const label = COUNT_LABELS[key];
@@ -575,11 +586,12 @@ function checkDocs(options) {
       const recordedAt = entry.at ? Date.parse(entry.at) : NaN;
       const ageMs = Number.isFinite(recordedAt) ? Date.now() - recordedAt : 0;
       if (ageMs > 24 * 60 * 60 * 1000) {
-        if (warnings) {
-          warnings.push(
-            `${label}的实测记录已超过 24 小时（${entry.at}），本次不拿它比对；请重跑门禁刷新后再核对`
-          );
+        const staleText = `${label}的实测记录已超过 24 小时（${entry.at}），本次不拿它比对；请重跑门禁刷新后再核对`;
+        if (requireCounts.includes(key)) {
+          problems.push(staleText);
+          continue;
         }
+        if (warnings) warnings.push(staleText);
         continue;
       }
       if (warnings && headCommit && entry.commit && entry.commit !== headCommit) {
@@ -593,6 +605,12 @@ function checkDocs(options) {
     if (recordedCounts && recordedCounts[key] != null) {
       const recorded = Math.round(Number(recordedCounts[key]));
       if (Number.isFinite(recorded)) compareRecorded(recorded);
+      continue;
+    }
+    if (requireCounts.includes(key)) {
+      problems.push(
+        `${label}没有本次实测记录（--require-counts）：请先跑 ${key === 'unitCount' ? 'npm test' : 'npm run e2e'} 再核对`
+      );
     }
   }
 
@@ -627,6 +645,11 @@ function main(argv) {
   const version = normalizeVersion(pkg.version);
   const unitCount = countArg(argv, '--unit');
   const e2eCount = countArg(argv, '--e2e');
+  // A4-GATE-03：--require-counts [unit|e2e|all]，不带值 = all（本地全量核对口径）。
+  const requireAt = argv.indexOf('--require-counts');
+  const requireValue = requireAt < 0 ? '' : argv[requireAt + 1];
+  const requireCounts =
+    requireAt < 0 ? undefined : ['unit', 'e2e', 'all'].includes(requireValue) ? requireValue : 'all';
   const dateAt = argv.indexOf('--date');
   const date = dateAt < 0 ? undefined : normalizeDate(argv[dateAt + 1]);
   const counts = unitCount != null || e2eCount != null ? { unitCount, e2eCount } : {};
@@ -666,6 +689,7 @@ function main(argv) {
     packageJson: pkg,
     // A3-GATE-02：记录 provenance 由 main 补齐（纯函数不自己起子进程，单测可注入）。
     headCommit: gateCounts.gitHead(),
+    requireCounts,
     warnings
   });
   for (const warning of warnings) console.warn(`⚠ ${warning}`);
