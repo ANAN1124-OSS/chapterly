@@ -69,6 +69,12 @@
 
   const REQUIRED_HOST = ['$', 'state', 'api', 'call', 'toast', 'display', 'peers', 'texts', 'chaptersLib'];
 
+  // A4-SETTINGS-01：可选成员（老宿主 / 老单测没有它 = 不补自查，行为与以前一致，不新增必填契约）。
+  // 由 renderer.js 接到 configChangeUi.handleOwnBooksRootChange。
+  function ownBooksRootChangeHandler(host) {
+    return host && typeof host.onOwnBooksRootChange === 'function' ? host.onOwnBooksRootChange : null;
+  }
+
   // RPAN-C08 / RSHE-A-05：嵌套分组的契约规格。以前六个分组各写一段「判对象 + for 循环判键」的
   // 同构样板（约 25 行），现在交给 core/assert-host.js 的第四个参数统一校验（文案逐字不变：
   // `host.<path> 必须是对象` / `host.<path> 缺少 key`）。顶层成员仍留在 REQUIRED_HOST 里。
@@ -101,6 +107,8 @@
     // REQUIRED_GROUPS（RPAN-C08 / RSHE-A-05，六段样板收敛成上面的七行声明）。
     assertHost('createSettingsUi', host, REQUIRED_HOST, REQUIRED_GROUPS);
     const { $, state, api, call, toast, display, peers, texts, chaptersLib } = host;
+    // A4-SETTINGS-01：本窗口换根后的孤岛自查（可选成员，见 ownBooksRootChangeHandler 的口径）。
+    const onOwnBooksRootChange = ownBooksRootChangeHandler(host);
     const { applyEditorStyle, syncCaretParagraphFromConfig, effectiveConfig, applySidebarWidth, loadCustomFont, readDisplayForm, displaySettingsIds, caretColorLib, s2tLib, templateLib, editorLogic, applyChapterNumbering } = display;
     const { refreshStats, renderStatsChart } = peers.stats;
     const { renderDurationSettings, renderWriteTimer, applyWriteTimerConfig, writeDurationEnabled, flushWriteTimer } = peers.writeTimer;
@@ -1078,6 +1086,10 @@
       if (writeDurationEnabled() && $('settings-write-duration').checked !== true) {
         await flushWriteTimer();
       }
+      // A4-SETTINGS-01：先记下保存前的生效书架根 —— 保存成功后要判「本窗口是不是刚换了根」；
+      // 换根广播按 except 跳过发起窗口，孤岛自查只能在这里补。
+      const previousBooksRoot =
+        state.config && typeof state.config.booksRoot === 'string' ? state.config.booksRoot : '';
       const cfg = await call(api.setConfig, {
         booksRoot: $('settings-root').value.trim(),
         ...form,
@@ -1126,6 +1138,18 @@
         await refreshProofreadWordList();
       } catch (err) {
         toast(`设置已保存，但刷新书架 / 词表状态失败：${err.message}`, 'error');
+      }
+      // A4-SETTINGS-01：本窗口自己换了书架根时自查当前书是否已成孤岛（还在旧根下 = 以后保存会被
+      // BAD_PATH 拦下）。判据 / 提示 / 救稿出口复用 config-change-ui 的同一条路径；自查失败只提示、
+      // 不反悔（配置已经落盘）。
+      if (onOwnBooksRootChange && cfg && typeof cfg.booksRoot === 'string' && previousBooksRoot) {
+        if (previousBooksRoot !== cfg.booksRoot) {
+          try {
+            await onOwnBooksRootChange({ previousRoot: previousBooksRoot, booksRoot: cfg.booksRoot });
+          } catch (err) {
+            toast(`书架目录已更换，但孤岛检查失败：${err.message}`, 'error');
+          }
+        }
       }
     } catch (err) {
       toast(`保存设置失败：${err.message}`, 'error');

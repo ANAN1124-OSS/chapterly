@@ -75,8 +75,11 @@
     return root;
   }
 
-  function messageFor(booksRoot) {
-    return `另一个窗口把书架目录改成了「${booksRoot}」。\n\n这本书还在旧目录里，应用不会再往旧目录保存（现在保存会被阻止）。\n` +
+  // A4-SETTINGS-01：换根广播按 except 跳过发起窗口（E4），发起窗口改由设置保存链自查；
+  // 两种情况共用同一份提示与出口，只有「是谁改的」这一句不同。
+  function messageFor(booksRoot, bySelf = false) {
+    const who = bySelf ? '本窗口把书架目录改成了' : '另一个窗口把书架目录改成了';
+    return `${who}「${booksRoot}」。\n\n这本书还在旧目录里，应用不会再往旧目录保存（现在保存会被阻止）。\n` +
       '正文还在编辑区里（未保存）：先另存成本地 txt 或复制正文，再回书架；要接着写这本书，把书文件夹移到新的书架目录后重新打开即可。';
   }
 
@@ -95,10 +98,11 @@
       return strandedBook(state, currentRoot(state) || booksRoot);
     }
 
-    async function noticeStranded(booksRoot) {
+    async function noticeStranded(booksRoot, options = {}) {
+      const bySelf = Boolean(options && options.bySelf);
       const res = await openModal({
         title: NOTICE_TITLE,
-        message: messageFor(booksRoot),
+        message: messageFor(booksRoot, bySelf),
         buttons: [
           { label: '留在这里', value: 'stay' },
           { label: '复制正文', value: 'copy' },
@@ -179,7 +183,37 @@
       return { handled: true, prompted: true, action };
     }
 
-    return { handleConfigChanged };
+    // A4-SETTINGS-01（第四轮审计·中）：本窗口在设置里换书架目录（广播按 except 跳过发起窗口）后，
+    // 由设置保存链把「旧根 → 新根」交到这里自查 —— 判据 / 提示 / 救稿出口与别的窗口那条通知同源，
+    // 只是措辞换成「本窗口」。否则写作页里换根后当前书静默变成孤岛，下一次 Ctrl+S 才 BAD_PATH。
+    async function handleOwnBooksRootChange(info) {
+      const box = info && typeof info === 'object' && !Array.isArray(info) ? info : {};
+      const booksRoot = typeof box.booksRoot === 'string' ? box.booksRoot.trim() : '';
+      const previousRoot = typeof box.previousRoot === 'string' ? box.previousRoot.trim() : '';
+      if (!booksRoot || !previousRoot) return { handled: false, reason: 'ignored' };
+      const rootKey = normalizeRootPath(booksRoot);
+      if (!rootKey || rootKey === normalizeRootPath(previousRoot)) return { handled: false, reason: 'unchanged' };
+      // 与别的窗口那条通知共用同一份「一次性」去重：同一次换根只处理一次。
+      if (rootKey === noticedRoot) return { handled: false, reason: 'duplicate' };
+      noticedRoot = rootKey;
+      if (state.view === 'shelf') {
+        try {
+          await refreshShelf();
+        } catch {
+          /* 书架刷新失败不影响「设置已保存」的结论；下一次进书架会重读 */
+        }
+        return { handled: true, prompted: false };
+      }
+      const effectiveRoot = currentRoot(state) || booksRoot;
+      if (!strandedBook(state, effectiveRoot)) {
+        toast('书架目录已更换；这本书仍在新目录下，保存照常');
+        return { handled: true, prompted: false };
+      }
+      const action = await noticeStranded(effectiveRoot, { bySelf: true });
+      return { handled: true, prompted: true, action };
+    }
+
+    return { handleConfigChanged, handleOwnBooksRootChange };
   }
 
   return {

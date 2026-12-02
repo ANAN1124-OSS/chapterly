@@ -567,3 +567,41 @@ test('SS-13（五-L18）：设置写操作在途时取消/重置/重复保存被
   );
   assert.equal(ctx2.dom.map.get('btn-settings-save').disabled, false, '收尾后按钮恢复可点');
 });
+
+
+// A4-SETTINGS-01（第四轮审计·中）：换根广播按 except 跳过发起窗口（E4 的归属修正），但发起窗口
+// 自己没补自查 —— 写作页里从设置改书架目录，当前书静默变成孤岛（下一次 Ctrl+S 才 BAD_PATH 走救稿）。
+// 保存成功后要按「同一个 strandedBook 判据」比对新根，变了就交给 config-change-ui 的孤岛出口。
+test('A4-SETTINGS-01：本窗口把书架目录换到当前书之外 → 保存后触发孤岛自查（带新旧根）', async () => {
+  const ctx = build({ view: 'editor', bookPath: '/书库/书甲', config: { booksRoot: '/书库' } });
+  await ctx.ui.openSettings({ scope: 'global' });
+  ctx.dom.map.get('settings-root').value = '/新书库';
+  await ctx.ui.saveSettings();
+  assert.equal(ctx.calls.setConfig.length, 1);
+  assert.deepEqual(
+    ctx.calls.ownRootChanges,
+    [{ previousRoot: '/书库', booksRoot: '/新书库' }],
+    '换根后必须把「旧根 → 新根」交给孤岛自查（判定与别的窗口那条通知同源）'
+  );
+});
+
+test('A4-SETTINGS-01：根没变 / 当前书仍在新根下 → 不触发孤岛自查', async () => {
+  // ① 根没变：保存别的设置不该惊动孤岛检查
+  const same = build({ view: 'editor', bookPath: '/书库/书甲', config: { booksRoot: '/书库' } });
+  await same.ui.openSettings({ scope: 'global' });
+  same.dom.map.get('settings-root').value = '/书库';
+  await same.ui.saveSettings();
+  assert.deepEqual(same.calls.ownRootChanges, [], '没换根：不调用孤岛自查');
+
+  // ② 换了根：把新旧根交给自查（「书在不在新根下」由 config-change-ui 的同一份 strandedBook 判据决定，
+  // 单测边界只到「设置链有没有把这件事交出去」—— 不在这里重复实现一遍路径包含判定）
+  const inside = build({ view: 'editor', bookPath: '/新书库/书甲', config: { booksRoot: '/书库' } });
+  await inside.ui.openSettings({ scope: 'global' });
+  inside.dom.map.get('settings-root').value = '/新书库';
+  await inside.ui.saveSettings();
+  assert.deepEqual(
+    inside.calls.ownRootChanges,
+    [{ previousRoot: '/书库', booksRoot: '/新书库' }],
+    '换了根就要交给自查（真正是否孤岛由 config-change-ui 的同源判据决定）'
+  );
+});

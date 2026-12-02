@@ -2861,7 +2861,10 @@
       words: { refreshSensitiveWordList, refreshProofreadWordList, sensitiveWordListText, proofreadWordListText, pickSensitiveWords, pickProofreadWords },
       refreshShelf
     },
-    texts: { commonLib, formatBytes }
+    texts: { commonLib, formatBytes },
+    // A4-SETTINGS-01：本窗口在设置里换书架目录后自查当前书是否孤岛（换根广播按 except 跳过发起窗口）。
+    // configChangeUi 在本函数后面才创建 —— 这个闭包只在设置保存成功后调用，那时它已就绪。
+    onOwnBooksRootChange: (info) => configChangeUi.handleOwnBooksRootChange(info)
   });
   const { setSelectValue, renderSettingsCaretColors, renderChapterTemplatePreview, renderSensitiveSettings, renderProofreadSettings, checkUpdate, openUpdateDownload, previewSettings, openSettings, openStatsCalendar, closeSettings, cancelSettings, handleExternalConfigChange, resetBookDisplay, saveSettings, setupSettingsUi } = settingsUi;
 
