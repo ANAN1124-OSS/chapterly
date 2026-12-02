@@ -138,6 +138,9 @@
   // 脏状态 + 最近保存回执交叉判定关窗，所以这里先把脏状态如实清掉（updateStatus 会同步上报
   // app:dirty），再回 closeReady(true)；否则主进程会按「仍脏且没有保存回执」把这次关窗拦下。
   function discardUnsavedForClose() {
+    // A4-SAVEUI-01：作者明确丢弃这一版 = 之前的保存失败也跟着作废 —— 不清的话状态栏在干净状态
+    // 仍按优先级显示「保存失败：…」+ 重试（重试还会回「当前章节没有改动」）。
+    state.saveError = null;
     if (!state.dirty) return;
     state.dirty = false;
     updateStatus();
@@ -521,6 +524,8 @@
         // 作者明确选择丢弃。只有仍是发起时那本书才清脏（换书后这份脏属于新书，见上面的身份说明）。
         if (sameStartBook()) {
           state.dirty = false;
+          // A4-SAVEUI-01：丢弃 = 之前那次保存失败也作废；否则状态栏在干净状态还显示「保存失败」。
+          state.saveError = null;
           state.baseText = editorEl.value;
           updateStatus();
         }

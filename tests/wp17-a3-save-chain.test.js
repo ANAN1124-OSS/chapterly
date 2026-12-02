@@ -959,3 +959,34 @@ test('A4-CRASH-02：弹三选一前发 close-asking 停表，开始保存时发 
   assert.deepEqual(rt.counts.closeSaving, [true], '真正开始保存前要发 close-saving（主进程重新计时）');
   assert.deepEqual(rt.counts.closeReady, [true], '保存成功且干净 → 照常放行关窗');
 });
+
+// A4-SAVEUI-01（第四轮审计·低）：一次保存失败后走任一过渡入口（切章 / 建章 / 删章 / 整本操作），
+// 作者明确选「不保存，丢弃修改」—— 丢弃的是那版的修改，失败本身也该跟着作废。旧实现在丢弃分支
+// 只清 dirty / baseText，state.saveError 还在：状态栏优先级「失败 > 保存中 > 未保存 > 已保存」，
+// 于是编辑区已经干净却仍显示「保存失败：…」+ 重试；点重试还会回「当前章节没有改动」。
+test('A4-SAVEUI-01：过渡里选「不保存，丢弃修改」后 saveError 一起复位', async () => {
+  const rt = makeHost({ unsavedAction: 'discard' });
+  rt.state.dirty = true;
+  rt.state.saveError = 'EPERM: 写盘被拒';
+  const result = await rt.ui.saveForTransition({
+    title: '切换前先处理未保存的修改',
+    message: '还有没保存的字',
+    saveLabel: '保存并继续',
+    discardLabel: '不保存，直接继续'
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.discarded, true);
+  assert.equal(rt.state.dirty, false, '脏标记清掉');
+  assert.equal(rt.state.saveError, null, '失败的保存态也要作废（状态栏不许在干净状态还显示「保存失败」）');
+});
+
+test('A4-SAVEUI-01：关窗「不保存退出」同样清掉 saveError', async () => {
+  const rt = makeHost({ unsavedAction: 'discard' });
+  rt.state.dirty = true;
+  rt.state.saveError = 'EPERM: 写盘被拒';
+  const pending = rt.ui.handleCloseRequest();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(rt.counts.closeReady, [true], '不保存退出照常放行');
+  assert.equal(rt.state.saveError, null, '关窗丢弃后状态栏不许再显示保存失败');
+  await pending;
+});
