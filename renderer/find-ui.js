@@ -614,6 +614,16 @@
     const token = findSeq.next();
     const expectedBookPath = state.bookPath;
     const expectedChapter = staleGuard.chapterIdentity(state);
+    // A4-PANEL-02：范围也是「发起时那一拍的条件」——整本查找在途时被切成当前章（或反过来）时，
+    // 旧回执照旧会按发起时的范围画回，下拉与摘要互相矛盾。
+    const expectedScope = options.scope;
+    const scopeChanged = () => readFindOptions().scope !== expectedScope;
+    const dropForScopeChange = () => {
+      clearFindSession();
+      $('find-results').innerHTML = '';
+      $('find-summary').textContent = '查找范围已经切换，这次结果没有显示；请重新查找';
+      return { ok: false, stale: true };
+    };
     $('find-summary').textContent = '查找中…';
     try {
       if (options.scope === 'book') {
@@ -630,6 +640,7 @@
           $('find-results').innerHTML = '';
           return { ok: false, stale: true };
         }
+        if (scopeChanged()) return dropForScopeChange();
         // R4b（V9）：整本查找会跳过超过 128 MB 的章（文件没动），有跳过才在摘要里如实提示
         const skippedNote = payload.skippedTooLarge
           ? `；有 ${payload.skippedTooLarge} 章超过 128 MB，本次已跳过（文件没动）`
@@ -661,6 +672,7 @@
         $('find-results').innerHTML = '';
         return { ok: false, stale: true };
       }
+      if (scopeChanged()) return dropForScopeChange();
       if (editorEl.value !== snapshot) {
         $('find-summary').textContent = '正文刚改过，这次查找结果没有显示；请重新查找';
         $('find-results').innerHTML = '';
@@ -929,6 +941,8 @@
     $('find-scope').addEventListener('change', () => {
       clearFindSession();
       $('find-results').innerHTML = '';
+      // A4-PANEL-02：在途查找的回执按发起时的范围，切换后一到就会被作废 —— 这里先把话说清楚。
+      $('find-summary').textContent = '查找范围已经切换，请重新查找';
     });
     $('btn-find-replace-one').addEventListener('click', runReplaceOne);
     $('btn-find-replace').addEventListener('click', runReplaceAll);

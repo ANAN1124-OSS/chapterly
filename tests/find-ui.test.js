@@ -1586,3 +1586,35 @@ test('V221-FIND-01：整本结果清单只占一个 Tab 停靠点（roving tabin
   list._fire('keydown', { key: 'Home', preventDefault: () => {} });
   assert.deepEqual(rows.map((row) => row.tabIndex), [0, -1, -1]);
 });
+
+// A4-PANEL-02（第四轮审计·低）：查找范围在「整本」查找在途时被切成「当前章」（或反过来）——
+// 回执照旧按发起时的范围画回：下拉写当前章、摘要却是整本（或反过来），作者据此误判命中数。
+// 与校对 / 敏感词的 SE-02 同型：落地前比对发起时的范围，不一致就清结果并提示重新查找。
+test('A4-PANEL-02：整本查找在途时切换范围 → 旧回执作废，摘要提示范围已切换', async () => {
+  let release = null;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const ctx = build({ query: '张三', scope: 'book', searchBookGate: gate });
+  const pending = ctx.ui.runFind();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ctx.calls.api[0][0], 'searchBook', '前置：整本查找已在途');
+
+  // 在途期间把范围切成「当前章」
+  const scopeEl = ctx.dom.map.get('find-scope');
+  scopeEl.value = 'current';
+  scopeEl._fire('change');
+  release();
+  await pending;
+
+  assert.equal(
+    ctx.dom.map.get('find-results').children.length,
+    0,
+    '旧范围的回执不许把整本结果清单画回来'
+  );
+  assert.match(
+    String(ctx.dom.map.get('find-summary').textContent),
+    /范围|重新查找/,
+    '摘要要说明「范围已经切换，请重新查找」'
+  );
+});
