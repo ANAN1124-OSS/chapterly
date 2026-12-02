@@ -181,3 +181,37 @@ test('A2-GATE-06：统计种子时间戳只有一个来源，跨午夜不再两�
   const nextDay = seedLib.buildSeed(new Date(2026, 0, 2, 0, 0, 30));
   assert.notEqual(nextDay.todayKey, seedLib.buildSeed(at).todayKey, '跨午夜后「现在」已是另一天（旧实现的假红来源）');
 });
+
+// A4-GATE-01（第四轮审计·低）：调用方（run-e2e / electron-run）把 logic.killPlan 的输出当 plan 传进来，
+// 那份「决策」只有 useTreeKill/command/args、没有 pid；kill-tree 第一道守卫按自家 plan 的 pid 判活，
+// 于是直接 return method:'none' —— taskkill 不 spawn、组杀不执行、child.kill 也不补，父进程退出而
+// Electron 子孙进程留活。这里钉住：缺 pid 时从 child 回填，两种平台都真的杀。
+test('A4-GATE-01：只传 killPlan 决策（无 pid）也真杀 —— pid 从 child 回填', () => {
+  const { EventEmitter } = require('node:events');
+  const killTree = require('../scripts/kill-tree');
+  const logic = require('../scripts/e2e-runner-logic');
+
+  const spawned = [];
+  const emitter = new EventEmitter();
+  const winChild = { pid: 4242, calls: [], kill(signal) { this.calls.push(signal); } };
+  const r1 = killTree.killProcessTree(winChild, {
+    platform: 'win32',
+    plan: logic.killPlan({ platform: 'win32', pid: 4242 }),
+    spawnImpl: (command, args) => {
+      spawned.push([command, args]);
+      return emitter;
+    }
+  });
+  assert.equal(r1.method, 'taskkill', '必须真的起 taskkill（不是 method:none）');
+  assert.deepEqual(spawned, [['taskkill', ['/PID', '4242', '/T', '/F']]], 'taskkill 参数带真实 pid');
+
+  const groupCalls = [];
+  const posixChild = { pid: 5151, calls: [], kill(signal) { this.calls.push(signal); } };
+  const r2 = killTree.killProcessTree(posixChild, {
+    platform: 'linux',
+    plan: logic.killPlan({ platform: 'linux', pid: 5151 }),
+    groupKill: (pid) => groupCalls.push(pid)
+  });
+  assert.equal(r2.method, 'process-group', 'POSIX 要真杀进程组');
+  assert.deepEqual(groupCalls, [5151], '组杀用回填后的真实 pid');
+});

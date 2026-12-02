@@ -34,8 +34,16 @@ function killProcessTree(child, options = {}) {
     groupKill = (pid) => process.kill(-pid, 'SIGKILL'),
     onFallback = () => {}
   } = options || {};
-  const result = { method: 'none', fallback: '', plan };
-  if (!plan || !plan.pid) return result;
+  // A4-GATE-01（第四轮审计·低）：调用方传进来的常常只是 logic.killPlan 的「决策」
+  // （useTreeKill / command / args，没有 pid）。第一道守卫按自家 plan 的 pid 判活，会直接
+  // return method:'none'：taskkill 不 spawn、组杀不执行、child.kill 也不补，父进程退出而
+  // Electron 子孙进程留活。缺 pid 时从 child 回填，把决策与真实 pid 合成一份可执行计划。
+  const effectivePlan =
+    plan && typeof plan === 'object' && !plan.pid && child && Number(child.pid)
+      ? { ...plan, pid: Math.floor(Number(child.pid)) }
+      : plan;
+  const result = { method: 'none', fallback: '', plan: effectivePlan };
+  if (!effectivePlan || !effectivePlan.pid) return result;
   const fallback = (reason) => {
     result.fallback = reason;
     try {
@@ -51,10 +59,10 @@ function killProcessTree(child, options = {}) {
     }
     return result;
   };
-  if (!plan.useTreeKill) {
+  if (!effectivePlan.useTreeKill) {
     // POSIX：子进程是 detached 的进程组组长，-pid 才能把 Electron 的 renderer / GPU 一起带走。
     try {
-      groupKill(plan.pid);
+      groupKill(effectivePlan.pid);
       result.method = 'process-group';
       return result;
     } catch {
@@ -63,7 +71,7 @@ function killProcessTree(child, options = {}) {
   }
   let killer = null;
   try {
-    killer = spawnImpl(plan.command, plan.args, { stdio: 'ignore', windowsHide: true });
+    killer = spawnImpl(effectivePlan.command, effectivePlan.args, { stdio: 'ignore', windowsHide: true });
   } catch {
     killer = null;
   }
