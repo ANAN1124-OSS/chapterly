@@ -622,9 +622,12 @@
     }
     try {
       const data = await call(api.deleteChapter, bookPath, chapter.id);
-      const at = applyMetaAndRelocate(data, currentId);
       // V221-RENDER-01：换书后旧书的删除回执不许落地到新书界面（旧书那边已经删掉了，不必重试）。
+      // A4-SHELF-01（第四轮审计·中）：身份守卫必须在 applyMetaAndRelocate **之前** —— 以前先落地
+      // state.meta / chapters / index，同一次往返里换了书就把旧书章节表写进新书界面（点条目会按旧
+      // 文件名读新书目录，甚至把正文存进错章）。与同文件另外 10 个入口同一顺序：先判身份，再落地。
       if (bookChangedSince(bookPath)) return false;
+      const at = applyMetaAndRelocate(data, currentId);
       // 主进程回传的是绝对路径：只取文件名（撤销只传 basename，绝不把本机路径再递回去）。
       const trashName = String(data.trashPath || '').split(/[\\/]/).pop();
       // 1.5.0 P0-5（审计 V-1）：主进程给这次删除发了一张一次性凭证，撤销时必须原样交回。

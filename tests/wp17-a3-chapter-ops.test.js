@@ -1478,7 +1478,9 @@ test('V221-RENDER-01：单章/分卷动作在途换书 → 旧回包不落地到
   const cases = [
     ['renameChapter', (rt) => rt.ui.renameChapterAt(0, '新名')],
     ['updateChapterMeta', (rt) => rt.ui.updateChapterInfo(0, { status: 'done' })],
-    ['createVolume', (rt) => rt.ui.createVolumeFlow('新卷')]
+    ['createVolume', (rt) => rt.ui.createVolumeFlow('新卷')],
+    // A4-SHELF-01：删章以前在判书身份之前就 applyMetaAndRelocate —— 在途换书时把旧书章节表写进新书
+    ['deleteChapter', (rt) => rt.ui.deleteChapterAt(0)]
   ];
   for (const [channel, run] of cases) {
     const rt = makeHost();
