@@ -1371,3 +1371,44 @@ test('A4-CRASH-03：forceClear 清掉全部草稿（含 keep / 上次运行留�
   const files = fsSync.readdirSync(second.dir).filter((name) => name !== draftLib.SESSION_FILE_NAME);
   assert.deepEqual(files, [], '目录里不许再有任何草稿文件（元数据 / 正文 / 临时文件）');
 });
+
+// A4U-11（待确认→确认）：草稿临时文件以前用 'w'（截断）打开 —— 同名文件存在（或是指向别处的链接）
+// 时会被静默清空 / 顺着链接写穿。改用 'wx'：预置同名文件 / 链接就直接失败（EEXIST），走既有
+// { ok:false } 失败路径，一个字都不覆盖。
+test('A4U-11：草稿临时文件用 wx 打开（预置同名文件 / 链接不覆盖，失败只回 ok:false）', async () => {
+  const root = await newRoot();
+  const flags = [];
+  const seen = {
+    ...failingFs(),
+    open: async (file, flag) => {
+      if (String(file).includes('.tmp-')) flags.push(flag);
+      return fsp.open(file, flag);
+    }
+  };
+  const store = storeAt(root, { fs: seen, pid: 7711, ownerToken: 'token-wx' });
+  await store.beginSession();
+  const saved = await store.writeDraft(draft({ text: '不覆盖别人' }), { ownerToken: 'token-wx' });
+  assert.equal(saved.ok, true);
+  assert.ok(flags.length >= 1, '写草稿要真的开临时文件');
+  assert.ok(flags.every((flag) => flag === 'wx'), '临时文件必须用 wx（实际：' + JSON.stringify(flags) + '）');
+
+  // 预置同名文件 / 链接：EEXIST 必须按失败返回，不覆盖、不抛
+  const blocker = {
+    ...failingFs(),
+    open: async (file, flag) => {
+      if (String(file).includes('.tmp-')) {
+        const err = new Error('已存在');
+        err.code = 'EEXIST';
+        throw err;
+      }
+      return fsp.open(file, flag);
+    }
+  };
+  const blocked = storeAt(root, { fs: blocker, pid: 7712, ownerToken: 'token-blocked' });
+  await blocked.beginSession();
+  const result = await blocked.writeDraft(draft({ text: '这次写不进去' }), { ownerToken: 'token-blocked' });
+  assert.equal(result.ok, false, '临时文件撞名 / 撞链接要如实失败');
+  assert.equal(result.code, 'EEXIST');
+  const list = await blocked.listDrafts();
+  assert.ok(!list.some((entry) => entry.body === '这次写不进去'), '失败时不许落半份草稿');
+});

@@ -368,7 +368,10 @@ function createCrashDraftStore(baseDir, options = {}) {
     );
     try {
       if (typeof io.open === 'function') {
-        const handle = await io.open(tmp, 'w');
+        // A4U-11（待确认→确认）：临时文件用 wx —— 预置同名文件 / 链接时直接失败（EEXIST），
+        // 既不截断别人的文件、也不会沿链接写穿到别处；调用方照既有口径转 { ok:false }，
+        // 下一次写会换一个随机名字。旧实现 'w' 会静默截断。
+        const handle = await io.open(tmp, 'wx');
         try {
           await handle.writeFile(content, 'utf8');
           if (typeof handle.sync === 'function') await handle.sync();
@@ -376,7 +379,8 @@ function createCrashDraftStore(baseDir, options = {}) {
           await handle.close();
         }
       } else {
-        await io.writeFile(tmp, content, 'utf8');
+        // 没有 open 的注入实现退回 writeFile：同样带 wx，保证不覆盖已存在的同名文件。
+        await io.writeFile(tmp, content, { encoding: 'utf8', flag: 'wx' });
       }
       await io.rename(tmp, file);
     } catch (err) {
