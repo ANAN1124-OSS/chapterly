@@ -302,7 +302,8 @@ function build(options = {}) {
       log.push('api.captureClipboard');
       return {
         ok: true,
-        data: { text: options.clipboardText === undefined ? PENDING_TEXT : options.clipboardText }
+        // A4-TEXT-02：可注入「超限后只有元数据、没有 text」的回包
+        data: options.clipboardPayload || { text: options.clipboardText === undefined ? PENDING_TEXT : options.clipboardText }
       };
     },
     // 主进程 list() 只给元数据 + 截断预览（契约 §3：previewText = recordPreview(entry.text)）

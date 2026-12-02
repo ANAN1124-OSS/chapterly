@@ -2030,7 +2030,18 @@ function registerIpc() {
       throw new storage.StorageError('CAPTURE_NOT_ALLOWED', '请先打开捕获面板再读取剪贴板');
     }
     const text = String((await activeClipboard.readText()) || '');
-    assertText(text);
+    // A4-TEXT-02（第四轮审计·低）：与快捷键 / 写入队列 / 捕获队列同一道采集限额 —— 以前这里用
+    // assertText（500 万字），超限长串会整份进渲染层、每次 render 全串 countChars，正文插入也
+    // 绕过 30 万字口径。超限不消费凭证（作者拆段后还能用同一张凭证重试），回包只带元数据。
+    const limits = captureLib.checkCaptureLimits(text);
+    if (limits.tooLarge) {
+      return {
+        tooLarge: true,
+        reason: limits.reason,
+        chars: limits.chars,
+        rawLength: limits.rawLength
+      };
+    }
     consumeCaptureGesture(session.id, token);
     // #3：能读剪贴板说明面板确实开着 —— 记下面板上下文 / 续期（认领无主记录要用）。
     markCapturePanelOpen(session.id);

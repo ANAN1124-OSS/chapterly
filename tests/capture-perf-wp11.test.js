@@ -316,6 +316,28 @@ test('R8：main.js commit-record 接线——原文闸在标题拆分 / 写盘�
   );
 });
 
+// ---------------------------------------------------------------- A4-TEXT-02
+// A4-TEXT-02（第四轮审计·低）：面板「读剪贴板」是采集入口里唯一还用 assertText（500 万字）的 ——
+// 快捷键 / 写入队列 / 捕获队列都是 checkCaptureLimits（30 万字正文 / 300 万字符原文）。超限长串
+// 整份进渲染层、每次 render 全串 countChars，正文插入也绕过产品口径。现在同一条闸：
+// 先判限额、超限不消费凭证、回包只带元数据（不含 text）。
+test('A4-TEXT-02：capture:clipboard 与其它采集入口同一道限额，超限不消费凭证、不回正文', () => {
+  const mainSource = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
+  const start = mainSource.indexOf("handle('capture:clipboard'");
+  assert.ok(start > 0, '找不到 capture:clipboard 处理器');
+  const end = mainSource.indexOf('\n  });', start);
+  assert.ok(end > start, '找不到 capture:clipboard 的收尾');
+  const block = mainSource.slice(start, end);
+  const gate = block.indexOf('captureLib.checkCaptureLimits(text)');
+  const consume = block.indexOf('consumeCaptureGesture(');
+  assert.ok(gate > 0, '读剪贴板必须走统一限额判定');
+  assert.ok(consume > gate, '限额判定必须早于消费凭证（超限后拆段重试还能用同一张凭证）');
+  assert.ok(/tooLarge: true/.test(block), '超限要回可判别的 tooLarge 载荷');
+  assert.ok(/reason: limits\.reason/.test(block), '原因（raw / chars）要原样带给界面');
+  assert.ok(block.includes('rawLength: limits.rawLength'), '原文长度要给（文案按它报数）');
+  assert.equal(/assertText\(text\)/.test(block), false, '不许再留 500 万字的旧闸（口径必须与其它入口一致）');
+});
+
 // ---------------------------------------------------------------- R9
 
 test('R9：list() 不重算预览；空行重型队列 list() < 60 ms', () => {
