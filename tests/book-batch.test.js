@@ -308,9 +308,16 @@ test('静态闸门：整本校对 / 整本导出按 32 章分批读（P2-2）', 
   for (const [name, anchor, source] of targets) {
     const body = sliceFrom(source, anchor);
     assert.doesNotMatch(body, /mapLimit\(meta\.chapters,/, `${name} 不许再一次 mapLimit 整本书`);
-    assert.match(body, /for \(let start = 0; start < .+; start \+= CHAPTER_BATCH_SIZE\) \{/, `${name} 要按批推进`);
-    assert.match(body, /\.slice\(start, start \+ CHAPTER_BATCH_SIZE\)/, `${name} 每批最多 32 章`);
     assert.match(body, /mapLimit\(batch, CHAPTER_READ_CONCURRENCY/, `${name} 批内仍限并发（批间串行）`);
+    if (name === 'walkChapterTexts') {
+      // A4U-05：批大小由「32 章上限 + 单批字数预算」共同决定（大章不会 32 章一批全进内存）。
+      assert.match(body, /start \+= batchLen/, `${name} 要按计算出的批长度推进`);
+      assert.match(body, /picked\.length >= CHAPTER_BATCH_SIZE/, `${name} 仍受 32 章上限约束`);
+      assert.match(body, /budgetUsed \+ size > batchBudget/, `${name} 要按字数预算截断批次`);
+    } else {
+      assert.match(body, /for \(let start = 0; start < .+; start \+= CHAPTER_BATCH_SIZE\) \{/, `${name} 要按批推进`);
+      assert.match(body, /\.slice\(start, start \+ CHAPTER_BATCH_SIZE\)/, `${name} 每批最多 32 章`);
+    }
   }
   // 两个整本检查（校对 / 敏感词）都走 walkChapterTexts，分批只在它里面做一次
   const walkCalls = ipcProofreadSource.match(/walkChapterTexts\(bookPath, meta, safeOverride/g) || [];

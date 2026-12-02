@@ -767,10 +767,11 @@ test('R10 保护性：buildZip / buildEpub / buildDocx 的固定 sha256 不回�
     'buildEpub 逐字节产物漂移（整本构建必须保持原样，T-11 去 EPUB2 弃用项后重新定基线）'
   );
   const docx = await docxLib.buildDocx({ meta, texts: [...texts], modified: FIXED, zipDate: FIXED });
-  assert.equal(docx.buffer.length, 3444, 'buildDocx 产物长度漂移');
+  // A4U-01：styles.xml 的 pPr 按 CT_PPr sequence 重排后，每个样式块少 2 字节（顺序变化不影响 zip 压缩率）。
+  assert.equal(docx.buffer.length, 3442, 'buildDocx 产物长度漂移');
   assert.equal(
     crypto.createHash('sha256').update(docx.buffer).digest('hex'),
-    '848ccc8ebaea84f60b36b2395e9eb42e2e19969e8d92f854ff0c8cfb44a3aa76',
+    'a344c9ef2cb8bcbbed87833ed6b971033c68fe3816dd6cdc4fbb8317df4ed08a',
     'buildDocx 逐字节产物漂移（整本构建必须保持原样）'
   );
   const zip = await zipLib.buildZip(

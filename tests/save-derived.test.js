@@ -73,7 +73,8 @@ test('统计写盘失败不阻塞保存：recordSaveChars 把拒绝收成结果�
 test('静态闸门：保存链 4 项派生失败各记一条 warn 日志（固定错误码）', () => {
   const body = between(SAVE, "handleBook('chapter:save'", '\n  }, { mutation: MUTATION.SAVE });');
   const calls = body.match(/logError\('save-derived', [^)]*, \{ level: 'warn', code: '[A-Z_]+' \}\)/g) || [];
-  assert.equal(calls.length, 4, `4 个 catch 各要一条 warn：${calls.join(' / ')}`);
+  // 4 项派生失败各一条；A4U-04 在 META_MISSING 分支另加一条统计兜底留痕（同码第 2 处），所以是 5 处。
+  assert.equal(calls.length, 5, `4 项派生失败 + A4U-04 的 META_MISSING 统计兜底各要一条 warn：${calls.join(' / ')}`);
   for (const code of [
     'CHARS_BASELINE_MISSING',
     'SNAPSHOT_FAILED',
