@@ -223,8 +223,9 @@ test('preload：单向通知 / 上报频道与 main.js 一一对应（15 条通�
   // 五-M32（PM-3）新增 power:suspend / power:resume（系统睡眠 / 唤醒 → 写作计时冻结 / 续算）
   // 三审 R4 新增 app:window-minimized（窗口最小化 → 停朗读；只发给发起窗口）
   // A3-REPLACE-02 新增 replace:progress（整本替换逐章进度 → 编辑区长操作锁 + 进度条）
+  // A4-CRASH-02 新增 app:close-asking / app:close-saving（渲染层上报：等作者选择停表 / 开始写盘重臂）
   assert.equal(calls.subscribed.length, 16);
-  assert.equal(calls.sent.length, 2);
+  assert.equal(calls.sent.length, 4);
 });
 
 test('R4（三审）：app:window-minimized 三头到位（最小化时发 → preload 订阅 → tts-ui 停朗读）', () => {

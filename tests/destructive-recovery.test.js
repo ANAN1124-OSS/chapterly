@@ -548,7 +548,11 @@ test('静态闸门：三个批次操作的中途失败都要带「改了几章 +
 });
 
 test('静态闸门：渲染层删「当前章」前必须先问未保存的修改', () => {
-  const body = functionBody(CHAPTER_OPS_SOURCE, 'async function deleteChapterAt(', '  ');
+  // A4-SHELF-02：deleteChapterAt 拆成「在途闸包装 + deleteChapterAtInner 实现」——未保存拦截 /
+  // 撤销登记仍在实现体里，闸门跟着读新落点，并额外要求包装层拦重复触发。
+  const wrapper = functionBody(CHAPTER_OPS_SOURCE, 'async function deleteChapterAt(', '  ');
+  assert.match(wrapper, /if \(deleteInFlight\) return false;/, '删除入口要有一次性在途闸');
+  const body = functionBody(CHAPTER_OPS_SOURCE, 'async function deleteChapterAtInner(', '  ');
   // H1（三审）：删当前章的未保存拦截统一走 guardUnsavedForTransition（内部就是 askUnsaved +
   // saveCurrent，且保存回执后复核 dirty）。这里认「过渡前保存原语」这一层，不再钉具体函数名。
   const askAt = body.search(/guardUnsavedForTransition\(|askUnsaved\(/);
