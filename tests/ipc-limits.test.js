@@ -278,9 +278,10 @@ test('撤销删除的 payload：白名单收口（多余字段丢弃 / 超长夹
   const trashName = '2026-11-10T13-00-00-000Z-002-第二章.txt';
 
   // 1) 正常通过：只留白名单字段，形状与 storage 的入参一致
+  // A4-OPS-01：autoChapterFile 已下线 —— 旧渲染层带进来也直接丢掉（不许再能撤掉另一张章）。
   assert.deepEqual(
     ipcLimits.sanitizeRestorePayload({ trashName, index: 2, chapter, autoChapterFile: '003-空章.txt' }),
-    { trashName, index: 2, chapter, autoChapterFile: '003-空章.txt' }
+    { trashName, index: 2, chapter }
   );
 
   // 2) 白名单：顶层 / chapter 里多出来的键（伪造路径、fileSeq、未知字段）一个都不留，
@@ -297,11 +298,11 @@ test('撤销删除的 payload：白名单收口（多余字段丢弃 / 超长夹
     })
   );
   const cleaned = ipcLimits.sanitizeRestorePayload(smelly);
-  assert.deepEqual(Object.keys(cleaned).sort(), ['autoChapterFile', 'chapter', 'index', 'trashName']);
+  assert.deepEqual(Object.keys(cleaned).sort(), ['chapter', 'index', 'trashName']);
   assert.deepEqual(Object.keys(cleaned.chapter).sort(), [
     'createdAt', 'file', 'id', 'name', 'note', 'status', 'volumeId'
   ]);
-  assert.equal(cleaned.autoChapterFile, null, 'null 的自动补章 = 不撤');
+  assert.equal('autoChapterFile' in cleaned, false, 'autoChapterFile 已下线：不进白名单');
 
   // 3) 超长 name / note：夹到上限（真正的 40 字 / 200 字语义在 core/chapters.js，这里只保证有界）
   const longName = ipcLimits.sanitizeRestorePayload({
@@ -332,10 +333,9 @@ test('撤销删除的 payload：白名单收口（多余字段丢弃 / 超长夹
   assert.deepEqual(degraded.chapter, { id: 'ch-1', file: '002-第二章.txt', name: '' });
   // 空名保持空串（= 未命名），不在这里补「未命名」
   assert.equal(ipcLimits.sanitizeRestorePayload({ trashName, chapter: { ...chapter, name: '   ' } }).chapter.name, '   ');
-  // 省略 index / autoChapterFile 时结果里不留键（storage 走自己的默认：追加到末尾 / 不撤补章）
+  // 省略 index 时结果里不留键（storage 走自己的默认：追加到末尾）
   const minimal = ipcLimits.sanitizeRestorePayload({ trashName, chapter });
-  assert.deepEqual(Object.keys(minimal).sort(), ['autoChapterFile', 'chapter', 'trashName']);
-  assert.equal(minimal.autoChapterFile, null);
+  assert.deepEqual(Object.keys(minimal).sort(), ['chapter', 'trashName']);
 });
 
 test('撤销删除的 payload：坏参数一律 BAD_RESTORE（文件名 / index / 缺字段）', () => {
@@ -381,10 +381,12 @@ test('撤销删除的 payload：坏参数一律 BAD_RESTORE（文件名 / index 
   for (const index of [1.5, -1, '1', Number.NaN, Number.POSITIVE_INFINITY, ipcLimits.MAX_CHAPTER_ITEMS + 1]) {
     badRestore({ ...good, index });
   }
-  // 9) autoChapterFile：不合法就拒绝（'' / null 表示不撤，合法）
-  badRestore({ ...good, autoChapterFile: '../003-空章.txt' });
-  badRestore({ ...good, autoChapterFile: '003-空章.md' });
-  assert.equal(ipcLimits.sanitizeRestorePayload({ ...good, autoChapterFile: '' }).autoChapterFile, null);
+  // 9) A4-OPS-01：autoChapterFile 已下线 —— 好坏值都只当没传（不报错，也不落进 storage）
+  assert.equal(
+    'autoChapterFile' in ipcLimits.sanitizeRestorePayload({ ...good, autoChapterFile: '../003-空章.txt' }),
+    false,
+    '字段直接丢掉（不再校验、也不许流到 storage）'
+  );
   // 正常 payload 仍然过
   assert.equal(ipcLimits.sanitizeRestorePayload(good).chapter.file, chapter.file);
   // UNDO-01：章名里的点合法（`001-上..下.txt` 是 buildFileName 的真实产物，storage 也接受），

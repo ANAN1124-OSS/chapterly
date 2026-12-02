@@ -2112,37 +2112,11 @@ async function restoreDeletedChapterFromTrash(bookPath, payload) {
     throw new StorageError('RESTORE_TARGET_EXISTS', `书文件夹里已经有 ${file}，没有覆盖`);
   }
 
-  // 删空自动补的那张空章：仍然在书目里 + 磁盘内容为空，才允许一并撤掉。
-  let autoChapter = null;
-  const autoFile = typeof input.autoChapterFile === 'string' ? input.autoChapterFile.trim() : '';
-  if (autoFile) {
-    autoChapter = meta.chapters.find((chapter) => chapter && chapter.file === autoFile) || null;
-    if (autoChapter) {
-      try {
-        const autoPath = assertChapterFile(bookPath, autoFile);
-        // STORAGE-01（2026-11-26 审计）：与章节正文同一道「同句柄」闸门（CSTO-A02 / V104）——
-        // 旧实现先按路径 stat 判上限、再按路径 readFile，两步之间补章被换成超大文件时上限按
-        // 旧尺寸放行。超限报 CHAPTER_TOO_LARGE，下面的 catch 按「非空」处理（保留补章：宁可
-        // 多一章，也不静默丢字），一个字节都不读。
-        const { buffer: text } = await readFileWithSizeGate(autoPath, {
-          code: 'CHAPTER_TOO_LARGE',
-          label: `自动补章「${autoFile}」`,
-          tail: '按非空处理（保留补章）',
-          encoding: 'utf8'
-        });
-        if (stripBom(String(text)).trim() !== '') autoChapter = null;
-      } catch {
-        autoChapter = null;
-      }
-    }
-  }
-
+  // A4-OPS-01（第四轮审计·低）：「删空自动补章」这条产品行为已经下线（删到 0 章合法），撤销删除
+  // 不再认 autoChapterFile —— 旧实现保留着「把补章移进 _trash + 从书目移除」的完整写盘分支，注入 /
+  // 被改过的渲染层带这个字段就能让一次撤销静默少一章。请求里出现这个字段也不再读它。
   await renameWithRetry(source, target);
-  let autoTrashPath = null;
   try {
-    if (autoChapter) {
-      autoTrashPath = await moveToTrash(bookPath, autoChapter.file);
-    }
     // 1.5.0 P0-3（审计 E3）：章名是 书目.json 里唯一会原样透传的自由文本（status / note 由
     // cleanChapterMeta 清洗，createdAt / volumeId 是短标识）。撤销的 name 来自渲染层，写回前按建章同一套
     // 规则过一遍 chaptersLib.safeName：非法字符 / 控制字符去掉、超长夹到 40 字、Windows 保留名加安全后缀。
@@ -2164,14 +2138,12 @@ async function restoreDeletedChapterFromTrash(bookPath, payload) {
     ) {
       restored.volumeId = rawChapter.volumeId;
     }
-    const list = autoChapter
-      ? meta.chapters.filter((chapter) => !(chapter && chapter.file === autoChapter.file))
-      : meta.chapters;
+    const list = meta.chapters;
     const rawIndex = Number(input.index);
     const index = Number.isFinite(rawIndex) ? Math.max(0, Math.min(Math.floor(rawIndex), list.length)) : list.length;
     const updated = chaptersLib.insertChapter({ ...meta, chapters: list }, index, restored);
     const saved = await writeBookMetaChecked(bookPath, updated, { structural: true, stamp: stampOfMeta(meta) });
-    return { meta: saved, index, chapter: restored, autoChapterRemoved: Boolean(autoChapter) };
+    return { meta: saved, index, chapter: restored, autoChapterRemoved: false };
   } catch (err) {
     // 书目没写成功 = 这次撤销没有发生：刚放回的章节重新移回 _trash，补章也放回原处。
     // 放不回去时在错误里说清文件现在在哪（绝不静默）。
@@ -2188,13 +2160,6 @@ async function restoreDeletedChapterFromTrash(bookPath, payload) {
         `「${file}」现在只在书文件夹里（_trash 里的那一份已经移走，这里是唯一副本），` +
           '还没有登记进书目；请用「从目录重建」把它登记回去，别把这个文件当垃圾删掉'
       );
-    }
-    if (autoTrashPath) {
-      try {
-        await renameWithRetry(autoTrashPath, path.join(bookPath, autoChapter.file));
-      } catch {
-        notes.push(`自动补的「${autoChapter.file}」在 ${trashDirLabel(trashDir)} 里`);
-      }
     }
     const failure = batchFailure(err, { code: 'RESTORE_FAILED', action: '撤销删除', notes });
     // 五-M31（IPC-01）：回滚也失败时原地重试必然撞 RESTORE_MISSING / RESTORE_TARGET_EXISTS

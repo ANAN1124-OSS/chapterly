@@ -267,8 +267,10 @@ function sanitizeChapterList(chapters, { max = MAX_CHAPTER_ITEMS } = {}) {
 // 这条通道的副作用是「把本书 _trash 里的一个 txt 挪回书文件夹 + 往 书目.json 插一条章节」，
 // 是少数「渲染层给什么、主进程就照着写成什么」的入口之一：chapter.name / createdAt / volumeId 都会
 // 原样落进书目。所以在进 storage 之前先把形状收成白名单：只留
-//   trashName / index / chapter{id,file,name,createdAt,volumeId,status,note} / autoChapterFile，
+//   trashName / index / chapter{id,file,name,createdAt,volumeId,status,note}，
 // 其它字段（多余的路径、伪造的 file / fileSeq / 未知键）一概不往 storage 递。
+// A4-OPS-01：「删空自动补章」已下线，autoChapterFile 不再进白名单（旧渲染层带来的这个字段直接丢掉 ——
+// 存储入口也已不认它，注入这个字段不再能让一次撤销把另一张空章移走）。
 // storage 自己仍有四道校验（见 restoreDeletedChapterFromTrash 的注释）；这里只负责「形状 + 上限 + basename」，
 // 不替代那一层「这个 trashName 是不是本次删除产生的那一份」的判断。
 //
@@ -326,18 +328,13 @@ function sanitizeRestorePayload(payload) {
   const note = typeof rawChapter.note === 'string' ? rawChapter.note : '';
   if (note) chapter.note = note.length > MAX_CHAPTER_NAME_CHARS ? note.slice(0, MAX_CHAPTER_NAME_CHARS) : note;
 
-  const clean = { trashName, chapter, autoChapterFile: null };
+  const clean = { trashName, chapter };
   if (input.index != null) {
     const index = input.index;
     if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index > MAX_CHAPTER_ITEMS) {
       throw badRestorePayload('撤销位置必须是非负整数');
     }
     clean.index = index;
-  }
-  if (input.autoChapterFile != null && input.autoChapterFile !== '') {
-    const autoFile = restoreFileName(input.autoChapterFile);
-    if (!autoFile) throw badRestorePayload('自动补章的文件名必须是单个 txt');
-    clean.autoChapterFile = autoFile;
   }
   return clean;
 }
