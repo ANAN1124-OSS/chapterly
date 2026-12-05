@@ -12,6 +12,7 @@ const {
   collectSnapshot,
   makeStoreAndBooks
 } = require('./fixtures/search-singlepass-corpus');
+const storage = require('../core/storage');
 
 const FIXTURE = path.join(__dirname, 'fixtures', 'search-singlepass.expect.json');
 
@@ -69,7 +70,26 @@ test('搜索单遍（P3）：同一章正文的扫描遍数 ≤ 1（indexOf 从 
 test('搜索单遍（P3）：时间预算用尽时照旧带上已有片段 + truncated（不挂起、不丢计数）', async () => {
   const base = await mkTmp();
   const { store, booksRoot } = await makeStoreAndBooks(base);
-  const found = await store.search({ booksRoot, query: '雪落', limit: 40, timeBudgetMs: 1 });
+  // 先用默认预算把索引建起来：这一条量的只是「扫描途中预算用尽」，不量建索引。
+  await store.search({ booksRoot, query: '雪落', limit: 40 });
+
+  // P0-1：这条用例以前把「1ms 预算一定会用尽」押在真实机器速度上 —— 预算检查点每 1024 处
+  // 命中才查一次，快机上整章 6000 处扫完都到不了 2ms，于是 truncated 恒为 false（CI Node 24
+  // 实测：`预算用尽 → truncated` 红过一次，Node 22 绿）。这里给每章读盘注入固定的 20ms
+  // 耗时（async 定时器等满才返回，不押 CPU 速度），模拟 1800ms 预算真正要防的慢盘场景：
+  // 「预算用尽」在任何机器上都可复现，断言口径一个不改。
+  const SLOW_READ_MS = 20;
+  const originalLoadChapterText = storage.loadChapterText;
+  storage.loadChapterText = async (...args) => {
+    await new Promise((resolve) => setTimeout(resolve, SLOW_READ_MS));
+    return originalLoadChapterText(...args);
+  };
+  let found;
+  try {
+    found = await store.search({ booksRoot, query: '雪落', limit: 40, timeBudgetMs: 1 });
+  } finally {
+    storage.loadChapterText = originalLoadChapterText;
+  }
 
   assert.equal(found.truncated, true, '预算用尽 → truncated');
   assert.equal(found.results.length, 3, '预算用尽前已采到的 3 条片段照旧返回');
