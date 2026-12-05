@@ -944,7 +944,9 @@ test('CRASH-04：正文 / 元数据 rename 之间被丢弃，草稿只能整份�
       return fsp.rename(from, to);
     }
   };
-  const storeA = storeAt(rootA, { fs: fsA, pid: 7001, ownerToken: 'token-c4' });
+  // 夹具时钟固定在草稿 at 附近：prune 的 7 天过期判定用 store 自己的 clock()，
+  // 不注入就会随真实日期漂移（2026-12-05 起 2026-11-26 的夹具已被判过期，写完整份草稿被 prune 删掉）。
+  const storeA = storeAt(rootA, { fs: fsA, pid: 7001, ownerToken: 'token-c4', now: () => new Date('2026-11-26T09:05:00.000Z') });
   const writingA = storeA.writeDraft(
     draft({ chapterId: 'ch_c4a', at: '2026-11-26T09:00:00.000Z', text: '作者已经决定丢弃的正文' }),
     { ownerToken: 'token-c4' }
@@ -992,7 +994,8 @@ test('CRASH-04：正文 / 元数据 rename 之间被丢弃，草稿只能整份�
       return fsp.rename(from, to);
     }
   };
-  const storeB = storeAt(rootB, { fs: fsB, pid: 7002, ownerToken: 'token-c4b' });
+  // 同上：固定夹具时钟（否则 7 天过期判定会把刚写好的草稿当过期删掉）。
+  const storeB = storeAt(rootB, { fs: fsB, pid: 7002, ownerToken: 'token-c4b', now: () => new Date('2026-11-26T09:05:00.000Z') });
   const writingB = storeB.writeDraft(
     draft({ chapterId: 'ch_c4b', at: '2026-11-26T09:00:00.000Z', text: '元数据落地前被丢弃的正文' }),
     { ownerToken: 'token-c4b' }
