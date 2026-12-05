@@ -33,6 +33,8 @@ function makeHost(options = {}) {
   };
   const editorEl = {
     value: options.text === undefined ? TEXT : options.text,
+    // A4-PANEL-01：整本替换 / 整理在途时编辑区只读（长操作锁的真实表现）
+    readOnly: Boolean(options.readOnly),
     selectionStart: options.selectionStart === undefined ? 0 : options.selectionStart,
     selection: null,
     focus() {
@@ -340,4 +342,19 @@ test('静态闸门：实现只在 renderer/replace-one-ui.js，renderer.js 只�
   assert.match(moduleSrc, /root\.CWReplaceOneUi = factory\(root\.CWAssertHost && root\.CWAssertHost\.assertHost\);/);
   assert.match(moduleSrc, /assertHost\('createReplaceOneUi', host, REQUIRED_HOST\);/, '只许调用一次共享 assertHost');
   assert.equal(/require\(/.test(stripAssertHostBranch(moduleCode)), false, '运行时代码（剥掉 Node 分支后）不许 require');
+});
+
+// A4-PANEL-01（第四轮审计·低）：整本替换 / 整理在途时编辑区被长操作锁成只读，但只读拦不住
+// .value 赋值 —— 「替换这一处」仍会 focus / setSelectionRange / 写编辑区并置脏；回执走 keep-edits，
+// 下一次 Ctrl+S 会把刚写盘的整本替换结果静默回退。入口要与插入守卫同口径：只读时直接拒绝。
+test('A4-PANEL-01：编辑区只读（整本替换在途）时「替换这一处」不发 findNext、不改正文', async () => {
+  const rt = makeHost({ readOnly: true, findNextResults: [HIT_FIRST, HIT_NEXT] });
+  const result = await replaceOneUi.create(rt.host).runReplaceOne();
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'readonly', '要能分辨是只读锁而不是正文过期');
+  assert.equal(rt.calls.findNext.length, 0, '只读时一次 findNext 都不许发');
+  assert.equal(rt.editorEl.value, TEXT, '正文一个字符都不许改');
+  assert.equal(rt.calls.input, 0, '不许触发输入处理（会把状态置脏）');
+  assert.equal(rt.calls.focus, 0, '连焦点都不该抢');
+  assert.match(rt.summaryEl.textContent, /只读/, '摘要要说明原因');
 });

@@ -79,7 +79,13 @@
     if (!event || typeof event.key !== 'string') return null;
     if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return null;
     if (isActivateKey(event.key)) return { type: 'activate', index: position };
-    if (event.key === 'Delete' && options && options.allowDelete) return { type: 'delete', index: position };
+    if (event.key === 'Delete' && options && options.allowDelete) {
+      // A4-SHELF-02（第四轮审计·中）：长按 Delete 的 repeat 不来第二个删除计划。删除后列表整表重建、
+      // 焦点回到同一位置，此时那里已经是下一章 —— 让 repeat 落地就是连删没选中的相邻章。
+      // 方向键长按的连续移动不受影响（那条路径仍有 repeat）。
+      if (event.repeat) return null;
+      return { type: 'delete', index: position };
+    }
     const columns = options ? Number(options.columns) : 1;
     const index = Number.isFinite(columns) && columns > 1
       ? nextGridIndex(position, event.key, count, columns)

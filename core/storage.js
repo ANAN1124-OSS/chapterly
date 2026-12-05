@@ -68,7 +68,21 @@ function stampOfMeta(meta) {
 }
 
 function stampMatchesStat(stamp, stat) {
-  return Boolean(stamp && stat && stat.size === stamp.size && stat.mtimeMs === stamp.mtimeMs);
+  if (!stamp || !stat) return false;
+  return stat.size === stamp.size && stat.mtimeMs === stamp.mtimeMs;
+}
+
+// A3-STORAGE-04（第三轮审计·低）：书目身份以前只有 size + mtimeMs —— 外部改写若字节数相同、mtime
+// 又落在同一刻度（还原时间戳的工具 / 同步盘保留 mtime / NTFS 约 15.6ms 的刻度），保存 / 单条 CRUD
+// 会拿内存快照整份静默覆盖外部那一版（正文不丢，章节表 / 分卷 / 书籍信息的改动没了）。
+// 现在身份多带一份首尾采样指纹（与正文守卫同一份 core/chapter-fingerprint，读 8 KB 封顶）：
+// 写前在同一句柄上读回同一份字节比对。bytes 只在「有指纹」时才需要；没有指纹的老身份 / 拿不到
+// 字节的调用方（锁内复用判断）退回旧口径，不改变既有语义。
+function stampMatchesMetaBytes(stamp, stat, bytes) {
+  if (!stampMatchesStat(stamp, stat)) return false;
+  if (!stamp.fingerprint) return true;
+  if (bytes == null) return true;
+  return fingerprintFromBuffer(bytes, stat.size) === stamp.fingerprint;
 }
 
 function metaStampMatches(meta, stat) {
@@ -139,17 +153,21 @@ async function persistCharsAfterFailure(bookPath, meta) {
   // RECOV-02：失败路径上只补写「本来就在」的书目。整本操作中途失败时书文件夹 / 书目.json 很可能
   // 已被外部（同步盘 / 另一个窗口）删掉；此时用 ensureDir 重建书文件夹等于留下一个指向不存在章节的
   // 影子书目，还会把作者已经看到的失败现场盖掉。先确认 书目.json 还在，再带 ensureDir:false 写。
+  // A3-STORAGE-01：返回「这次补写到底成功了没有」—— 保存链据此决定要不要当场记这次字数增量：
+  // 补写成功 = 磁盘书目基线已经是新字数，留给重试会恒算 0；补写失败 = 基线还是旧的，留给重试。
   try {
     const stat = await fs.stat(path.join(bookPath, BOOK_FILE));
-    if (!stat.isFile()) return;
+    if (!stat.isFile()) return false;
   } catch {
-    return; // 书目已不在：不重建（原始错误更重要，作者要能看到真实的失败现场）
+    return false; // 书目已不在：不重建（原始错误更重要，作者要能看到真实的失败现场）
   }
   try {
     await writeBookMetaChecked(bookPath, meta, { ensureDir: false, touchUpdatedAt: false });
   } catch {
     /* 失败路径上尽力而为：原始错误（含已经动了几章、备份在哪）更重要 */
+    return false;
   }
+  return true;
 }
 
 // P2-3（1.5.0）：还原（替换备份 / 本书历史）与每日快照都是「整个文件读进主进程内存 → 原子写回」。
@@ -526,6 +544,27 @@ function validateRestorableMeta(meta) {
   return { meta: migrated, duplicateRepairs };
 }
 
+// A3-STORAGE-03（第三轮审计·低）：修复出口共用的章节文件形态闸。repair.js 的「从目录重建」「从
+// .bak 恢复」两个出口都会在写盘前逐条过 storage.assertChapterFile，但读侧的中断恢复对账
+// （recoverInterruptedRepair）是第三个出口、以前只过 validateRestorableMeta —— 旧版本 / 外部工具
+// 留下的 .repair-meta.json 里带 CON.txt / 子目录路径 / 非 .txt 时会被直接写成正式书目，那一条打开
+// 就 BAD_PATH，唯一出口只剩从目录重建。这里把「逐条能不能当章节文件」收成唯一一份：调用方只负责
+// 各自的错误码与文案，判定口径不再各写一遍。
+// 返回 null = 全部合法；否则 { index, message }（第 index 条 + 脱敏后的原因）。
+function chapterFileShapesProblem(bookPath, chapters) {
+  const list = Array.isArray(chapters) ? chapters : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const file = list[i] && list[i].file;
+    try {
+      assertChapterFile(bookPath, file);
+    } catch (err) {
+      if (!(err instanceof StorageError)) throw err;
+      return { index: i, message: errorText.describeForUi(err).message };
+    }
+  }
+  return null;
+}
+
 // RECOV-01（B 面）：读侧对账「旧版本修复中途崩溃」留下的现场 —— 书目.json 缺失、.repair-meta.json
 // 还在（完整的新书目）。临时文件能过读侧同一道形状闸门时，先原子写回 书目.json 再继续读；书重新
 // 出现在书架 / 能打开，不需要作者手工改名。坏临时文件 / 写不进去都只回 false（照旧按 NO_BOOK 处理，
@@ -560,6 +599,9 @@ async function recoverInterruptedRepair(bookPath) {
   } catch {
     return false;
   }
+  // A3-STORAGE-03：第三个修复出口也要过章节文件形态闸（与 repair.js 的重建 / .bak 恢复同一份判定）。
+  // 过不了照旧按「没有可恢复的书目」处理：不写、不删现场，调用方按 NO_BOOK 引导作者去修复入口。
+  if (chapterFileShapesProblem(bookPath, checked.meta.chapters)) return false;
   try {
     // A2-REPAIR-02：写回之前再看一眼主书目 —— 读临时文件这段时间里，书目可能已经被另一路修复 /
     // 同步盘补回来了（刚完成的重建结果比这份更旧的崩溃残留可信），这时不许拿残留静默覆盖它。
@@ -570,7 +612,9 @@ async function recoverInterruptedRepair(bookPath) {
       if (statErr.code !== 'ENOENT') return false;
     }
     const next = prepareBookMeta(checked.meta, { touchUpdatedAt: false });
-    await atomicWriteFile(metaPath, `${JSON.stringify(next, null, 2)}\n`);
+    // A4-STORAGE-03：中断恢复是把书目写回**已存在的书**；书文件夹被移走时 ensureDir 默认值会把
+    // 它整条重建回来（影子书目录）。这里关掉，写不进去就按「恢复失败」处理（调用方已有 catch）。
+    await atomicWriteFile(metaPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8', { ensureDir: false });
     // 写回成功后旧临时文件已经没有用处；删不掉也不影响书已可读。
     try { await fs.unlink(tempPath); } catch { /* 忽略 */ }
     return true;
@@ -588,17 +632,22 @@ async function readBookMeta(bookPath, options = {}) {
   // 旧实现 stat 之后按路径 readFile，两步之间文件被换成大文件就绕过上限。
   // open 失败（ENOENT / EACCES / 被占用）按既有错误码 / 文案处理，保证「读不到」的对外语义不变。
   let stat = null;
-  let raw;
+  // A4-STORAGE-01：身份指纹必须用**磁盘原始字节**算（与写侧轮换分支同一口径）。以前带 encoding:'utf8'
+  // 读，指纹是对解码后的字符串重新 Buffer.from —— 非法 UTF-8 字节会被换成 U+FFFD 再编码成另一串字节，
+  // ANSI/GBK 书目（JSON.parse 仍成功）的读 / 写两侧指纹永远对不上；结构性保存每次必轮换 .bak，
+  // stamp 检查又先于轮换，于是永久 META_CHANGED、再按一次保存也没用。解析仍走解码串，语义不变。
+  let rawBytes = null;
+  let raw = null;
   try {
     const opened = await readFileWithSizeGate(metaPath, {
       code: 'META_TOO_LARGE',
       label: BOOK_FILE,
       limit: MAX_META_READ_BYTES,
-      tail: '没有读进内存',
-      encoding: 'utf8'
+      tail: '没有读进内存'
     });
     stat = opened.stat;
-    raw = opened.buffer;
+    rawBytes = opened.buffer;
+    raw = rawBytes.toString('utf8');
   } catch (err) {
     if (err instanceof StorageError) throw err;
     if (err.code === 'ENOENT') {
@@ -648,10 +697,11 @@ async function readBookMeta(bookPath, options = {}) {
   const cleanMeta = bookInfoLib.cleanBookInfo(normalized);
   // 审计修复 #54（P8）：记下这份 meta 对应的文件身份（stat 在函数开头已取过），供补字数缓存时
   // 判断「锁内还用不用重读」。stat 读不到（ENOENT / EACCES）时 readFile 会按原错误路径抛出，
-  // 这里只在 stat 有效时挂。
+  // 这里只在 stat 有效时挂。A3-STORAGE-04：再带一份内容指纹（首尾采样，口径同正文守卫）——
+  // 同 size + 同 mtime 的外部改写只比 size + mtime 是看不出来的。
   if (stat && stat.isFile && stat.isFile()) {
     Object.defineProperty(cleanMeta, BOOK_META_STAMP, {
-      value: { size: stat.size, mtimeMs: stat.mtimeMs },
+      value: { size: stat.size, mtimeMs: stat.mtimeMs, fingerprint: fingerprintFromBuffer(rawBytes, stat.size) },
       enumerable: false,
       configurable: true
     });
@@ -747,6 +797,8 @@ async function writeBookMeta(
   if (rotate && !structural) rotate = await shouldRotateBak(bakPath);
   let currentStat = null;
   let previousBytes = null;
+  // A3-STORAGE-04：身份带内容指纹时，写前要在同一个句柄上读回同一份字节再比（见 stampMatchesMetaBytes）。
+  let currentMetaBytes = null;
   if (rotate) {
     try {
       // 审计修复 #45（E19）：轮换前先过尺寸闸门（C17 的读闸门漏了这一处）—— 旧实现直接 fs.readFile，
@@ -772,6 +824,8 @@ async function writeBookMeta(
         } catch { /* 关不掉不影响已经读到的内容 */ }
       }
       previousBytes = old;
+      // 轮换分支本来就把整份文件读进了内存：指纹直接拿它算，不额外多读一次。
+      currentMetaBytes = old;
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
     }
@@ -782,6 +836,13 @@ async function writeBookMeta(
       const handle = await fs.open(metaPath, 'r');
       try {
         currentStat = await handle.stat();
+        // A3-STORAGE-04：尺寸与身份一致、且身份带指纹时才读回同一份字节（大小已 ≤ 32MB 才可能一致）；
+        // 大小不同 → 后面必然 META_CHANGED，不必多读。
+        // A4-STORAGE-01：读回原始字节（不带 encoding）—— 读侧指纹已改成磁盘字节口径，这里若仍按
+        // utf8 解码再重编码，非 UTF-8 书目在「不轮换」分支上又会永远对不上。
+        if (currentStat && expectedStamp.fingerprint && currentStat.size === Number(expectedStamp.size)) {
+          currentMetaBytes = await handle.readFile();
+        }
       } finally {
         try {
           await handle.close();
@@ -794,15 +855,21 @@ async function writeBookMeta(
   // WP1（E-N1）：写前核对书目身份。拒绝必须早于「轮换 .bak」与「写主文件」—— 一个字节都不写。
   if (expectedStamp) {
     if (!currentStat) {
+      // A3-STORAGE-05（第三轮审计·低）：缺失与「被改过」是两种现场，恢复路径完全不同 —— 书目没了时
+      // 再按一次保存会撞 NO_BOOK（读侧根本没有书目可读），必须先用书架上的修复入口从 .bak 恢复 /
+      // 按目录重建。所以单独回 META_MISSING，文案直接给可执行的下一步。
       throw new StorageError(
-        'META_CHANGED',
-        `${BOOK_FILE} 在载入之后已经不在书文件夹里了（可能是同步盘 / 另一个窗口移走了它）。为避免重新生成影子书目，这次没有写盘；再按一次保存会读入最新书目后重试。`
+        'META_MISSING',
+        `${BOOK_FILE} 在载入之后被移走或删掉了（可能是同步盘 / 资源管理器 / 另一个窗口），这次没有写盘、也没有重建影子书目。` +
+          '请先用书架上的「修复」入口从 .bak 恢复或按目录重建书目，再继续操作。'
       );
     }
-    if (!stampMatchesStat(expectedStamp, currentStat)) {
+    // A3-STORAGE-04：除了 size + mtime，有内容指纹时再比首尾采样 —— 同尺寸同时间戳刻度的外部改写
+    // 以前会被静默覆盖。文案把两种情况并成一句，不泄露额外信息。
+    if (!stampMatchesMetaBytes(expectedStamp, currentStat, currentMetaBytes)) {
       throw new StorageError(
         'META_CHANGED',
-        `${BOOK_FILE} 在载入之后被应用外的程序改过（大小或修改时间变了，可能是同步盘 / 记事本 / 另一个窗口）。为避免覆盖外部那一版书目，这次没有写盘；再按一次保存会读入最新书目后重试。`
+        `${BOOK_FILE} 在载入之后被应用外的程序改过（大小、修改时间或内容变了，可能是同步盘 / 记事本 / 另一个窗口）。为避免覆盖外部那一版书目，这次没有写盘；再按一次保存会读入最新书目后重试。`
       );
     }
   }
@@ -1875,7 +1942,11 @@ async function moveToTrash(bookPath, file, options = {}) {
   // 校验放在 ensureDir 之前：被拒时连 _trash 目录都不会建（零副作用）。
   const source = assertChapterFile(bookPath, file);
   const trashDir = path.join(bookPath, TRASH_DIR);
-  await ensureDir(trashDir);
+  // A3-STORAGE-02（第三轮审计·低）：这里曾经直接 ensureDir，递归 mkdir 会把「已被外部移走 / 改名
+  // 的书文件夹」整条重建回来（书库根留下只含 _trash 的同名影子目录），随后 rename ENOENT 又被
+  // deleteChapter 当成「章节文件不见了」继续写书目 —— 诊断被误导成「这一章的 txt 没了」。与整本
+  // 替换 / 整理的备份目录同一道闸：书不在 → BOOK_MISSING，连 _trash 都不建。
+  await ensureBookTrashDir(bookPath, trashDir);
   const stamp = timestampForFile(options && options.now instanceof Date ? options.now : new Date());
   let destName = `${stamp}-${file}`;
   let i = 2;
@@ -1928,6 +1999,9 @@ async function deleteChapter(bookPath, chapterId, options = {}) {
   try {
     trashPath = await moveToTrash(bookPath, target.file, options);
   } catch (err) {
+    // A3-STORAGE-02：整本书被外部移走时 moveToTrash 抛 BOOK_MISSING（零副作用），原样上抛 ——
+    // 不能裹成 TRASH_FAILED，否则界面把「书没了」说成「这一章移不进回收目录」。
+    if (err && err.code === 'BOOK_MISSING') throw err;
     if (err && err.code === 'ENOENT') {
       sourceMissing = true;
     } else {
@@ -2038,37 +2112,11 @@ async function restoreDeletedChapterFromTrash(bookPath, payload) {
     throw new StorageError('RESTORE_TARGET_EXISTS', `书文件夹里已经有 ${file}，没有覆盖`);
   }
 
-  // 删空自动补的那张空章：仍然在书目里 + 磁盘内容为空，才允许一并撤掉。
-  let autoChapter = null;
-  const autoFile = typeof input.autoChapterFile === 'string' ? input.autoChapterFile.trim() : '';
-  if (autoFile) {
-    autoChapter = meta.chapters.find((chapter) => chapter && chapter.file === autoFile) || null;
-    if (autoChapter) {
-      try {
-        const autoPath = assertChapterFile(bookPath, autoFile);
-        // STORAGE-01（2026-11-26 审计）：与章节正文同一道「同句柄」闸门（CSTO-A02 / V104）——
-        // 旧实现先按路径 stat 判上限、再按路径 readFile，两步之间补章被换成超大文件时上限按
-        // 旧尺寸放行。超限报 CHAPTER_TOO_LARGE，下面的 catch 按「非空」处理（保留补章：宁可
-        // 多一章，也不静默丢字），一个字节都不读。
-        const { buffer: text } = await readFileWithSizeGate(autoPath, {
-          code: 'CHAPTER_TOO_LARGE',
-          label: `自动补章「${autoFile}」`,
-          tail: '按非空处理（保留补章）',
-          encoding: 'utf8'
-        });
-        if (stripBom(String(text)).trim() !== '') autoChapter = null;
-      } catch {
-        autoChapter = null;
-      }
-    }
-  }
-
+  // A4-OPS-01（第四轮审计·低）：「删空自动补章」这条产品行为已经下线（删到 0 章合法），撤销删除
+  // 不再认 autoChapterFile —— 旧实现保留着「把补章移进 _trash + 从书目移除」的完整写盘分支，注入 /
+  // 被改过的渲染层带这个字段就能让一次撤销静默少一章。请求里出现这个字段也不再读它。
   await renameWithRetry(source, target);
-  let autoTrashPath = null;
   try {
-    if (autoChapter) {
-      autoTrashPath = await moveToTrash(bookPath, autoChapter.file);
-    }
     // 1.5.0 P0-3（审计 E3）：章名是 书目.json 里唯一会原样透传的自由文本（status / note 由
     // cleanChapterMeta 清洗，createdAt / volumeId 是短标识）。撤销的 name 来自渲染层，写回前按建章同一套
     // 规则过一遍 chaptersLib.safeName：非法字符 / 控制字符去掉、超长夹到 40 字、Windows 保留名加安全后缀。
@@ -2090,14 +2138,12 @@ async function restoreDeletedChapterFromTrash(bookPath, payload) {
     ) {
       restored.volumeId = rawChapter.volumeId;
     }
-    const list = autoChapter
-      ? meta.chapters.filter((chapter) => !(chapter && chapter.file === autoChapter.file))
-      : meta.chapters;
+    const list = meta.chapters;
     const rawIndex = Number(input.index);
     const index = Number.isFinite(rawIndex) ? Math.max(0, Math.min(Math.floor(rawIndex), list.length)) : list.length;
     const updated = chaptersLib.insertChapter({ ...meta, chapters: list }, index, restored);
     const saved = await writeBookMetaChecked(bookPath, updated, { structural: true, stamp: stampOfMeta(meta) });
-    return { meta: saved, index, chapter: restored, autoChapterRemoved: Boolean(autoChapter) };
+    return { meta: saved, index, chapter: restored, autoChapterRemoved: false };
   } catch (err) {
     // 书目没写成功 = 这次撤销没有发生：刚放回的章节重新移回 _trash，补章也放回原处。
     // 放不回去时在错误里说清文件现在在哪（绝不静默）。
@@ -2114,13 +2160,6 @@ async function restoreDeletedChapterFromTrash(bookPath, payload) {
         `「${file}」现在只在书文件夹里（_trash 里的那一份已经移走，这里是唯一副本），` +
           '还没有登记进书目；请用「从目录重建」把它登记回去，别把这个文件当垃圾删掉'
       );
-    }
-    if (autoTrashPath) {
-      try {
-        await renameWithRetry(autoTrashPath, path.join(bookPath, autoChapter.file));
-      } catch {
-        notes.push(`自动补的「${autoChapter.file}」在 ${trashDirLabel(trashDir)} 里`);
-      }
     }
     const failure = batchFailure(err, { code: 'RESTORE_FAILED', action: '撤销删除', notes });
     // 五-M31（IPC-01）：回滚也失败时原地重试必然撞 RESTORE_MISSING / RESTORE_TARGET_EXISTS
@@ -2299,12 +2338,16 @@ async function searchBook(bookPath, options = {}) {
 
 // 全书替换：逐章字面量替换并写盘；写之前把原文件备份到书内 _trash/替换备份-时间戳/。
 // 这是作者显式点「全部替换」才发生的动作，和「打字不自动保存」不冲突。
-async function replaceInBook(bookPath, options = {}) {
+// A3-REPLACE-02（低）：第三参 onProgress 与 formatBook 同口径 —— 写入阶段按书目顺序逐章上报
+// { done, total, index, name }，done 从 1 连续走到 total（没命中的章也算处理过，进度条不会停在
+// 半路）；回调抛错不影响替换本身。
+async function replaceInBook(bookPath, options = {}, onProgress) {
   const query = String(options.query == null ? '' : options.query);
   const replacement = String(options.replacement == null ? '' : options.replacement);
   const caseSensitive = Boolean(options.caseSensitive);
   if (!query.trim()) throw new StorageError('EMPTY_QUERY', '查找内容不能为空');
   const meta = await readBookMeta(bookPath);
+  const total = meta.chapters.length;
   // 备份目录名带时间戳（精确到秒），同一秒内连做两次整本替换会撞名：老实现直接复用同名目录，
   // 第二次的「替换前原文」会盖掉第一次的，还原时就变成「两次替换的混合状态」——那在书里从未存在过。
   // 所以和「整理备份 / 还原前备份」一样走 uniqueTrashDir，撞名自动加 -2、-3（没撞名时名字和以前完全一样）。
@@ -2315,6 +2358,9 @@ async function replaceInBook(bookPath, options = {}) {
   // 这里如实累计「有几章被截断」并回传，界面必须说「只替换了前 N 处」，不许报成整本完成。
   let truncated = false;
   let chaptersTruncated = 0;
+  // A3-REPLACE-01（第三轮审计·中）：替换结果超过单章保存上限（core/limits.js 的 5,000,000 字）的
+  // 章节数 —— 这些章一个字节都不改（写进去就会变成「再保存永远 TEXT_TOO_LARGE / 超过 30M 直接打不开」）。
+  let skippedReplaceTooLarge = 0;
   const readStats = { skippedTooLarge: 0 };
   let backupCreated = false;
   try {
@@ -2327,9 +2373,23 @@ async function replaceInBook(bookPath, options = {}) {
         for (let offset = 0; offset < loadedTexts.length; offset += 1) {
           const chapter = meta.chapters[start + offset];
           const loaded = loadedTexts[offset];
+          // A3-REPLACE-02：写盘阶段逐章上报（与 formatBook 同口径，放在「有没有命中」之前 ——
+          // 整本替换对每章都做过读 / 比对，进度要连续，否则千章书会看着停在半路）。
+          if (typeof onProgress === 'function') {
+            try {
+              onProgress({ done: start + offset + 1, total, index: start + offset, name: chapter.name || '' });
+            } catch { /* 进度回调出错不影响替换 */ }
+          }
           if (!loaded) continue;
           const res = findLib.replaceAllLiteral(loaded.text, query, replacement, { caseSensitive });
           if (!res.count) continue;
+          // A3-REPLACE-01：整本替换以前没有输出规模闸 —— 查找词 1–2 字、替换词上千字时，一章命中
+          // 几千处就能写出超过单章保存上限的章节（回包还报成功）。与单章 text:replace 的「可保存」
+          // 不变量同口径：结果超过上限的这一章不动（文件一个字节不改），计数后如实回包。
+          if (res.text.length > limits.MAX_CHAPTER_SAVE_CHARS) {
+            skippedReplaceTooLarge += 1;
+            continue;
+          }
           // C4 / WP-05：这一章只替换了前 res.count 处（其余命中超上限未动），累计给界面提示
           if (res.truncated) {
             truncated = true;
@@ -2385,7 +2445,9 @@ async function replaceInBook(bookPath, options = {}) {
     chaptersTruncated,
     matchLimit: findLib.MAX_MATCHES,
     backupDir: backupCreated ? backupDir : null,
-    skippedTooLarge: readStats.skippedTooLarge
+    skippedTooLarge: readStats.skippedTooLarge,
+    // A3-REPLACE-01：替换结果超单章保存上限、本次跳过的章数（界面要如实提示，不能报成整本完成）。
+    skippedReplaceTooLarge
   };
 }
 
@@ -2686,7 +2748,7 @@ async function restoreReplaceBackup(bookPath, backupName, options = {}) {
         label: `替换备份里的「${entry.name}」`,
         tail: '没有覆盖书里的正文'
       });
-      await atomicWriteFile(target, buffer);
+      await atomicWriteFile(target, buffer, 'utf8', { ensureDir: false });
       restored += 1;
     }
 
@@ -2805,7 +2867,9 @@ async function takeDailySnapshot(bookPath, file, { keepDays, now = new Date() } 
       bytes = 0; // 快照刚被外部删 / 读不到：如实报 0，不冒充源文件的尺寸
     }
   } else {
-    await ensureDir(snapshotDir);
+    // A4-STORAGE-03（第四轮审计·低）：书内目录的 mkdir 必须先确认书文件夹还在 —— 书被同步盘 /
+    // 资源管理器移走时裸 ensureDir 会把它整条重建回来，留下没有书目、书架不列的影子目录。
+    await ensureBookTrashDir(bookPath, snapshotDir);
     // B19（v1.8.0 WP-29）：改成流式复制 —— 不再把 ≤128 MB 的整章读进内存再原子写。
     // 目标不存在才复制（当天已经有一份就跳过，与旧行为一致）；读源失败的 ENOENT 仍按 MISSING 处理。
     try {
@@ -2897,7 +2961,7 @@ async function restoreDeletedChapter(bookPath, group, entry) {
     label: `备份文件「${entry.name}」`,
     tail: '没有还原到书里'
   });
-  await atomicWriteFile(target, buffer);
+  await atomicWriteFile(target, buffer, 'utf8', { ensureDir: false });
   return {
     restored: 1,
     skipped: 0,
@@ -2937,7 +3001,8 @@ async function backupCurrentToRestoreDir(bookPath, fileName, restoreDir) {
   // entry.name 来自扫描、外部不可直接注入，但那条「还原路径不拦退化名」的口子不该留着。
   const target = assertChapterFile(bookPath, fileName);
   if (!(await exists(target))) return false;
-  await ensureDir(restoreDir);
+  // A4-STORAGE-03：书内 _trash 目录同样先确认书还在（不许重建影子书目录）。
+  await ensureBookTrashDir(bookPath, restoreDir);
   // 审计修复 #3（E3）：还原前备份同样是「退路」，必须原子写完并核对字节数
   await copyReadableChapterToBackup(target, path.join(restoreDir, fileName));
   return true;
@@ -2960,7 +3025,7 @@ async function copyHistoryEntryToBook(bookPath, group, entry, restoreDir) {
     label: `备份文件「${entry.name}」`,
     tail: '没有覆盖书里的正文'
   });
-  await atomicWriteFile(target, buffer);
+  await atomicWriteFile(target, buffer, 'utf8', { ensureDir: false });
 }
 
 async function restoreHistoryFile(bookPath, groupId, fileName) {
@@ -2988,7 +3053,13 @@ async function restoreHistoryFile(bookPath, groupId, fileName) {
   );
   const trashDir = path.join(bookPath, TRASH_DIR);
   const restoreDir = await uniqueTrashDir(trashDir, RESTORE_BACKUP_PREFIX);
-  await ensureDir(restoreDir);
+  // A4U-14（待确认→确认）：书里已经没有这一章时，这次还原没有「当前内容」可备份 —— 不建空目录，
+  // 回执也不给 restoreBackupDir（给了界面就会显示「撤销」按钮，点下去却找不到目录）。
+  const hasCurrentChapter = await exists(path.join(bookPath, entry.name));
+  if (hasCurrentChapter) {
+    // A4-STORAGE-03：书内 _trash 目录先确认书还在（书被移走时不许重建影子目录）。
+    await ensureBookTrashDir(bookPath, restoreDir);
+  }
   await copyHistoryEntryToBook(bookPath, group, entry, restoreDir);
   await refreshChapterChars(bookPath, meta, [entry.name]);
   // CSTO-A01：历史还原同样核对书目身份（外部改过的章名 / 分卷不能被旧快照覆盖）。
@@ -2997,7 +3068,7 @@ async function restoreHistoryFile(bookPath, groupId, fileName) {
     restored: 1,
     skipped: group.fileCount - 1,
     total: group.fileCount,
-    restoreBackupDir: restoreDir,
+    restoreBackupDir: hasCurrentChapter ? restoreDir : null,
     file: entry.name,
     sourceLabel: group.sourceLabel
   };
@@ -3058,11 +3129,14 @@ async function restoreHistoryGroup(bookPath, groupId) {
       ]
     });
   }
+  // A4U-14：restored 只表示「写回了正文」；若组里每一章的当前文件都不在了，还原前的备份目录
+  // 根本没建出来 —— 回 null，别让界面给一个点不开的「撤销」入口。
+  const backupDirExists = restored > 0 && (await exists(restoreDir));
   return {
     restored,
     skipped,
     total: group.fileCount,
-    restoreBackupDir: restored ? restoreDir : null,
+    restoreBackupDir: backupDirExists ? restoreDir : null,
     sourceLabel: group.sourceLabel
   };
 }
@@ -3495,6 +3569,11 @@ module.exports = {
   prepareBookMeta,
   // WP8（X-N4）：读取侧的「形状 + 条数上限 + 缺重 id 清洗」闸门，修复流程在交换 .bak 前共用
   validateRestorableMeta,
+  // A3-STORAGE-03：章节文件形态闸的唯一一份判定（repair 的两个写出口 + 读侧中断恢复共用）
+  chapterFileShapesProblem,
+  // A3-STORAGE-04：书目身份（size + mtimeMs + 内容指纹）的读取出口 —— 调用方拍下身份、写前交给
+  // writeBookMeta 的 expectedStamp；单测用它模拟「读时拍身份 → 间隙外部改写 → 写前核对」。
+  stampOfMeta,
   // 审计修复 #55（M6）：三个底层写入口内置书锁 —— 新增写入口直接从 exports 取用时不会再漏锁。
   // withBookLock 已支持同书重入（见 heldBookLocks），所以 chapter:save 在锁内调用这几个入口不会死锁。
   writeBookMeta: lockedWriteEntry(writeBookMeta),

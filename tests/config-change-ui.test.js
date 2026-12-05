@@ -389,3 +389,35 @@ test('R8（N2）：装配接线——index 顺序 / 清单 / renderer 订阅 / p
     '广播必须与换根清锁同一判据、在配置写盘之后、在立即启停剪贴板监听之前'
   );
 });
+
+// A4-SETTINGS-01（第四轮审计·中）：发起窗口自己换了书架目录（广播按 except 跳过它），要复用同一套
+// 孤岛判据 / 提示 / 救稿出口，只把措辞换成「本窗口」—— 否则写作页里换根后当前书静默变成不可保存。
+test('A4-SETTINGS-01：本窗口换根后的孤岛自查用「本窗口」措辞并给出救稿出口', async () => {
+  const { host, calls } = makeHost({ view: 'editor', bookPath: OLD_ROOT_BOOK, config: { booksRoot: NEW_ROOT } });
+  const ui = create(host);
+  const result = await ui.handleOwnBooksRootChange({ previousRoot: 'C:/旧书架', booksRoot: NEW_ROOT });
+  assert.deepEqual(result, { handled: true, prompted: true, action: 'stay' });
+  assert.equal(calls.modal.length, 1, '孤岛书必须弹出一次性提示（不是 toast）');
+  const message = calls.modal[0].message;
+  assert.match(message, /本窗口把书架目录改成了/, '发起窗口的措辞是「本窗口」，不是「另一个窗口」');
+  assert.match(message, /不会再往旧目录保存/, '要讲清保存会被阻止');
+  const values = calls.modal[0].buttons.map((button) => button.value);
+  assert.deepEqual(values, ['stay', 'copy', 'shelf', 'save'], '留在这里 / 复制正文 / 回书架 / 另存为 txt 四个出口不减少');
+
+  // 书就在新根下：只轻提示，不弹保命框
+  const okCase = makeHost({ view: 'editor', bookPath: `${NEW_ROOT}/书乙`, config: { booksRoot: NEW_ROOT } });
+  const okUi = create(okCase.host);
+  const okResult = await okUi.handleOwnBooksRootChange({ previousRoot: 'C:/旧书架', booksRoot: NEW_ROOT });
+  assert.deepEqual(okResult, { handled: true, prompted: false });
+  assert.equal(okCase.calls.modal.length, 0);
+  assert.match(String(okCase.calls.toast[0] && okCase.calls.toast[0][0]), /仍在新目录下/);
+
+  // 根没变：整条自查直接跳过
+  const sameCase = makeHost({ view: 'editor', bookPath: OLD_ROOT_BOOK, config: { booksRoot: 'C:/旧书架' } });
+  const sameUi = create(sameCase.host);
+  assert.deepEqual(
+    await sameUi.handleOwnBooksRootChange({ previousRoot: 'C:/旧书架/', booksRoot: 'C:/旧书架' }),
+    { handled: false, reason: 'unchanged' }
+  );
+  assert.equal(sameCase.calls.modal.length, 0);
+});

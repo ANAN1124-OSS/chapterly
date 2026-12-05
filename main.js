@@ -419,7 +419,15 @@ async function pollClipboardWatch() {
       // 现在借一次 notify 的机会把原因说清楚（仍只发数字，不发正文）；冷却期内不重复打扰。
       if (!added.added && added.reason === 'too-large') {
         if (decision.notify) {
-          const tooLargePayload = { tooLarge: true, chars: added.chars, queued: captureQueue.size() };
+          // A4-TEXT-01：把「为什么太大」与原文长度一起带给界面 —— 字数超限与原文（空行空格）超长
+          // 是两种不同的事实，提示词不能都写成「N 字超过单条上限」。
+          const tooLargePayload = {
+            tooLarge: true,
+            tooLongBy: added.tooLongBy === 'raw' ? 'raw' : 'chars',
+            chars: added.chars,
+            rawLength: added.rawLength,
+            queued: captureQueue.size()
+          };
           broadcast('clipboard:changed', tooLargePayload);
         }
         return;
@@ -797,6 +805,15 @@ function getCrashDraftStore() {
   return crashDraftStore;
 }
 
+// A4-MAIN-01（第四轮审计·中）：编辑区即将被销毁 / 窗口即将被强制退出时，统一置「本次会话不干净」。
+// 以前只有 render-process-gone 置位；假死强制重载、重载失败后关闭窗口、8 秒看门狗点强制退出这三条
+// 出口都不置位，will-quit → endSession 会按干净退出把本进程草稿与运行标记一起删掉 —— 那正是编辑区
+// 失联后未保存正文唯一的磁盘副本，下次启动也不再提示。幂等；开关关着时只改内存标记，不写盘。
+function markCrashDraftUnclean() {
+  const store = getCrashDraftStore();
+  if (store) store.markUnclean();
+}
+
 // 按配置开 / 关崩溃草稿会话（幂等）：开 → 写运行标记并读上次是否异常退出；关 → 清标记 + 草稿。
 // 开关默认关，所以默认启动路径这里什么都不写。
 async function syncCrashDraftSession() {
@@ -814,7 +831,9 @@ async function syncCrashDraftSession() {
     crashSessionStarted = Boolean(started && started.ok);
     crashPreviousAbnormal = Boolean(started && started.abnormal);
   } else if (!enabled && crashSessionStarted) {
-    await store.endSession();
+    // A3-CRASH-02：关开关 = 不留数据。带上 forceClear，即使本次会话崩溃过（endSession 默认会
+    // 保留本进程草稿），也要把草稿与运行标记清干净。
+    await store.endSession({ forceClear: true });
     crashSessionStarted = false;
     crashPreviousAbnormal = false;
   }
@@ -1039,7 +1058,13 @@ function fail(err, channel) {
     if (typeof err.file === 'string') partial.file = err.file;
     return partial;
   }
-  if (described.code === 'META_CHANGED' && Number.isFinite(Number(err && err.mtimeMs)) && Number(err.mtimeMs) > 0) {
+  // A3-STORAGE-05：META_MISSING（书目在保存途中被删 / 移走）与 META_CHANGED 一样要透传正文落盘后的
+  // mtime —— 卡片成功回执靠它保住「编辑器手上这一版」的基线，否则下一次保存会误报 EXTERNAL_CHANGE。
+  if (
+    (described.code === 'META_CHANGED' || described.code === 'META_MISSING') &&
+    Number.isFinite(Number(err && err.mtimeMs)) &&
+    Number(err.mtimeMs) > 0
+  ) {
     return { ok: false, code: described.code, message: described.message, mtimeMs: Number(err.mtimeMs) };
   }
   return { ok: false, code: described.code, message: described.message };
@@ -1392,6 +1417,56 @@ function clampBounds(bounds) {
   }
 }
 
+// A4-CRASH-02（第四轮审计·中）：8 秒关窗看门狗只该量「写盘没有回执」，不该量「作者在读未保存
+// 三选一 / 保存失败框」。渲染层弹这类需要人决策的框之前发 app:close-asking（这里 clearTimeout），
+// 真正开始保存时发 app:close-saving（重新计时）。两条通知都只认「这扇窗口正在走关窗流程」。
+function armCloseWatchdog(session) {
+  if (!session || !session.win || session.win.isDestroyed()) return;
+  const browserWin = session.win;
+  clearTimeout(session.closeTimer);
+  session.closeTimer = setTimeout(async () => {
+    if (!session.closePending || browserWin.isDestroyed()) return;
+    const { response } = await showMessageBox(closeGuard.timeoutPrompt(), browserWin);
+    if (response === 1) {
+      session.closePending = false;
+      session.forceClose = true;
+      // A4-MAIN-01：8 秒没等到 close-ready = 渲染层可能已假死，强制退出会把编辑区里还没落盘的
+      // 正文丢掉；草稿是它唯一的磁盘副本，先置「本次会话不干净」，退出时 endSession 不许删。
+      markCrashDraftUnclean();
+      // A1（审计 E-03）：点「强制退出」不再立刻 destroy —— 先 send('app:force-close') 通知
+      // 渲染层把能存的存下来，等 500 ms 再 destroy。阈值 / 顺序 / 文案都在
+      // core/close-guard.js，单测钉住（tests/close-guard.test.js）。
+      const plan = closeGuard.forceClosePlan({ destroyed: browserWin.isDestroyed() });
+      await closeGuard.runForceCloseSteps(plan, {
+        send: () => {
+          try {
+            if (browserWin.isDestroyed()) return;
+            // 台账 #3（WP18 / 审计 R-N4）：这里必须用**字面量**发送 —— 接线清单（scripts/wiring-check.js）
+            // 只看得见 webContents.send 后面跟静态字符串的写法，以前发 plan.channel，app:force-close 被
+            // 误判成「preload 有监听、主进程没发送」的死监听。字面量与 core/close-guard.js 的
+            // FORCE_CLOSE_CHANNEL 同源；两边漂移时宁可这一拍不发（wait/destroy 照旧），也要留下日志。
+            if (closeGuard.FORCE_CLOSE_CHANNEL !== 'app:force-close') {
+              logError('force-close-channel-drift', {
+                code: 'CHANNEL_DRIFT',
+                message: '强制退出通知频道与 core/close-guard.js 不一致，本次不发送'
+              });
+              return;
+            }
+            browserWin.webContents.send('app:force-close');
+          } catch {
+            /* 窗口刚好在这一下销毁：没有渲染层可通知，继续走 destroy */
+          }
+        },
+        wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+        canDestroy: () => !browserWin.isDestroyed(),
+        destroy: () => browserWin.destroy()
+      });
+    } else {
+      session.closePending = false;
+    }
+  }, closeGuard.CLOSE_TIMEOUT_MS);
+}
+
 // ---------- 关闭流程（每个窗口各自拦截；保存失败不静默退出） ----------
 function setupCloseFlow(session) {
   const browserWin = session.win;
@@ -1421,50 +1496,25 @@ function setupCloseFlow(session) {
       session.closePending = false;
       return;
     }
-    clearTimeout(session.closeTimer);
-    session.closeTimer = setTimeout(async () => {
-      if (!session.closePending || browserWin.isDestroyed()) return;
-      const { response } = await showMessageBox(closeGuard.timeoutPrompt(), browserWin);
-      if (response === 1) {
-        session.closePending = false;
-        session.forceClose = true;
-        // A1（审计 E-03）：点「强制退出」不再立刻 destroy —— 先 send('app:force-close') 通知
-        // 渲染层把能存的存下来，等 500 ms 再 destroy。阈值 / 顺序 / 文案都在
-        // core/close-guard.js，单测钉住（tests/close-guard.test.js）。
-        const plan = closeGuard.forceClosePlan({ destroyed: browserWin.isDestroyed() });
-        await closeGuard.runForceCloseSteps(plan, {
-          send: () => {
-            try {
-              if (browserWin.isDestroyed()) return;
-              // 台账 #3（WP18 / 审计 R-N4）：这里必须用**字面量**发送 —— 接线清单（scripts/wiring-check.js）
-              // 只看得见 webContents.send 后面跟静态字符串的写法，以前发 plan.channel，app:force-close 被
-              // 误判成「preload 有监听、主进程没发送」的死监听。字面量与 core/close-guard.js 的
-              // FORCE_CLOSE_CHANNEL 同源；两边漂移时宁可这一拍不发（wait/destroy 照旧），也要留下日志。
-              if (closeGuard.FORCE_CLOSE_CHANNEL !== 'app:force-close') {
-                logError('force-close-channel-drift', {
-                  code: 'CHANNEL_DRIFT',
-                  message: '强制退出通知频道与 core/close-guard.js 不一致，本次不发送'
-                });
-                return;
-              }
-              browserWin.webContents.send('app:force-close');
-            } catch {
-              /* 窗口刚好在这一下销毁：没有渲染层可通知，继续走 destroy */
-            }
-          },
-          wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-          canDestroy: () => !browserWin.isDestroyed(),
-          destroy: () => browserWin.destroy()
-        });
-      } else {
-        session.closePending = false;
-      }
-    }, closeGuard.CLOSE_TIMEOUT_MS);
+    armCloseWatchdog(session);
   });
 }
 
 // 关闭回执 / 脏状态上报只注册一次，按发送方窗口路由（多窗口各管各的）
 function setupCloseIpc() {
+  // A4-CRASH-02：作者在未保存三选一 / 保存失败框里读和想再久，都不是「保存卡住」。
+  // close-asking = 停表；close-saving = 真的要写盘了，重新起 8 秒。
+  ipcMain.on('app:close-asking', (event) => {
+    const session = sessionOfSender(event);
+    if (!session || !session.closePending) return;
+    clearTimeout(session.closeTimer);
+    session.closeTimer = null;
+  });
+  ipcMain.on('app:close-saving', (event) => {
+    const session = sessionOfSender(event);
+    if (!session || !session.closePending) return;
+    armCloseWatchdog(session);
+  });
   ipcMain.on('app:close-ready', async (event, allowed) => {
     const session = sessionOfSender(event);
     if (!session) return;
@@ -1980,7 +2030,18 @@ function registerIpc() {
       throw new storage.StorageError('CAPTURE_NOT_ALLOWED', '请先打开捕获面板再读取剪贴板');
     }
     const text = String((await activeClipboard.readText()) || '');
-    assertText(text);
+    // A4-TEXT-02（第四轮审计·低）：与快捷键 / 写入队列 / 捕获队列同一道采集限额 —— 以前这里用
+    // assertText（500 万字），超限长串会整份进渲染层、每次 render 全串 countChars，正文插入也
+    // 绕过 30 万字口径。超限不消费凭证（作者拆段后还能用同一张凭证重试），回包只带元数据。
+    const limits = captureLib.checkCaptureLimits(text);
+    if (limits.tooLarge) {
+      return {
+        tooLarge: true,
+        reason: limits.reason,
+        chars: limits.chars,
+        rawLength: limits.rawLength
+      };
+    }
     consumeCaptureGesture(session.id, token);
     // #3：能读剪贴板说明面板确实开着 —— 记下面板上下文 / 续期（认领无主记录要用）。
     markCapturePanelOpen(session.id);
@@ -2543,6 +2604,15 @@ function registerIpc() {
       // 旧M4（一轮）：consumed = 「已经交给某扇窗口的编辑区」——只标记、不删文件。
       if (target.consumed === true) {
         crashConsumed.set(target.draftId, windowId);
+        // A3-CRASH-01：恢复进编辑区 = 这份「先留着」的草稿已经交给作者处理。清掉保留标记，
+        // 否则同章的周期草稿（writeDraft 尊重 keep）与保存回执（removeFor 尊重 keep）会一直
+        // 被它挡住 —— 恢复后继续写作就没有崩溃兜底了。清标记失败不影响这次恢复（草稿仍在，
+        // 最多下次启动再多提示一次）。
+        try {
+          await store.releaseKeep(target.draftId);
+        } catch {
+          /* 保留标记清不掉：草稿仍在，下次启动最多再提示一次 */
+        }
         return { ok: true, consumed: true, removed: 0 };
       }
       const result = await store.removeDraft(target.draftId);
@@ -2612,10 +2682,14 @@ function registerIpc() {
     const safeQuery = ipcLimits.assertQuery(query);
     const focus = sanitizeSearchFocus(options && options.focus);
     const cfg = await getConfig();
+    const session = flowSession();
     return getSearchIndexStore().search({
       booksRoot: cfg.booksRoot,
       query: safeQuery,
       limit: options && options.limit,
+      // A4-SEARCH-01：票号按窗口分开记 —— 别的窗口发起搜索不再把本窗口在途查询顶成 superseded
+      // （那会让本窗口的界面把空回执画成「正文里没有找到」）。
+      ownerId: session ? session.id : '',
       // T-06：搜索侧隐式 ensure 也要把「正在校验索引」的进度转给渲染层（与 search:ensure-index
       // 同一份事件）；大书架 / 网络盘上首搜不再是无声等待，建完后界面自动重搜。
       onEnsureProgress: sendSearchProgress,
@@ -2857,9 +2931,40 @@ async function createWindow({ bookPath = null, cascade = false, runAutomationFlo
   // 主进程却按 CLOSE_DIRTY 静默拦下，窗口再也关不掉（作者只能强杀进程）。
   // 文档加载完成（首次加载 / 崩溃重载 / 无响应重载都会走）就把脏状态归零：旧文档内存里那点未保存
   // 内容此刻已经不存在了；崩溃草稿另有恢复入口，恢复会走真实输入链重新标脏并重新上报。
+  // A3-MAIN-02（第三轮审计·低）：崩溃 / 无响应后的自动 reload 让新文档从书架起步（渲染层状态没了），
+  // 但「打开中的书」登记还挂在主进程上 —— 别的窗口随后对它改名 / 删除 / 新窗口打开都会被
+  // CROSS_WINDOW_BUSY 拒掉，切过去只有书架。重载（非首次加载）即视为回到书架：释放登记 + 清书 id
+  // + 标题栏配色回全局主题。渲染层若随后真的重新进书（崩溃草稿恢复等）会再走 book:open 重新登记。
+  let didLoadOnce = false;
+  // A3U-03：reload() 是异步的 —— 只有真的发起过恢复重载，did-fail-load 才值得弹「界面重载失败」；
+  // 首次加载失败 / 正常导航打断不套用这个出口。
+  let recoveryReloadPending = false;
   browserWin.webContents.on('did-finish-load', () => {
+    const reloaded = didLoadOnce;
+    didLoadOnce = true;
+    recoveryReloadPending = false;
     session.dirty = false;
     session.dirtyAt = 0;
+    if (reloaded) {
+      // A4U-07（待确认→确认）：?open= 的窗口重载后会重新跑启动自动开书；旧实现无条件先释放预登记，
+      // 到自动开书成功之间有一段空窗 —— 别的窗口可以在这时抢走这本书（或被本窗口反过来顶掉）。
+      // 有 open 参数时先留着预登记，等渲染层的自动开书结果：失败由 startupOpenNeedsRelease 回滚。
+      let hasStartupOpen = false;
+      try {
+        hasStartupOpen = new URL(browserWin.webContents.getURL()).searchParams.has('open');
+      } catch {
+        hasStartupOpen = false;
+      }
+      if (!hasStartupOpen) {
+        try {
+          storage.releaseOpenBook(session.id);
+        } catch {
+          /* 登记表清理失败不影响重载后的渲染 */
+        }
+      }
+      session.bookId = '';
+      applyWindowChrome(session);
+    }
   });
 
   browserWin.on('closed', () => {
@@ -2873,7 +2978,9 @@ async function createWindow({ bookPath = null, cascade = false, runAutomationFlo
     pickedConfigPaths.forget(session.id);
     // B18（v1.8.0 WP-29）：字体路径登记同属「只在内存里、按窗口」的临时值；以前只在 font:read
     // 时清，选了字体但没读就关窗会残留一条（窗口 id 可能被系统复用）。与 pickedConfigPaths 同步清理。
-    pickedFontPaths.delete(session.id);
+    // A4-MAIN-02：写入 / 读取都用 String(windowId) 归一 —— Map.delete(number) 删不掉 string 键，
+    // 旧写法让这条清理恒 no-op（选了字体但没读过就关窗会一直残留）。
+    pickedFontPaths.delete(String(session.id));
     // S1（一轮·中）：这扇窗口的捕获队列记录与「读剪贴板」凭证随窗口一起丢弃（隐私口径：
     // 剪贴板历史只在本进程内存里、只在本窗口可见、关窗即弃）。别的窗口的记录不受影响。
     try {
@@ -2922,36 +3029,68 @@ async function createWindow({ bookPath = null, cascade = false, runAutomationFlo
   // 自检同样走 reload（原生对话框会把自动化挂住）；生产里对话框默认停在最安全的选项。
   // CGRD-04：只剩「上次自动重载时刻」——防环按 60 秒时间窗，不再维护从不参与判定的 reloadCount。
   const crashState = { lastReloadAtMs: 0 };
+  // 重载失败出口：同步 throw 与 did-fail-load 异步失败共用同一套「打开日志 / 关闭窗口」。
+  const offerReloadFailureExit = (message) => {
+    if (browserWin.isDestroyed()) return;
+    const plan = crashRecovery.reloadFailureDialog({ message });
+    void showMessageBox(plan, browserWin)
+      .then((response) => {
+        const action = plan.actions[response.response];
+        if (action === 'logs') void openLogFolderForRecovery();
+        // V221-CRASH-01：重载失败的窗口渲染进程不会再来 close-ready，关闭必须直接销毁。
+        else if (action === 'close' && !browserWin.isDestroyed()) {
+          // A4-MAIN-01：页面没加载出来 = 原编辑区已经没了，未保存正文只剩草稿这一份。
+          markCrashDraftUnclean();
+          session.forceClose = true;
+          browserWin.destroy();
+        }
+      })
+      .catch(() => {});
+  };
   const reloadWindow = () => {
     if (browserWin.isDestroyed()) return false;
     try {
+      // A4-MAIN-01：reload 会销毁当前渲染进程，编辑区里还没落盘的正文只剩草稿这一份（假死强制
+      // 重载这条路径以前不置 unclean）。先置「本次会话不干净」，退出时 endSession 不许删草稿。
+      markCrashDraftUnclean();
+      // A4-MAIN-03：reload 换的是文档 —— 旧文档那次「等渲染层回执」的关窗请求连同 8 秒看门狗一起
+      // 作废。不复位的话，新文档上点 X 会被 closePending 直接 return 静默吞掉，随后旧看门狗还会把
+      // 「保存卡住」的模态弹到新文档上（错误归因，还可能强制退出）。
+      session.closePending = false;
+      clearTimeout(session.closeTimer);
+      session.closeTimer = null;
+      recoveryReloadPending = true;
       browserWin.webContents.reload();
       return true;
     } catch (err) {
+      recoveryReloadPending = false;
       logError('reload-failed', err);
-      if (!browserWin.isDestroyed()) {
-        const plan = crashRecovery.reloadFailureDialog({ message: (err && err.message) || String(err) });
-        void showMessageBox(plan, browserWin)
-          .then((response) => {
-            const action = plan.actions[response.response];
-            if (action === 'logs') void openLogFolderForRecovery();
-            // V221-CRASH-01：重载失败的窗口渲染进程不会再来 close-ready，关闭必须直接销毁。
-            else if (action === 'close' && !browserWin.isDestroyed()) {
-              session.forceClose = true;
-              browserWin.destroy();
-            }
-          })
-          .catch(() => {});
-      }
+      offerReloadFailureExit((err && err.message) || String(err));
       return false;
     }
   };
+  // A3U-03：reload() 的异步失败（页面没加载出来）以前没人接 —— 窗口停在空白页等看门狗。
+  // 判定走 core/crash-recovery 的纯函数（主框架 / 排除 ERR_ABORTED / 只认恢复重载在途）。
+  browserWin.webContents.on('did-fail-load', (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+    if (!crashRecovery.shouldReportReloadFailure({ reloading: recoveryReloadPending, errorCode, isMainFrame })) return;
+    recoveryReloadPending = false;
+    logError('reload-failed-async', { code: errorCode, message: String(errorDescription || '') });
+    offerReloadFailureExit(errorDescription);
+  });
   browserWin.webContents.on('render-process-gone', (_event, details) => {
     const reason = (details && details.reason) || 'unknown';
     logError('render-process-gone', {
       code: reason,
       message: `渲染进程退出：${reason}（exitCode ${details && details.exitCode}，appCrashed ${Boolean(details && details.appCrashed)}）`
     });
+    // A3-CRASH-02：真的崩了渲染进程（不是导航 / 重载造成的 clean-exit，也不是应用自己在退出）——
+    // 从这一刻起本次会话不再是「干净退出」。崩溃对话框「关闭这个窗口」/窗口 X 都会直接 destroy
+    // 最后一扇窗走到 will-quit，endSession 不能再按「干净退出 = 没有未保存内容」清掉本进程草稿：
+    // 编辑区已经随渲染进程没了，那段未保存正文只有草稿里这一份。
+    if (reason !== 'clean-exit' && !appQuitting) {
+      const store = getCrashDraftStore();
+      if (store) store.markUnclean();
+    }
     const plan = crashRecovery.decideRenderCrash({
       reason,
       nowMs: Date.now(),
@@ -3124,7 +3263,10 @@ async function runAutomation() {
 // ---------- 应用生命周期 ----------
 // KNOWN-SINGLE（2026-11-26 复核）：启动链建窗是否在途（app ready 之后、第一扇窗创建完成之前）。
 // second-instance 早到时要据此忽略，而不是再开一扇窗口。
-let startupWindowPending = false;
+// A3-MAIN-01（第三轮审计·中）：初值 true —— 进程从拿到单实例锁起就处在「启动建窗在途」状态，
+// 第二实例的事件可能早于 whenReady 回调被投递（那之前 windowSessions 也是空的）。第一扇窗建好
+// （或建窗失败 app.exit）才复位成 false，见 whenReady 链。
+let startupWindowPending = true;
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -3163,14 +3305,26 @@ if (!gotLock) {
     if (action === 'focus') {
       focusSession(session);
     } else if (action === 'create') {
-      createWindow({ runAutomationFlow: false }).catch((err) => {
-        // C6（审计 E14）：同样走统一日志（脱敏），不打原始堆栈
-        logError('window-create', err);
-      });
+      // A3-MAIN-01：这扇窗同样在建窗途中 —— 与启动链共用同一个在途标记，建窗期间再来的第二个
+      // 实例不许再开一扇。成功 / 失败都复位（失败只记日志，不影响已有窗口）。
+      startupWindowPending = true;
+      createWindow({ runAutomationFlow: false })
+        .catch((err) => {
+          // C6（审计 E14）：同样走统一日志（脱敏），不打原始堆栈
+          logError('window-create', err);
+        })
+        .finally(() => {
+          startupWindowPending = false;
+        });
     }
   });
 
   app.whenReady().then(async () => {
+    startupWindowPending = true;
+    // A3-MAIN-01（第三轮审计·中）：置位必须放在启动链**第一个 await 之前**。getConfig / 崩溃草稿
+    // 会话 / userData 孤儿回收 / 导出目录回收（≤2s）/ 导入暂存回收（≤2s）任一被断开的网络盘拖慢时，
+    // windowSessions 还是空的；置位贴着 createWindow 放（旧实现）会让这段窗口里的第二次双击被判成
+    // create，一次启动开成两扇窗（互相覆盖同一条 windowBounds）。失败路径见下面的 catch 复位。
     setupCloseIpc();
     registerIpc();
     // 默认 session 在第一次建窗时才真正被用到，这里先加固一次（session-created 还会兜一次）

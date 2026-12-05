@@ -439,7 +439,9 @@
 
   async function addProofreadWordlist() {
     try {
-      const res = await call(api.addProofreadWordlist);
+      // A3-IPC-01：把点击时看到的份数一起发去核对（列表在别处变过就明确拒绝，不按旧快照追加）
+      const expectedCount = proofreadListsOf(state.proofreadWordList).length;
+      const res = await call(api.addProofreadWordlist, expectedCount);
       if (!res || res.canceled) return { canceled: true };
       if (res.added === false) {
         toast(res.message || '这份词表不能添加', 'warn');
@@ -810,7 +812,21 @@
   }
 
 
+    // A4-PANEL-03（第四轮审计·低）：切章链路要能作废「本章」结果 —— 校对面板默认 scope=current，
+    // 结果落地后摘要写「本章…」；切到别的章后面板还开着，上一章的可疑条目仍标成「本章」、点条目会
+    // 跳回上一章。整本结果与切章无关，不在这里动（由面板自己按书归属处理）。
+    function invalidateChapterScopedProofread() {
+      if (proofreadScope() !== 'current') return false;
+      if (!state.proofread || state.proofread.scope === 'book') return false;
+      state.proofread = null;
+      $('proofread-results').innerHTML = '';
+      $('proofread-summary').textContent =
+        '已经切到另一章：上一章的校对结果已作废，点「开始校对」重新检查这一章';
+      return true;
+    }
+
     return {
+      invalidateChapterScopedProofread,
       proofreadWordListText,
       refreshProofreadWordList,
       openProofreadPanel,

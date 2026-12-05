@@ -282,6 +282,122 @@ test('I2：撤销删章在间隙被外部改过 → 文件回滚 + RESTORE_FAILE
   assert.equal(await bakState(bookPath), bakBefore, '.bak 不许轮换');
 });
 
+// A3-STORAGE-04（第三轮审计·低）：expectedStamp 以前只有 size + mtimeMs —— 同尺寸 + 同时间戳刻度的
+// 外部改写（还原 mtime 的工具 / NTFS 约 15.6ms 刻度 / 同步盘保留时间戳）完全看不出来，内存快照会把
+// 外部那一版整份静默覆盖（正文不丢，但章节表 / 分卷 / 书籍信息的改动没了）。现在读时顺手算首尾采样
+// 指纹（与 core/chapter-fingerprint 同一口径），写前在同一个句柄上比对。
+test('A3-STORAGE-04：同尺寸同 mtime 的外部改写也会被 META_CHANGED 拦下', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await makeBook(root);
+  const metaPath = path.join(bookPath, META_FILE);
+  const original = await readRaw(metaPath);
+  assert.ok(original.includes('邮戳书'), '前置：书目里带着书名');
+  const t1 = original.replace('邮戳书', '邮戳言');
+  const t2 = original.replace('邮戳书', '邮戳星');
+  assert.equal(Buffer.byteLength(t1), Buffer.byteLength(t2), '用例前提：两份外部版本字节数完全相同');
+  // 定格到整秒，绕开 NTFS 亚毫秒刻度：读时与写前看到的 mtimeMs 完全一样。
+  const stampDate = new Date(Math.floor((await fs.stat(metaPath)).mtimeMs / 1000) * 1000);
+  await fs.writeFile(metaPath, t1, 'utf8');
+  await fs.utimes(metaPath, stampDate, stampDate);
+
+  const snap = await storage.readBookMeta(bookPath); // 读时拍身份（指纹 = t1）
+  const stamp = storage.stampOfMeta(snap);
+  assert.ok(stamp && stamp.fingerprint, '读侧身份必须带内容指纹（否则同 size + 同 mtime 只看 surface）');
+  const before = await fs.stat(metaPath);
+
+  // 间隙里外部等长改写，并把 mtime 还原成同一刻度
+  await fs.writeFile(metaPath, t2, 'utf8');
+  await fs.utimes(metaPath, stampDate, stampDate);
+  const after = await fs.stat(metaPath);
+  assert.equal(after.size, before.size, '用例前提：字节数不变');
+  assert.equal(after.mtimeMs, before.mtimeMs, '用例前提：mtime 同一刻度（旧口径完全看不出来）');
+
+  // ① 单条 CRUD / 保存链口径（不轮换 .bak）
+  await assert.rejects(
+    () => storage.writeBookMeta(bookPath, { ...snap, title: '墨迹' }, { expectedStamp: stamp }),
+    (err) => err.code === 'META_CHANGED',
+    '同尺寸同 mtime 的外部改写也必须拒绝回写'
+  );
+  assert.equal(await readRaw(metaPath), t2, '外部那一版逐字节保留（没有被静默覆盖）');
+
+  // ② 轮换 .bak 的保存分支同样要比指纹
+  await assert.rejects(
+    () => storage.writeBookMeta(bookPath, { ...snap, title: '墨迹' }, { expectedStamp: stamp, rotateBak: true }),
+    (err) => err.code === 'META_CHANGED',
+    '轮换分支也要拦'
+  );
+
+  // ③ 没有外部改写时同一份快照照常写盘（指纹比对不许误拦）
+  const clean = await storage.readBookMeta(bookPath);
+  await storage.writeBookMeta(bookPath, { ...clean, title: '墨迹' }, { expectedStamp: storage.stampOfMeta(clean) });
+  assert.equal((await storage.readBookMeta(bookPath)).title, '墨迹');
+});
+
+// A4-STORAGE-01（第四轮审计·中）：读侧身份指纹用「带 encoding:'utf8' 读出来的字符串」重新编码，
+// 写侧轮换分支用磁盘原始字节 —— 合法 UTF-8 下两份字节相等，非 UTF-8（ANSI/GBK 书目，非法字节落在
+// JSON 字符串里，JSON.parse 仍成功）就永远不等：结构性保存（增删改章，每次必轮换 .bak）永久
+// META_CHANGED，提示「再按一次保存」也永远无效。这里用等长的非法 UTF-8 字节替换书名，钉住
+// 「结构保存照常成功」；size / mtime 不变，排除「本来就会被 size 拦下」的干扰。
+test('A4-STORAGE-01：非 UTF-8 书目（字符串内非法字节）也能通过读时身份写回，不再永久 META_CHANGED', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await makeBook(root);
+  const metaPath = path.join(bookPath, META_FILE);
+  const original = await fs.readFile(metaPath);
+  const titleBytes = Buffer.from('邮戳书', 'utf8');
+  const at = original.indexOf(titleBytes);
+  assert.ok(at > 0, '前置：书目里带着书名（按 UTF-8 找到那段字节）');
+  const broken = Buffer.from(original);
+  for (let i = 0; i < titleBytes.length; i += 1) broken[at + i] = 0xff; // 0xFF 不是任何合法 UTF-8 序列的首字节
+  assert.equal(broken.length, original.length, '用例前提：字节数不变（排除 size 变化导致的必然拒绝）');
+  await fs.writeFile(metaPath, broken);
+  const stampDate = new Date(Math.floor((await fs.stat(metaPath)).mtimeMs / 1000) * 1000);
+  await fs.utimes(metaPath, stampDate, stampDate);
+
+  // 读侧照常解析（U+FFFD 替换非法字节；JSON 结构没坏）。
+  const snap = await storage.readBookMeta(bookPath);
+  const stamp = storage.stampOfMeta(snap);
+  assert.ok(stamp && stamp.fingerprint, '读侧身份必须带内容指纹');
+
+  // 结构性保存（建章，必走 .bak 轮换分支）：旧实现下读写两侧指纹口径不同 → 永久 META_CHANGED。
+  const created = await storage.createChapter(bookPath, 1, '第二章');
+  assert.equal(created.chapter.name, '第二章');
+  const after = await storage.readBookMeta(bookPath);
+  assert.equal(after.chapters.length, 2, '非 UTF-8 书目也要能正常建章（不再永久 META_CHANGED）');
+  assert.equal(after.chapters[1].name, '第二章');
+  assert.equal(
+    await storage.exists(path.join(bookPath, created.chapter.file)),
+    true,
+    '章节文件与新书目都要真的落盘'
+  );
+
+  // 回归：同一份非 UTF-8 书目上的普通（不轮换）写盘也不许误拦 —— 读写两侧必须同一口径。
+  const fresh = await storage.readBookMeta(bookPath);
+  await storage.writeBookMeta(bookPath, { ...fresh, title: '外部改过的书名' }, { expectedStamp: storage.stampOfMeta(fresh) });
+  assert.equal((await storage.readBookMeta(bookPath)).title, '外部改过的书名');
+});
+
+// A3-STORAGE-05（第三轮审计·低）：写前核对里「书目被删 / 移走」与「书目被改过」共用 META_CHANGED，
+// 但两者的恢复路径完全不同：被改过 → 重读最新书目即可；被删掉 → 再按一次保存会撞 NO_BOOK（读侧
+// 根本没有书目可读），必须先用书架上的修复入口从 .bak 恢复 / 按目录重建。缺失单独回 META_MISSING，
+// 文案指向修复入口，也不许重建影子书目。
+test('A3-STORAGE-05：书目被外部删掉时回 META_MISSING（独立码 + 指向修复入口的文案）', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await makeBook(root);
+  const meta = await storage.readBookMeta(bookPath);
+  const stamp = storage.stampOfMeta(meta);
+  await fs.rm(path.join(bookPath, META_FILE));
+  const err = await storage
+    .writeBookMeta(bookPath, { ...meta, title: '改名' }, { expectedStamp: stamp })
+    .then(() => null, (e) => e);
+  assert.ok(err, '书目不在时必须拒绝写盘');
+  assert.equal(err.code, 'META_MISSING', '「被删掉」要有独立错误码，不能混进 META_CHANGED');
+  assert.match(err.message, /修复/, '文案要指向书架上的修复入口');
+  assert.match(err.message, /\.bak/, '要点明可以从 .bak 恢复');
+  assert.equal(/再按一次保存/.test(err.message), false, '缺失场景不许再让人「再按一次保存」（第二次会撞 NO_BOOK）');
+  assert.equal(await storage.exists(path.join(bookPath, META_FILE)), false, '拒绝时不许重建影子书目');
+  assert.equal(await storage.exists(bookPath), true, '书文件夹在：拒绝时也不许删它');
+});
+
 // 机器清单（T7 方向）：单条 CRUD 的写盘只许走 writeBookMetaChecked（stampOfMeta → expectedStamp）；
 // 批量 / 整本类继续在自己的长流程里显式传 expectedStamp。新增单条写入口漏用就红。
 test('I2 机器清单：单条 CRUD 一律走 writeBookMetaChecked，批量类显式传 expectedStamp', () => {

@@ -803,9 +803,14 @@ async function buildBookEntry(bookPath, folder, old, options, onProgress) {
     }
   }
   if (missingText) {
-    // 有章节读不了：不给位图，搜索时这本书永远进候选、逐章核对（字数也不补，与旧实现一致）
+    // 有章节读不了：不给位图，搜索时这本书永远进候选、逐章核对（字数也不补，与旧实现一致）。
+    // A3-SEARCH-01（第三轮审计·低）：这条「放弃位图」的结论必须粘住 —— 以前 bloomOmitted 保持
+    // false，而下一趟深度校验的复用门槛只认 bloom / bloomOmitted / bloomDropped 三种，于是每次都
+    // 整本重读到同一坏章，永不收敛（坏章越靠后每次重读越多）。复用语义与 P3「双字太多主动放弃」
+    // 完全一致：都只是「这本书当候选、逐章核对」，只降速不漏报。坏章恢复后由信封变化 / 低频复核
+    // 触发一次重建，不会被永久锁死。
     return {
-      entry: { ...base, bloom: '', bloomBits: 0, bloomCrc: 0, itemCount: 0, bloomOmitted: false },
+      entry: { ...base, bloom: '', bloomBits: 0, bloomCrc: 0, itemCount: 0, bloomOmitted: true },
       rebuilt: true
     };
   }
@@ -892,7 +897,28 @@ function createSearchStore(options = {}) {
   // P4（一轮·低）：搜索的「最近一次胜出」票号。渲染层已有 320ms 防抖 + 查询令牌丢弃旧回执，
   // 但主进程这一侧旧查询的全文扫描仍会把 CPU / 磁盘跑完；同根下每次 search 领一张新票，
   // 在 await / 逐书扫描的边界核票，票过期就提前收工，把资源留给最新查询。
-  let searchTicket = 0;
+  // A4-SEARCH-01（第四轮·中）：票号按**窗口**分开记。以前是一枚全进程共享的票：B 窗口一发起搜索，
+  // A 窗口在途的查询就被判 superseded 回空 results，A 的界面据此显示「正文里没有找到」——
+  // 假阴性且不会自愈。ownerId 由主进程用发送方窗口 id 注入；没传的老调用方共用 ''，与旧行为一致。
+  const searchTickets = new Map();
+  const MAX_SEARCH_OWNERS = 64;
+  const ownerKeyOf = (value) => (value == null ? '' : String(value));
+  function nextSearchTicket(ownerId) {
+    const key = ownerKeyOf(ownerId);
+    const next = (searchTickets.get(key) || 0) + 1;
+    searchTickets.set(key, next);
+    // 窗口 id 数量就是进程里的窗口数（很少），这里仍留一个上限：极端多窗口 / 反复开关窗
+    // 不让这张表只增不减。
+    while (searchTickets.size > MAX_SEARCH_OWNERS) {
+      const oldest = searchTickets.keys().next().value;
+      if (oldest === key) break;
+      searchTickets.delete(oldest);
+    }
+    return next;
+  }
+  function isSearchTicketCurrent(ownerId, ticket) {
+    return ticket === (searchTickets.get(ownerKeyOf(ownerId)) || 0);
+  }
   // P1（审计修复 #9）：当前在途 / 排队校验对应的书架根（归一化后）。搜索靠它判断
   // 「同一个根已经有校验在飞」，避免首建期再排到它后面等一遍完整校验。
   let ensureRoot = '';
@@ -1401,8 +1427,9 @@ function createSearchStore(options = {}) {
 
   async function search(opts = {}) {
     const booksRoot = String(opts.booksRoot == null ? '' : opts.booksRoot);
-    // P4：领票（见 searchTicket 声明处的口径）。
-    const ticket = (searchTicket += 1);
+    // P4 / A4-SEARCH-01：领本窗口的票（见 searchTickets 声明处的口径）。
+    const ownerId = ownerKeyOf(opts.ownerId);
+    const ticket = nextSearchTicket(ownerId);
     const normalized = normalizeQuery(opts.query);
     const requestedLimit = Number(opts.limit);
     const limit = Math.max(
@@ -1420,8 +1447,15 @@ function createSearchStore(options = {}) {
     );
     const qBigrams = queryBigrams(normalized);
 
+    // A4-SEARCH-02（第四轮审计·低）：「展开本章全部」也是一次 search()（带 opts.focus）。任何提前
+    // 返回（词太短 / 建索引中 / 超时 / 书被替换 / 换根 / 被本窗口新查询顶掉）都必须带 focus 形状 +
+    // 一句可执行的 focusError —— 旧实现只回普通空结果，渲染层按「主进程没有返回本章结果」报错，
+    // 把「索引还没建好」说成主进程违约。
+    const wantsFocus = opts.focus !== undefined && opts.focus !== null;
+    const focusProblem = (message) => (wantsFocus ? { focusError: message } : {});
     const makeBase = (indexInfo) => ({
       query: normalized,
+      ...(wantsFocus ? { focus: true } : {}),
       results: [],
       limit,
       candidateBooks: 0,
@@ -1440,7 +1474,8 @@ function createSearchStore(options = {}) {
       const state = await statusResult();
       return {
         ...makeBase({ books: state.books, chapters: state.chapters, building: state.building }),
-        tooShort: true
+        tooShort: true,
+        ...focusProblem('查找词太短：换一个更长的词再展开这一章')
       };
     }
 
@@ -1469,7 +1504,12 @@ function createSearchStore(options = {}) {
         problem: state.problem || '',
         bytes: state.bytes
       };
-      return { ...makeBase(buildingInfo), truncated: true, elapsedMs: 0 };
+      return {
+        ...makeBase(buildingInfo),
+        truncated: true,
+        elapsedMs: 0,
+        ...focusProblem('索引正在建立，建好后会自动重搜；稍等片刻再点展开')
+      };
     }
     const reuseIndex =
       loaded &&
@@ -1539,15 +1579,28 @@ function createSearchStore(options = {}) {
         ...makeBase({ ...indexInfo, books: 0, chapters: 0, problem: state.error }),
         error: state.error,
         truncated: true,
-        elapsedMs: 0
+        elapsedMs: 0,
+        ...focusProblem(`书架目录读不出来（${state.error}），修好后再展开这一章`)
       };
     }
     if (normalizePath(booksRoot) !== index.root) {
-      return { ...makeBase(indexInfo), truncated: true, index: { ...indexInfo, books: 0, chapters: 0 } };
+      return {
+        ...makeBase(indexInfo),
+        truncated: true,
+        index: { ...indexInfo, books: 0, chapters: 0 },
+        ...focusProblem('书架目录已经换了，请重新查找后再展开这一章')
+      };
     }
-    // P4：等 ensure / 签名探测期间又来了更新的搜索 → 这一趟直接收工（旧回执渲染层本来就按令牌丢弃）。
-    if (ticket !== searchTicket) {
-      return { ...makeBase(indexInfo), superseded: true, truncated: true, elapsedMs: 0 };
+    // P4：等 ensure / 签名探测期间**本窗口**又来了更新的搜索 → 这一趟直接收工（旧回执渲染层按令牌丢弃）。
+    // A4-SEARCH-01：别的窗口的新搜索不再让这一趟作废。
+    if (!isSearchTicketCurrent(ownerId, ticket)) {
+      return {
+        ...makeBase(indexInfo),
+        superseded: true,
+        truncated: true,
+        elapsedMs: 0,
+        ...focusProblem('这次查询已被更新的查询替代，请重试')
+      };
     }
 
     const startedAt = Date.now();
@@ -1709,7 +1762,7 @@ function createSearchStore(options = {}) {
 
     for (const book of scanTarget) {
       if (results.length >= limit) break;
-      if (ticket !== searchTicket) {
+      if (!isSearchTicketCurrent(ownerId, ticket)) {
         supersededSearch = true;
         break;
       }
@@ -1743,7 +1796,7 @@ function createSearchStore(options = {}) {
           }
         });
         // P4：这批读盘完成时票已过期 → 不再扫描 / 拼结果（读盘本身无法中途取消，能省的是后半程）。
-        if (ticket !== searchTicket) {
+        if (!isSearchTicketCurrent(ownerId, ticket)) {
           supersededSearch = true;
           stopBook = true;
           break;

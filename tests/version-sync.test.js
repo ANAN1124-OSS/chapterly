@@ -287,6 +287,29 @@ test('A2-GATE-02：计数锚默认读门禁实测记录（unit/e2e），不一�
   assert.deepEqual(countProblems({ recordedCounts: null }), []);
 });
 
+// A3-GATE-01 / NF-01（2026-11-30 第三轮审计）：上面那条用例把 recordedCounts 直接按
+// unitCount / e2eCount 喂进去，绕开了「脚本默认读回的形状」—— gate-counts.readAll() 当时返回
+// { unit, e2e }，而 checkDocs 按 Object.keys(COUNT_LABELS)（unitCount / e2eCount）取键，恒为
+// undefined，于是真实记录从未参与核对（文档 3727、实测 3741，--check 仍绿）。
+// 这里只钉契约：readAll() 的键必须就是 checkDocs 消费的键，且按该形状喂进去必须真的报红。
+test('A3-GATE-01 / NF-01：门禁实测记录的键名必须被 --check 真正消费', () => {
+  const gateCounts = require('../scripts/gate-counts.js');
+  const recorded = gateCounts.readAll();
+  assert.deepEqual(
+    Object.keys(recorded).sort(),
+    Object.keys(versionSync.COUNT_LABELS).sort(),
+    'gate-counts.readAll() 的键必须与 version-sync 的计数键一致（否则实测记录恒被忽略）'
+  );
+  // 用读回记录的形状（值换成必然不一致的数）驱动 checkDocs：必须真报红。
+  const probe = {};
+  for (const key of Object.keys(recorded)) probe[key] = 9999;
+  const problems = versionSync
+    .checkDocs({ readme: readmeSample(), checklist: checklistSample(), indexHtml: '', version: '1.7.2', recordedCounts: probe })
+    .join('\n');
+  assert.match(problems, /单测计数.*9999/, '按 readAll() 形状喂入的实测单测数必须参与核对');
+  assert.match(problems, /E2E 计数.*9999/, '按 readAll() 形状喂入的实测 E2E 数必须参与核对');
+});
+
 test('A2-GATE-02：门禁命令把实测计数落盘（npm test / e2e / lint-gate 扫描面 >= 500）', () => {
   assert.match(PKG.scripts.test, /scripts\/run-tests\.js/, 'npm test 要经 run-tests.js 记录实测单测数');
   assert.match(PKG.scripts.test, /tests\/\*\*/, 'npm test 仍只扫 tests/ 目录');
@@ -300,6 +323,137 @@ test('A2-GATE-02：门禁命令把实测计数落盘（npm test / e2e / lint-gat
   const { parseUnitCount } = require('../scripts/run-tests.js');
   assert.equal(parseUnitCount('ok 1\r\nℹ tests 3689\r\nℹ pass 3689\r\n'), 3689);
   assert.equal(parseUnitCount('没有摘要'), null);
+});
+
+// A3-GATE-02（2026-11-30 第三轮审计）：计数记录以前只写 {kind,value,at}、read() 丢弃 at，任何
+// pattern 的 run-tests 都无条件覆盖 unit 锚 —— 部分运行 / 切分支后的陈旧记录都会被当成「本次全量
+// 实测」。现在记录带 {full, at, commit}：部分运行不覆盖全量锚；--check 拒绝非全量记录、陈旧
+//（>24h）记录只告警不比对、HEAD 不同明确告警。
+test('A3-GATE-02：部分运行不覆盖全量计数锚；--check 拒绝非全量、陈旧记录不比对、HEAD 不同告警', () => {
+  const gateCounts = require('../scripts/gate-counts.js');
+  const probeKind = `unit-probe-${process.pid}`;
+  try {
+    assert.equal(gateCounts.record(probeKind, 100, { full: true, commit: 'commit-a', at: '2026-11-30T10:00:00.000Z' }), 100);
+    // 部分运行（只跑了几个测试文件）不能覆盖全量锚
+    gateCounts.record(probeKind, 7, { full: false, commit: 'commit-a' });
+    assert.equal(gateCounts.read(probeKind), 100, '部分运行的计数不得覆盖全量锚');
+    const entry = gateCounts.readEntry(probeKind);
+    assert.equal(entry.full, true, '全量记录要带 full 标记');
+    assert.equal(entry.commit, 'commit-a', '记录要带 commit provenance');
+    assert.equal(entry.at, '2026-11-30T10:00:00.000Z', '记录要带时间');
+    // 部分记录单独留痕（诊断用），不会被当成实测
+    const partial = gateCounts.readEntry(`${probeKind}-partial`);
+    assert.equal(partial && partial.value, 7, '部分运行要留下诊断记录');
+    assert.equal(gateCounts.read(`${probeKind}-partial`), null, '部分记录不得被读成计数锚');
+  } finally {
+    for (const kind of [probeKind, `${probeKind}-partial`]) {
+      try {
+        fs.unlinkSync(gateCounts.fileFor(kind));
+      } catch {
+        /* 已不存在 */
+      }
+    }
+  }
+
+  const base = { readme: readmeSample(), checklist: checklistSample(), indexHtml: '', version: '1.7.2' };
+  const now = new Date().toISOString();
+  const countProblems = (options) =>
+    versionSync.checkDocs({ ...base, ...options }).filter((problem) => /计数/.test(problem));
+  // 部分运行的记录：明确拒绝，不能拿来比对文档
+  assert.match(
+    countProblems({ recordedEntries: { unitCount: { value: 2235, full: false, at: now }, e2eCount: null } }).join('\n'),
+    /没有「全量运行」标记/,
+    '部分运行的计数记录必须被拒绝'
+  );
+  // 陈旧（>24h）记录：不拿它比对，但要有明确告警
+  const staleWarnings = [];
+  assert.deepEqual(
+    countProblems({
+      recordedEntries: {
+        unitCount: { value: 9999, full: true, at: new Date(Date.now() - 25 * 3600 * 1000).toISOString() },
+        e2eCount: null
+      },
+      warnings: staleWarnings
+    }),
+    [],
+    '超过 24 小时的记录不得被当成本次实测（切分支 / 隔天后旧数字会误红或误绿）'
+  );
+  assert.match(staleWarnings.join('\n'), /超过 24 小时/, '陈旧记录必须有明确告警');
+  // HEAD 不同：告警，但同一份文档计数仍按记录比对（这里文档 2235 = 记录 2235 → 无计数问题）
+  const headWarnings = [];
+  assert.deepEqual(
+    countProblems({
+      recordedEntries: { unitCount: { value: 2235, full: true, at: now, commit: 'deadbeef' }, e2eCount: null },
+      headCommit: 'cafebabe',
+      warnings: headWarnings
+    }),
+    []
+  );
+  assert.match(headWarnings.join('\n'), /HEAD/, '记录来自别的 commit 时要告警');
+  // 全量 + 新鲜：照旧参与比对（9999 ≠ 2235 必须红）
+  assert.match(
+    countProblems({ recordedEntries: { unitCount: { value: 9999, full: true, at: now }, e2eCount: null } }).join('\n'),
+    /2235.*9999/,
+    '全量新鲜记录必须照旧参与比对'
+  );
+  // run-tests 只把默认全量 glob 记为 full
+  const { isFullRun } = require('../scripts/run-tests.js');
+  assert.equal(isFullRun([]), true);
+  assert.equal(isFullRun(['tests/**/*.test.js']), true);
+  assert.equal(isFullRun(['tests/version-sync.test.js']), false, '只跑部分文件时不能标全量');
+});
+
+// A3-GATE-04（2026-11-30 第三轮审计）：版本锚点族只校验文件互相对得上，从不看 git tag ——
+// 发布时打了 v2.2.4 而 package.json 仍 2.2.3（或忘打 tag）也全绿。现在发版前跑
+// `npm run release:verify`（version-sync --check-tag）：HEAD 必须正好有一个 exact tag，
+// 且 tag 去掉 v 前缀后等于 package.json version；不一致 / 没有 tag 都红。
+test('A3-GATE-04：release:verify 校验 git tag 与 package.json 版本一致（不一致 / 没 tag 都红）', () => {
+  // 纯判定：一致绿、不一致红、没 tag 红
+  assert.deepEqual(versionSync.checkReleaseTag({ version: '1.7.2', tag: 'v1.7.2' }), []);
+  assert.match(
+    versionSync.checkReleaseTag({ version: '1.7.2', tag: 'v1.7.1' }).join('\n'),
+    /tag 是 v1\.7\.1.*package\.json 是 1\.7\.2/
+  );
+  assert.match(
+    versionSync.checkReleaseTag({ version: '1.7.2', tag: null }).join('\n'),
+    /没有 exact git tag/
+  );
+  // 真 git 仓库：打 tag 后 gitExactTag 认得出，HEAD 前进后不再 exact
+  const tmp = tmpCleanup.mkTmpSync('cw-release-tag-');
+  try {
+    const git = (...args) =>
+      spawnSync('git', args, { cwd: tmp, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    assert.equal(git('init', '-q').status, 0, '测试需要 git（发版门禁本身就是 git tag 校验）');
+    fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({ version: '1.7.2' }), 'utf8');
+    git('add', 'package.json');
+    const commit = git(
+      '-c',
+      'user.email=test@example.com',
+      '-c',
+      'user.name=test',
+      'commit',
+      '-q',
+      '-m',
+      'release'
+    );
+    assert.equal(commit.status, 0, `临时仓库提交失败：${commit.stderr}`);
+    assert.equal(versionSync.gitExactTag(tmp), null, '还没打 tag 时必须回 null');
+    git('tag', 'v1.7.2');
+    assert.equal(versionSync.gitExactTag(tmp), 'v1.7.2', 'HEAD 正好在 tag 上时要认出 v1.7.2');
+    assert.deepEqual(
+      versionSync.checkReleaseTag({ version: '1.7.2', tag: versionSync.gitExactTag(tmp) }),
+      [],
+      'tag 与 package.json 一致时必须绿'
+    );
+    fs.writeFileSync(path.join(tmp, 'next.txt'), 'x', 'utf8');
+    git('add', 'next.txt');
+    git('-c', 'user.email=test@example.com', '-c', 'user.name=test', 'commit', '-q', '-m', 'next');
+    assert.equal(versionSync.gitExactTag(tmp), null, 'HEAD 离开 tag 后不再 exact');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+  // 发版门禁已登记成命令
+  assert.equal(PKG.scripts['release:verify'], 'node scripts/version-sync.js --check --check-tag');
 });
 
 // V221-DOC-03（2026-11-26 复核）：README 平台行的「· 当前 vX.Y.Z」是第四条版本锚点 —— 旧 --check
@@ -363,4 +517,53 @@ test('DOC-01：README 只允许一处 E2E 总数表述，第二个句式出现�
   assert.match(problems.join('\n'), /只允许一处 E2E 总数表述/, '--check 同样要报出来');
   // 干净样例（只有唯一锚点句式）不误报
   assert.doesNotThrow(() => versionSync.syncReadme(readmeSample(), { unitCount: 2500, e2eCount: 1881 }));
+});
+
+// A4-GATE-03（第四轮审计·低）：--check 以前对「没有实测记录」静默跳过 —— 计数核对可以在 CI
+// 全绿的前提下彻底失效。--require-counts 要求本次必须核对过：missing / 过期都算问题。
+test('A4-GATE-03：--require-counts 下记录缺失 / 过期即红（unit / e2e / all 三种粒度）', () => {
+  const sample = { readme: readmeSample(), checklist: checklistSample(), indexHtml: '', version: '1.7.2' };
+  const countProblems = (options) =>
+    versionSync.checkDocs({ ...sample, ...options }).filter((problem) => /计数/.test(problem));
+
+  // 没有记录文件：默认放行（CI 没跑过本地门禁），--require-counts unit 必须报红
+  assert.deepEqual(countProblems({ recordedCounts: null }), [], '未开启强校验时保持原行为');
+  assert.match(
+    countProblems({ recordedCounts: null, requireCounts: 'unit' }).join('\n'),
+    /单测计数没有本次实测记录/,
+    'requireCounts=unit 时缺单测记录必须报红'
+  );
+  assert.match(
+    countProblems({ recordedCounts: { unitCount: 2235 }, requireCounts: 'all' }).join('\n'),
+    /E2E 计数没有本次实测记录/,
+    'requireCounts=all 时缺 E2E 记录也必须报红'
+  );
+  assert.deepEqual(
+    countProblems({ recordedCounts: { unitCount: 2235, e2eCount: 1828 }, requireCounts: 'all' }),
+    [],
+    '两份记录都在且一致时不报'
+  );
+  // 过期记录（>24h）在强校验下也是问题，不能再只 warning
+  const old = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+  assert.match(
+    countProblems({
+      recordedEntries: {
+        unitCount: { value: 2235, at: old, full: true },
+        e2eCount: { value: 1828, at: old, full: true }
+      },
+      requireCounts: 'all'
+    }).join('\n'),
+    /超过 24 小时/,
+    '过期记录不能充当本次证据'
+  );
+  assert.deepEqual(
+    countProblems({
+      recordedEntries: {
+        unitCount: { value: 2235, at: old, full: true },
+        e2eCount: { value: 1828, at: old, full: true }
+      }
+    }),
+    [],
+    '未开启强校验时过期记录仍只 warning（不改变默认口径）'
+  );
 });

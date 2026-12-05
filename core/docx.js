@@ -103,29 +103,31 @@ function stylesDocument() {
     '  </w:style>',
     '  <w:style w:type="paragraph" w:styleId="Title">',
     '    <w:name w:val="Title"/><w:basedOn w:val="Normal"/><w:next w:val="Subtitle"/><w:qFormat/>',
-    '    <w:pPr><w:jc w:val="center"/><w:spacing w:before="1440" w:after="240" w:line="' +
+    // A4U-01（待确认→确认）：pPr 子元素必须按 ECMA-376 CT_PPr 的 sequence（keepNext → spacing → ind → jc）
+    // 排列，Word 对乱序容忍度低，严格校验的实现（POI / python-docx / 部分移动端）会报 schema 错。
+    '    <w:pPr><w:spacing w:before="1440" w:after="240" w:line="' +
       WORD_LINE_SPACING +
-      '" w:lineRule="auto"/></w:pPr>',
+      '" w:lineRule="auto"/><w:jc w:val="center"/></w:pPr>',
     `    <w:rPr><w:rFonts w:eastAsia="${WORD_HEADING_FONT}"/><w:b/><w:bCs/><w:sz w:val="44"/><w:szCs w:val="44"/></w:rPr>`,
     '  </w:style>',
     '  <w:style w:type="paragraph" w:styleId="Subtitle">',
     '    <w:name w:val="Subtitle"/><w:basedOn w:val="Normal"/><w:next w:val="Normal"/><w:qFormat/>',
-    '    <w:pPr><w:jc w:val="center"/><w:spacing w:after="120"/></w:pPr>',
+    '    <w:pPr><w:spacing w:after="120"/><w:jc w:val="center"/></w:pPr>',
     `    <w:rPr><w:color w:val="595959"/><w:sz w:val="22"/><w:szCs w:val="22"/></w:rPr>`,
     '  </w:style>',
     '  <w:style w:type="paragraph" w:styleId="Heading1">',
     '    <w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:next w:val="Heading2"/><w:qFormat/>',
-    '    <w:pPr><w:keepNext/><w:jc w:val="center"/><w:spacing w:before="480" w:after="360"/></w:pPr>',
+    '    <w:pPr><w:keepNext/><w:spacing w:before="480" w:after="360"/><w:jc w:val="center"/></w:pPr>',
     `    <w:rPr><w:rFonts w:eastAsia="${WORD_HEADING_FONT}"/><w:b/><w:bCs/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr>`,
     '  </w:style>',
     '  <w:style w:type="paragraph" w:styleId="Heading2">',
     '    <w:name w:val="heading 2"/><w:basedOn w:val="Normal"/><w:next w:val="BodyText"/><w:qFormat/>',
-    '    <w:pPr><w:keepNext/><w:jc w:val="center"/><w:spacing w:before="360" w:after="240"/></w:pPr>',
+    '    <w:pPr><w:keepNext/><w:spacing w:before="360" w:after="240"/><w:jc w:val="center"/></w:pPr>',
     `    <w:rPr><w:rFonts w:eastAsia="${WORD_HEADING_FONT}"/><w:b/><w:bCs/><w:sz w:val="28"/><w:szCs w:val="28"/></w:rPr>`,
     '  </w:style>',
     '  <w:style w:type="paragraph" w:styleId="BodyText">',
     '    <w:name w:val="Body Text"/><w:basedOn w:val="Normal"/><w:qFormat/>',
-    `    <w:pPr><w:ind w:firstLineChars="200" w:firstLine="480"/><w:jc w:val="both"/>${spacing}</w:pPr>`,
+    `    <w:pPr>${spacing}<w:ind w:firstLineChars="200" w:firstLine="480"/><w:jc w:val="both"/></w:pPr>`,
     '  </w:style>',
     '</w:styles>',
     ''

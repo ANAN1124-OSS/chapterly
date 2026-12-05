@@ -288,22 +288,27 @@ test('静态闸门：新增的添加 / 移除频道在 main 与 preload 一一�
   }
   assert.match(preloadSource, /addProofreadWordlist:/, 'preload 要有 addProofreadWordlist');
   assert.match(preloadSource, /removeProofreadWordlist:/, 'preload 要有 removeProofreadWordlist');
-  const addBody = sliceFrom(proofreadIpcSource, "  handle('proofread:wordlists-add', async () => {");
+  const addBody = sliceFrom(proofreadIpcSource, "  handle('proofread:wordlists-add', async (expectedCount) => {");
   assert.match(addBody, /showOpenDialog\(/, '添加走系统对话框（渲染层不能自己给路径）');
   assert.match(addBody, /canceled: true/, '取消要回 { canceled: true }');
-  assert.match(addBody, /proofreadWordlists/, '要操作多份字段');
-  assert.match(addBody, /getConfigStore\(\)\.set\(/, '要落盘');
+  assert.match(addBody, /addProofreadWordlist\(/, '要操作多份字段（队列内读-改-写）');
+  assert.match(addBody, /getConfigStore\(\)\.addProofreadWordlist\(/, '落盘走配置仓库的队列内方法（A3-IPC-01）');
   const removeBody = sliceFrom(proofreadIpcSource, "  handle('proofread:wordlists-remove', async (index, expectedCount) => {");
-  assert.match(removeBody, /Number\.isInteger\(/, 'index 必须是整数');
-  assert.match(removeBody, /splice\(/, '合法索引才能移除');
-  assert.match(removeBody, /getConfigStore\(\)\.set\(/, '要落盘');
+  // A4-IPC-02：判定与 splice 下沉到 config 仓库的写队列（removeProofreadWordlist），IPC 只做文案映射。
+  assert.match(removeBody, /getConfigStore\(\)\.removeProofreadWordlist\(/, '移除要走配置仓库的队列内方法');
+  assert.match(removeBody, /softFailure\(/, '失败回包仍走软错误包络');
+  const configSource = readSource('core/config.js');
+  const removeStoreBody = sliceFrom(configSource, '  async function removeProofreadWordlist(index, options = {}) {');
+  assert.match(removeStoreBody, /typeof index === 'number' && Number\.isInteger\(index\)/, 'index 判型在队列内');
+  assert.match(removeStoreBody, /splice\(/, '合法索引才能移除');
+  assert.match(removeStoreBody, /expected !== current\.length/, '点击时份数也在队列内比对');
   // 旧单选频道行为保留：仍走单份公开信息
   const pickBody = sliceFrom(proofreadIpcSource, "  handle('proofread:pick-words', async () => {");
   assert.match(pickBody, /proofreadWordsPath/, 'pick-words 仍写单份旧字段');
   assert.match(pickBody, /publicGlossaryInfo\(/, 'pick-words 仍回单份公开信息');
 });
 
-const ADD_ANCHOR = "  handle('proofread:wordlists-add', async () => {";
+const ADD_ANCHOR = "  handle('proofread:wordlists-add', async (expectedCount) => {";
 
 // 把 add 处理器装进假作用域：dialog / 配置 / 词表信息都是替身，fs 与 path 用真的。
 // 返回 { handler, calls }；calls 记录 stat / info 的调用顺序——就是 V53 要钉的「先校验、后读词表」。
@@ -328,7 +333,19 @@ function loadAddWordlistHandler({ picked, config, info }) {
     async () => ({ canceled: false, filePaths: [picked] }),
     async () => config,
     // WP-34：配置仓库句柄改成 getter 注入（configStore 在 getConfig 里懒建，快照会过期）
-    () => ({ set: async (patch) => ({ ...config, ...patch }) }),
+    () => ({
+      // A3-IPC-01：添加的读-改-写在配置写队列内（这里用同口径的假实现：按当前配置判重 / 判上限）
+      addProofreadWordlist: async (filePath) => {
+        const current = Array.isArray(config.proofreadWordlists) ? config.proofreadWordlists : [];
+        const key = pathUtils.pathKey(filePath);
+        if (current.some((item) => pathUtils.pathKey(item) === key)) {
+          return { ok: false, code: 'WORDLIST_DUPLICATE', list: current };
+        }
+        if (current.length >= 8) return { ok: false, code: 'WORDLIST_LIMIT', list: current };
+        const next = { ...config, proofreadWordlists: [...current, filePath] };
+        return { ok: true, config: next, list: next.proofreadWordlists };
+      }
+    }),
     () => {},
     async () => {
       calls.push('info');
@@ -395,6 +412,22 @@ const REMOVE_ANCHOR = "  handle('proofread:wordlists-remove', async (index, expe
 // 把 remove 处理器装进假作用域：配置读写与公开信息都是替身，断言的是「改没改配置」。
 function loadRemoveWordlistHandler({ config, info }) {
   const writes = [];
+  // A4-IPC-02：IPC 改为委托配置仓库的队列内方法 —— 假 store 按同一份契约实现
+  // （判型 / 越界 / 点击时份数 / splice），真正的并发语义由 config-store.test.js 用真实仓库覆盖。
+  const store = {
+    async removeProofreadWordlist(index, options = {}) {
+      const current = Array.isArray(config.proofreadWordlists) ? config.proofreadWordlists.slice() : [];
+      const at = typeof index === 'number' && Number.isInteger(index) ? index : -1;
+      const expected = options && options.expectedCount;
+      if (Number.isInteger(expected) && expected >= 0 && expected !== current.length) {
+        return { ok: false, code: 'WORDLIST_CHANGED', list: current.slice() };
+      }
+      if (at < 0 || at >= current.length) return { ok: false, code: 'WORDLIST_NOT_FOUND', list: current.slice() };
+      current.splice(at, 1);
+      writes.push({ proofreadWordlists: current });
+      return { ok: true, config: { ...config, proofreadWordlists: current }, list: current.slice() };
+    }
+  };
   const arrow = extractAsyncArrow(proofreadIpcSource, REMOVE_ANCHOR);
   const handler = new Function(
     'getConfig',
@@ -406,7 +439,7 @@ function loadRemoveWordlistHandler({ config, info }) {
     `return (${arrow});`
   )(
     async () => config,
-    () => ({ set: async (patch) => { writes.push(patch); return { ...config, ...patch }; } }),
+    () => store,
     () => {},
     async () => (info ? info() : { lists: [], total: 0 }),
     softFailure

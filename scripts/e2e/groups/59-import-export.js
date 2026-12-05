@@ -187,15 +187,23 @@ module.exports = async function group59ImportExport(t) {
     )
   );
   const c3ImportFailed = (c3Import && c3Import.ok === true && c3Import.data.failed) || [];
+  const c3ImportSkipped = (c3Import && c3Import.ok === true && c3Import.data.skipped) || [];
   const c3ImportImported = (c3Import && c3Import.ok === true && c3Import.data.imported) || [];
   check(
-    '导入边界：收藏夹里好书照常导入，超大 / 二进制文件分别被拒（不中断整批）',
+    '导入边界：收藏夹里好书照常导入，超大文件按「跳过」/ 二进制文件按「失败」分别记录（不中断整批）',
+    // A4-IMPORT-02：FILE_TOO_LARGE 在唯一分类表里是 skipped（旧断言把它当 failed，与新契约相反）；
+    // NOT_TEXT 不在分类表里，仍是 failed。两者都要如实带文件名与非本机路径文案。
     c3ImportImported.length === 1 &&
       c3ImportImported[0].title === '正常书' &&
-      c3ImportFailed.length === 2 &&
-      c3ImportFailed.some((item) => /128 MB/.test(item.message) && /超大书/.test(item.message)) &&
-      c3ImportFailed.some((item) => /不是纯文本/.test(item.message) && /二进制书/.test(item.message)),
-    { imported: c3ImportImported.map((item) => item.title), failed: c3ImportFailed.map((item) => item.message) }
+      c3ImportFailed.length === 1 &&
+      c3ImportFailed.some((item) => /不是纯文本/.test(item.message) && /二进制书/.test(item.message)) &&
+      c3ImportSkipped.length === 1 &&
+      c3ImportSkipped.some((item) => /128 MB/.test(item.reason) && /超大书/.test(item.reason) && item.tooLarge === true),
+    {
+      imported: c3ImportImported.map((item) => item.title),
+      failed: c3ImportFailed.map((item) => item.message),
+      skipped: c3ImportSkipped.map((item) => item.reason)
+    }
   );
   const rootEntriesAfterImport = await fs.readdir(booksRoot);
   check(

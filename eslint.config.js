@@ -238,7 +238,8 @@ module.exports = [
     ignores: ['node_modules/**', 'dist/**', 'out/**', 'release/**', 'coverage/**', 'build/**', 'shots/**'],
   },
   {
-    files: ['main.js', 'preload.js', 'core/**/*.js', 'ipc/**/*.js', 'scripts/**/*.js', 'tests/**/*.js'],
+    // A4-GATE-02：根目录的 eslint.config.js 自己也要被这套规则覆盖（以前不在清单里，静默跳过）。
+    files: ['main.js', 'preload.js', 'eslint.config.js', 'core/**/*.js', 'ipc/**/*.js', 'scripts/**/*.js', 'tests/**/*.js'],
     languageOptions: { ecmaVersion: 'latest', sourceType: 'commonjs', globals: NODE_GLOBALS },
     rules: RULES,
   },

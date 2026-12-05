@@ -496,7 +496,13 @@ test('静态闸门：删章入口先过 assertChapterFile，回滚只用校验�
   const moveBody = functionBody(STORAGE_SOURCE, 'async function moveToTrash(', '');
   const moveAssertAt = moveBody.indexOf('assertChapterFile(');
   assert.ok(moveAssertAt >= 0, 'moveToTrash 自己也要挡（撤销删空补章同走这里）');
-  assert.ok(moveAssertAt < moveBody.indexOf('ensureDir('), '校验先于建 _trash 目录：被拒时零副作用');
+  // A3-STORAGE-02（第三轮审计·低）：建 _trash 不许再用裸 ensureDir —— 递归 mkdir 会把已被外部移走
+  // 的书文件夹整条重建（书库根留下只含 _trash 的同名影子目录），随后 rename ENOENT 被当成
+  // 「章节文件不见了」。改走 ensureBookTrashDir（书不在 → BOOK_MISSING），顺序仍是校验在前。
+  const trashAt = moveBody.indexOf('ensureBookTrashDir(bookPath, trashDir)');
+  assert.ok(trashAt >= 0, 'moveToTrash 建 _trash 必须走 ensureBookTrashDir（书不在时零副作用）');
+  assert.ok(moveAssertAt < trashAt, '校验先于建 _trash 目录：被拒时零副作用');
+  assert.equal(moveBody.includes('ensureDir(trashDir)'), false, '不许退回裸 ensureDir（会重建被移走的书）');
 });
 
 // WP-20（审计 C19）：还原到替换前的可还原集合必须由 assertChapterFile 决定 ——
@@ -542,7 +548,11 @@ test('静态闸门：三个批次操作的中途失败都要带「改了几章 +
 });
 
 test('静态闸门：渲染层删「当前章」前必须先问未保存的修改', () => {
-  const body = functionBody(CHAPTER_OPS_SOURCE, 'async function deleteChapterAt(', '  ');
+  // A4-SHELF-02：deleteChapterAt 拆成「在途闸包装 + deleteChapterAtInner 实现」——未保存拦截 /
+  // 撤销登记仍在实现体里，闸门跟着读新落点，并额外要求包装层拦重复触发。
+  const wrapper = functionBody(CHAPTER_OPS_SOURCE, 'async function deleteChapterAt(', '  ');
+  assert.match(wrapper, /if \(deleteInFlight\) return false;/, '删除入口要有一次性在途闸');
+  const body = functionBody(CHAPTER_OPS_SOURCE, 'async function deleteChapterAtInner(', '  ');
   // H1（三审）：删当前章的未保存拦截统一走 guardUnsavedForTransition（内部就是 askUnsaved +
   // saveCurrent，且保存回执后复核 dirty）。这里认「过渡前保存原语」这一层，不再钉具体函数名。
   const askAt = body.search(/guardUnsavedForTransition\(|askUnsaved\(/);

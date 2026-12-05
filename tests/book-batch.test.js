@@ -105,6 +105,61 @@ test('全书替换：跨批全量替换、备份是替换前原文、字数缓�
   assert.equal(backupFiles.length, HIT_INDEXES.length, '没改动的章不进备份');
 });
 
+// A3-REPLACE-02（低）：整本替换逐章读 + 备份 + 写盘，千章书要几十秒到几分钟，以前连进度回调都没有
+//（book:format 有，替换没有）。与 formatBook 同口径补第三参 onProgress：写入阶段按书目顺序逐章上报，
+// done 从 1 连续走到 total（没命中的章也算处理过，进度条不会停在半路）；回调抛错不影响替换本体。
+test('A3-REPLACE-02：整本替换逐章上报进度，done 从 1 连续走到 total（回调抛错不影响替换）', async () => {
+  const hits = new Set(HIT_INDEXES);
+  const { bookPath, meta } = await makeBook((index) => (hits.has(index) ? hitText(index) : missText()));
+  const seen = [];
+  const res = await storage.replaceInBook(bookPath, { query: '阿明', replacement: '小明' }, (progress) => {
+    seen.push(progress);
+    if (progress.done === 2) throw new Error('进度回调故意抛错');
+  });
+  assert.equal(seen.length, meta.chapters.length, '每章一次进度（没命中的章也算处理过）');
+  assert.deepEqual(seen.map((item) => item.done), meta.chapters.map((_, index) => index + 1), 'done 从 1 连续走到 total');
+  assert.ok(seen.every((item) => item.total === meta.chapters.length), 'total 恒定 = 章数');
+  assert.ok(seen.every((item) => typeof item.index === 'number' && typeof item.name === 'string'), '带 index / name');
+  assert.equal(seen[0].index, 0);
+  assert.equal(res.chaptersChanged, HIT_INDEXES.length, '回调抛错不许把替换弄失败');
+  assert.equal(res.occurrences, HIT_INDEXES.length * 2);
+});
+
+// A3-REPLACE-01（第三轮审计·中）：整本替换以前没有输出规模闸 —— 查找词 1–2 字、替换词上千字时，
+// 一章命中几千处就能写出超过单章保存上限（再保存永远 TEXT_TOO_LARGE）甚至超过 30M 读取上限
+// （直接打不开）的章节，回包还报成功。结果超过保存上限的章必须一个字节都不动、如实计数，
+// 其余章节照常替换（不连坐）。
+test('A3-REPLACE-01：整本替换的单章结果超过保存上限时跳过该章（文件不动）并计数', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await storage.createBook(root, '替换放大');
+  await storage.createChapter(bookPath, 1, '第二章');
+  let meta = await storage.readBookMeta(bookPath);
+  // 第一章：5,000 处「甲」（find.js 的 MAX_MATCHES 正好 5000）× 1,200 字替换词 ≈ 600 万字 > 500 万上限
+  await storage.saveChapterText(bookPath, meta.chapters[0].file, '甲'.repeat(5000));
+  await storage.saveChapterText(bookPath, meta.chapters[1].file, '甲甲甲。');
+  meta = await storage.readBookMeta(bookPath);
+  const bigFile = meta.chapters[0].file;
+  const smallFile = meta.chapters[1].file;
+  const before = await storage.loadChapterText(bookPath, bigFile);
+
+  const res = await storage.replaceInBook(bookPath, { query: '甲', replacement: '乙'.repeat(1200) });
+
+  assert.equal(res.skippedReplaceTooLarge, 1, '超限章要如实计数（不许静默跳过）');
+  assert.equal(res.chaptersChanged, 1, '只替换结果没超限的那一章');
+  assert.equal(res.occurrences, 3, '超限章的命中不计入 occurrences（文件没动）');
+  // 超限章一个字节都不动：既不会变成「保存不了」，也不会变成「打不开」
+  const after = await storage.loadChapterText(bookPath, bigFile);
+  assert.equal(after.text, before.text);
+  assert.equal(after.size, before.size);
+  assert.equal(after.text.length, 5000);
+  // 没超限的章照常替换（不被连坐）
+  assert.equal((await storage.loadChapterText(bookPath, smallFile)).text, `${'乙'.repeat(3600)}。`);
+  // 没被改动的章不进替换备份（与既有口径一致）
+  if (res.backupDir) {
+    assert.deepEqual(await fs.readdir(res.backupDir), [smallFile]);
+  }
+});
+
 test('整本整理：预览 / 执行都跨批，进度 1..total，每章结果与直接 formatText 一致', async () => {
   const sourceTexts = Array.from({ length: CHAPTERS }, (_, index) => `  第${index + 1}段  `);
   const { bookPath, meta } = await makeBook((index) => sourceTexts[index]);
@@ -253,9 +308,16 @@ test('静态闸门：整本校对 / 整本导出按 32 章分批读（P2-2）', 
   for (const [name, anchor, source] of targets) {
     const body = sliceFrom(source, anchor);
     assert.doesNotMatch(body, /mapLimit\(meta\.chapters,/, `${name} 不许再一次 mapLimit 整本书`);
-    assert.match(body, /for \(let start = 0; start < .+; start \+= CHAPTER_BATCH_SIZE\) \{/, `${name} 要按批推进`);
-    assert.match(body, /\.slice\(start, start \+ CHAPTER_BATCH_SIZE\)/, `${name} 每批最多 32 章`);
     assert.match(body, /mapLimit\(batch, CHAPTER_READ_CONCURRENCY/, `${name} 批内仍限并发（批间串行）`);
+    if (name === 'walkChapterTexts') {
+      // A4U-05：批大小由「32 章上限 + 单批字数预算」共同决定（大章不会 32 章一批全进内存）。
+      assert.match(body, /start \+= batchLen/, `${name} 要按计算出的批长度推进`);
+      assert.match(body, /picked\.length >= CHAPTER_BATCH_SIZE/, `${name} 仍受 32 章上限约束`);
+      assert.match(body, /budgetUsed \+ size > batchBudget/, `${name} 要按字数预算截断批次`);
+    } else {
+      assert.match(body, /for \(let start = 0; start < .+; start \+= CHAPTER_BATCH_SIZE\) \{/, `${name} 要按批推进`);
+      assert.match(body, /\.slice\(start, start \+ CHAPTER_BATCH_SIZE\)/, `${name} 每批最多 32 章`);
+    }
   }
   // 两个整本检查（校对 / 敏感词）都走 walkChapterTexts，分批只在它里面做一次
   const walkCalls = ipcProofreadSource.match(/walkChapterTexts\(bookPath, meta, safeOverride/g) || [];

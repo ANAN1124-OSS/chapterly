@@ -164,6 +164,7 @@ test('步骤按序齐全：checkout → pnpm 12.11.2（run_install: false）→ 
     'node --check "$f"',
     'git ls-files',
     'npm test',
+    'node scripts/version-sync.js --check',
     'npx eslint .',
     'node scripts/a11y-gate.js --static',
   ];
@@ -174,6 +175,26 @@ test('步骤按序齐全：checkout → pnpm 12.11.2（run_install: false）→ 
     assert.ok(at > last, '步骤顺序不对：' + token + ' 出现在上一段之前');
     last = at;
   }
+});
+
+// A3-GATE-01（中）：计数锚的唯一合并门禁必须自己核对实测计数。npm test 经 run-tests.js 在
+// 子进程结束后才写计数文件，所以 version-sync --check 必须排在「单测」之后、独立成步、失败即红；
+// 不许挂 continue-on-error（那等于退回静默误绿）。CI runner 上没有 e2e 记录，脚本按设计跳过
+// 缺失记录（不能因为 CI 不跑 E2E 判红），核对的是本次刚跑出的 unit 计数。
+test('A3-GATE-01：verify.yml 在单测之后跑 version-sync --check（计数锚接进合并门禁）', () => {
+  const text = readVerify().replace(/\r\n/g, '\n');
+  assert.match(
+    text,
+    // A4-GATE-03：这一步还要带 --require-counts unit（记录缺失 / 过期即红，不许静默跳过）。
+    /\n {6}- name: [^\n]*\n {8}run: node scripts\/version-sync\.js --check --require-counts unit\n/,
+    'verify.yml 必须有独立一步 run: node scripts/version-sync.js --check --require-counts unit'
+  );
+  const commands = commandsOf(text);
+  const testAt = commands.indexOf('npm test');
+  const checkAt = commands.indexOf('node scripts/version-sync.js --check --require-counts unit');
+  assert.ok(testAt >= 0, 'verify.yml 缺 npm test 步骤');
+  assert.ok(checkAt > testAt, '计数核对必须排在 npm test 之后（计数文件在子进程结束后才写）');
+  assert.equal(/continue-on-error/.test(text), false, '计数核对失败必须让 CI 红，不许 continue-on-error');
 });
 
 test('REPO-01：三个工作流都缓存 pnpm store，E2E 两个再按版本缓存 Electron zip', () => {
@@ -446,4 +467,48 @@ test('GATE-04：README / 两个 workflow 的视觉断言计数与 MANIFEST 一�
   }
   // 清单本身就是 wiring-check 的 e2e-visual-assertions 事实源：数量变了上面必须一起改。
   assert.ok(readme.includes('visual-assertions.js'), 'README 要指向跳过面的唯一事实源');
+});
+
+// A3-GATE-05（2026-11-30 第三轮审计）：静态口径不能各写一份 —— verify.yml 的扫描面下限与
+// lint-gate.MIN_SCAN_FILES 必须同源（改一处不改进另一处就红）；e2e-pr 的单档 Node 24 要数
+// setup-node 步骤数（旧断言只看「存在 node-version: 24」，再加一个 22 档仍绿）；README 的
+// version-sync 说明要写清默认核对门禁实测记录 + 发版前的 release:verify。
+test('A3-GATE-05：CI 扫描面下限与 lint-gate 同源、e2e-pr 只有一个 setup-node、README 说明同步', () => {
+  const lintGate = require('../scripts/lint-gate.js');
+  const verify = readVerify().replace(/\r\n/g, '\n');
+  const floor = /if \[ "\$count" -lt (\d+) \]; then/.exec(verify);
+  assert.ok(floor, 'verify.yml 必须有扫描面下限');
+  assert.equal(
+    Number(floor[1]),
+    lintGate.MIN_SCAN_FILES,
+    `CI 下限 ${floor[1]} 必须与 lint-gate.MIN_SCAN_FILES（${lintGate.MIN_SCAN_FILES}）一致`
+  );
+  assert.equal(/MIN_SCAN_FILES=200/.test(verify), false, 'verify.yml 注释里的下限不能停留在 200（已漂移）');
+  assert.match(verify, /MIN_SCAN_FILES/, 'verify.yml 注释要指向 lint-gate 的 MIN_SCAN_FILES 同口径');
+
+  // e2e-pr：单档 = 恰好一个 setup-node，且 node-version 写死 24；多一个 22 档就绕过单档承诺。
+  const pr = readE2ePr();
+  const setupCount = (pr.match(/actions\/setup-node@/g) || []).length;
+  assert.equal(setupCount, 1, `e2e-pr 只能有一个 setup-node（实际 ${setupCount} 个）`);
+  assert.equal((pr.match(/node-version: 24/g) || []).length, 1, 'e2e-pr 只允许一处 node-version: 24');
+  assert.equal(/strategy:/.test(pr), false, 'e2e-pr 不许有 strategy（矩阵会把 PR 预算翻倍）');
+
+  const readme = readSource('README.md');
+  assert.match(readme, /门禁实测记录|计数文件/, 'README 要写明 --check 默认核对门禁实测计数');
+  assert.match(readme, /release:verify/, 'README 要写明发版前的 release:verify（git tag 与版本一致）');
+  assert.equal(
+    /只核对 README 与验收清单互相对得上/.test(readme),
+    false,
+    'README 不能再写「只核对两处文档」的旧口径'
+  );
+});
+
+// A4-GATE-03（第四轮审计·低）：CI 的 --check 必须带「本次必须核对过」的强校验开关。
+test('A4-GATE-03：verify.yml 的计数核对带 --require-counts', () => {
+  const verify = readVerify();
+  assert.match(
+    commandsOf(verify),
+    /version-sync\.js --check --require-counts unit/,
+    'CI 计数核对要要求本次真的核对过单测记录'
+  );
 });

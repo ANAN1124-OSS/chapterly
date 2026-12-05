@@ -387,11 +387,15 @@ test('S1 / T6 接线闸门：读剪贴板要一次性凭证；队列按窗口归
   const clipBody = mainSrc.slice(clipHandleAt, clipHandleAt + 900);
   const checkAt = clipBody.indexOf('checkCaptureGesture(session.id, token)');
   const readAt = clipBody.indexOf('activeClipboard.readText()');
-  const assertTextAt = clipBody.indexOf('assertText(text)');
+  // A4-TEXT-02：长度闸从 assertText（500 万字）换成与其它采集入口同口径的 checkCaptureLimits。
+  const limitAt = Math.max(
+    clipBody.indexOf('checkCaptureLimits(text)'),
+    clipBody.indexOf('assertText(text)')
+  );
   const consumeAt = clipBody.indexOf('consumeCaptureGesture(session.id, token)');
   assert.ok(checkAt > 0, 'capture:clipboard 必须先验本窗口的一次性凭证（注入的渲染层不能再随时读作者剪贴板）');
   assert.ok(checkAt < readAt, '校验在读取剪贴板之前');
-  assert.ok(readAt < assertTextAt && assertTextAt < consumeAt, '读到正文并通过长度校验之后才消费（N-15：失败可重试）');
+  assert.ok(readAt < limitAt && limitAt < consumeAt, '读到正文并通过长度校验之后才消费（N-15：失败可重试）');
   assert.match(
     mainSrc,
     /handle\('capture:flush'[\s\S]{0,600}?issueCaptureGesture\(session\.id\)/,

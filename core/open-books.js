@@ -10,6 +10,9 @@ const path = require('node:path');
 // 路径归一只有一份实现（core/path-utils.js）：书架搜索判「同一本书」用的是同一个口径
 const { normalizePath } = require('./path-utils');
 
+// A4-STORAGE-02：书目「损坏类」错误码 —— 这些要用修复入口处理（不是书被删了，也不是暂时占用）。
+const META_CORRUPT_CODES = ['PARSE_ERROR', 'INVALID_META', 'META_TOO_LARGE', 'META_TOO_MANY_CHAPTERS'];
+
 const CODE = {
   BOOK_OPEN_IN_OTHER_WINDOW: 'BOOK_OPEN_IN_OTHER_WINDOW',
   CROSS_WINDOW_BUSY: 'CROSS_WINDOW_BUSY',
@@ -252,14 +255,29 @@ function verifySaveTarget({
     };
   }
   if (!meta) {
-    const code = metaCode === 'PARSE_ERROR' ? 'PARSE_ERROR' : CODE.BOOK_MISSING;
+    // A4-STORAGE-02（第四轮审计·低）：书目读不出来要按原因分档 —— 只有真的「没有这份书目」（NO_BOOK /
+    // 没给 metaCode）才是 BOOK_MISSING。以前除 PARSE_ERROR 外一律说成「书目已经不在了」，把权限 /
+    // 被占用 / 超限 / 格式坏都误导成被删；作者会拿更旧的 .bak 去覆盖当前书目。
+    const reason = typeof metaCode === 'string' && metaCode ? metaCode : '';
+    const corrupt = META_CORRUPT_CODES.includes(reason);
+    if (corrupt) {
+      return {
+        ok: false,
+        code: reason,
+        message: `书目.json 读不出来（${reason}），已阻止保存。请先用「修复这本书」处理书目（可从 .bak 恢复；按目录重建会丢状态 / 备注 / 卷归属）。`
+      };
+    }
+    if (reason && reason !== 'NO_BOOK') {
+      return {
+        ok: false,
+        code: reason,
+        message: `书目.json 现在读不出来（${reason}），已阻止保存。常见原因是同步盘 / 杀软 / 另一个程序正占用它 —— 关掉占用的程序或等同步盘就绪后重试。`
+      };
+    }
     return {
       ok: false,
-      code,
-      message:
-        code === 'PARSE_ERROR'
-          ? '书目.json 解析失败，已阻止保存。请先用「修复这本书」处理书目。'
-          : `「${bookLabel(bookPath)}」的书目已经不在了（可能已在另一个窗口或应用外删除）。为避免重新生成影子文件，已阻止这次保存。`
+      code: CODE.BOOK_MISSING,
+      message: `「${bookLabel(bookPath)}」的书目已经不在了（可能已在另一个窗口或应用外删除）。为避免重新生成影子文件，已阻止这次保存。`
     };
   }
   const chapters = Array.isArray(meta.chapters) ? meta.chapters : [];

@@ -76,9 +76,19 @@
     return Math.max(0, Math.round(Number(stats.todaySeconds) || 0));
   }
 
-  // 只用于界面显示：已上报的今天秒数 + 还在内存里没上报的整秒
+  // 只用于界面显示：已上报的今天秒数 + 今天还没上报的整秒。
+  // A3U-09：未上报队列按本地日分桶（unsentDays）——「今天已写」只取今天那一桶 + 正在计的这一段；
+  // 昨天 / 更早的失败积压留在原日期的桶里（flush 时按原日期上报），不许显示成今天写的。
+  // 旧状态 / 测试直接注入 unsentMs 而没有日期归属时，按旧口径把差额算进今天。
   function writeTimerTodaySecondsLive() {
-    return writeTimerTodaySeconds() + Math.floor(writeTimerUnsentMs() / 1000);
+    const t = state.writeTimer;
+    const days = t.unsentDays && typeof t.unsentDays === 'object' ? t.unsentDays : {};
+    let attributed = 0;
+    for (const key of Object.keys(days)) attributed += Math.max(0, Number(days[key]) || 0);
+    const todayUnsentMs =
+      Math.max(0, Number(days[localDayKeyOf(Date.now())]) || 0) +
+      Math.max(0, (Number(t.unsentMs) || 0) - attributed);
+    return writeTimerTodaySeconds() + Math.floor((todayUnsentMs + writeTimerSegmentMs()) / 1000);
   }
 
   function writeTimerSegmentMs() {

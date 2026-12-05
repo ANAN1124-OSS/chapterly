@@ -1478,7 +1478,9 @@ test('V221-RENDER-01：单章/分卷动作在途换书 → 旧回包不落地到
   const cases = [
     ['renameChapter', (rt) => rt.ui.renameChapterAt(0, '新名')],
     ['updateChapterMeta', (rt) => rt.ui.updateChapterInfo(0, { status: 'done' })],
-    ['createVolume', (rt) => rt.ui.createVolumeFlow('新卷')]
+    ['createVolume', (rt) => rt.ui.createVolumeFlow('新卷')],
+    // A4-SHELF-01：删章以前在判书身份之前就 applyMetaAndRelocate —— 在途换书时把旧书章节表写进新书
+    ['deleteChapter', (rt) => rt.ui.deleteChapterAt(0)]
   ];
   for (const [channel, run] of cases) {
     const rt = makeHost();
@@ -1495,4 +1497,62 @@ test('V221-RENDER-01：单章/分卷动作在途换书 → 旧回包不落地到
     assert.deepEqual(rt.state.chapters, newChapters, `${channel}：新书章节数组不许被旧回执覆盖`);
     assert.equal(rt.state.meta.updatedAt, 'NEW', `${channel}：新书书目不许被旧回执覆盖`);
   }
+});
+
+// A3-EXPORT-04（2026-11-30 第三轮审计）：复制选中章与复制整本共用 state.copying 一把在途闸 ——
+// 大书复制未完成时连点会并发两趟全书读（主进程内存翻倍、剪贴板后写覆盖先写）。
+test('A3-EXPORT-04：复制选中章在途时连点只发一次 copyBook（与复制整本共用 state.copying 闸）', async () => {
+  const rt = makeHost({ state: { selectedIds: new Set([0, 1]) } });
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let copyCalls = 0;
+  rt.host.api.copyBook = async () => {
+    copyCalls += 1;
+    return gate;
+  };
+  const first = rt.ui.copySelectedChapters();
+  const second = rt.ui.copySelectedChapters();
+  assert.equal(copyCalls, 1, '在途时第二次不许再发 IPC');
+  assert.match(rt.counts.toast.at(-1)[0], /正在复制/, '重复点击要明确提示在途');
+  release({ chapterCount: 2, chars: 10, includedUnsaved: false });
+  await first;
+  await second;
+  assert.equal(rt.state.copying, false, '结束后放行');
+  assert.equal(copyCalls, 1);
+});
+
+
+// A4-SHELF-02（第四轮审计·中）：删章是一次「旧下标 + 旧书身份」的破坏性往返。回包前一拍内连按
+// 两次 Delete 会用同一个旧下标再发一次 IPC —— 第二次删掉的是被第一次删空后顶上来的那一章。
+// 入口加一次性在途闸：在途时直接返回 false（挡掉重复触发，不是失败，不许弹失败提示）。
+test('A4-SHELF-02：删除在途时第二次调用不再发 IPC、不弹失败提示', async () => {
+  const rt = makeHost();
+  rt.state.index = 0;
+  let release = null;
+  let calls = 0;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  rt.host.api.deleteChapter = async () => {
+    calls += 1;
+    await gate;
+    return { ok: true, data: { index: 0, meta: { title: '书', chapters: [{ id: 'c2', name: '第二章' }] }, trashPath: 'C:/x/_trash/t.txt', undoToken: 'tk' } };
+  };
+  const first = rt.ui.deleteChapterAt(0);
+  await new Promise((resolve) => setImmediate(resolve));
+  const secondPromise = rt.ui.deleteChapterAt(0);
+  await new Promise((resolve) => setImmediate(resolve));
+  const callsWhileInFlight = calls;
+  release();
+  const second = await secondPromise;
+  await first;
+  assert.equal(callsWhileInFlight, 1, '在途时不许再发一次 deleteChapter IPC');
+  assert.equal(second, false, '在途时第二次删除直接拒绝');
+  assert.equal(
+    rt.counts.toast.some((item) => /失败/.test(String(item[0]))),
+    false,
+    '在途拦截不是失败，不许弹「删除失败」'
+  );
 });

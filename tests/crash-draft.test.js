@@ -659,6 +659,102 @@ test('P2：旧版本单文件草稿（text 在 JSON 里）仍能读；chars 与�
   assert.equal((await store.readDraft(rewritten.draftId)).draft.text, '新正文😀');
 });
 
+// A3-CRASH-03（第三轮审计·低）：v1 旧文件是在 V221-LIMIT-01 之前按**码点**上限写入的，读侧却改成了
+// 码元上限 —— 「码点 ≤ 上限、码元 > 上限」的跨版本大草稿（含 emoji / 扩展 B 汉字）会永远不可见：
+// scan 当非法跳过（文件还占着草稿位）、readDraft 报「内容不完整」。这里用注入的小上限（10）把同一条
+// 边界压到可测规模：8 个 BMP + 2 个 emoji = 码点 10 / 码元 12；v2 正文（.txt）仍是码元口径。
+test('A3-CRASH-03：v1 旧草稿按码点上限放行（码元超限但码点合规的能列出 / 读回）', async () => {
+  const root = await newRoot();
+  const store = storeAt(root, { maxTextChars: 10 });
+  const atLimit = '字'.repeat(8) + '😀😀'; // 码点 10、码元 12
+  const overLimit = '字'.repeat(9) + '😀😀'; // 码点 11、码元 13
+  const legacyId = 'eeee000000000001';
+  const overId = 'eeee000000000002';
+  const bodyId = 'eeee000000000003';
+  await fsp.mkdir(store.dir, { recursive: true });
+  const writeLegacy = (id, text) =>
+    fsp.writeFile(
+      path.join(store.dir, `draft-${id}.json`),
+      JSON.stringify({ version: 1, draftId: id, bookPath: BOOK, chapterId: `ch_${id.slice(-4)}`, at: '2026-11-17T20:00:00.000Z', text })
+    );
+  await writeLegacy(legacyId, atLimit);
+  await writeLegacy(overId, overLimit);
+
+  const list = await store.listDrafts();
+  assert.deepEqual(
+    list.map((entry) => entry.draftId),
+    [legacyId],
+    '码点合规的 v1 草稿必须列出；真超过码点上限的仍跳过'
+  );
+  const full = await store.readDraft(legacyId);
+  assert.equal(full.ok, true, '读回不许再报「内容不完整」');
+  assert.equal(full.draft.text, atLimit, '原文一个字不差');
+  assert.equal(full.draft.chars, 12, 'chars 仍是显示口径（码元、去空白）');
+  assert.equal((await store.readDraft(overId)).code, 'DRAFT_MISSING', '真超过码点上限的 v1 草稿仍判不可用');
+
+  // v2 正文（独立 .txt）继续按码元上限：同一段 12 码元正文照样读不出来（新写入不许放宽）。
+  await fsp.writeFile(
+    path.join(store.dir, `draft-${bodyId}.json`),
+    JSON.stringify({
+      version: 2,
+      draftId: bodyId,
+      bookPath: BOOK,
+      chapterId: 'ch_body',
+      at: '2026-11-17T20:00:00.000Z',
+      body: `draft-${bodyId}.txt`
+    })
+  );
+  await fsp.writeFile(path.join(store.dir, `draft-${bodyId}.txt`), 'x'.repeat(12));
+  assert.equal((await store.readDraft(bodyId)).code, 'DRAFT_UNREADABLE', 'v2 正文仍按码元上限拒超限');
+});
+
+// A3-CRASH-04（第三轮审计·低）：32MB 元数据闸以前只罩 scan / metaEntries；按 id 的出口
+// （readDraft / markKeep / releaseKeep / draftOwner）仍会 readFile + JSON.parse 整份文件 —— 与
+// info().oversized 声称的「>32MB 不读进内存」不一致，markKeep 还会把整份重写一遍。
+test('A3-CRASH-04：>32MB 元数据在按 id 的出口也不读进内存、不重写', async () => {
+  const root = await newRoot();
+  const reads = [];
+  const io = {
+    mkdir: (...args) => fsp.mkdir(...args),
+    writeFile: (...args) => fsp.writeFile(...args),
+    rename: (...args) => fsp.rename(...args),
+    readdir: (...args) => fsp.readdir(...args),
+    readFile: (file, ...rest) => {
+      reads.push(String(file));
+      return fsp.readFile(file, ...rest);
+    },
+    stat: (...args) => fsp.stat(...args),
+    unlink: (...args) => fsp.unlink(...args)
+  };
+  const store = storeAt(root, { fs: io });
+  const bigId = 'ffff000000000001';
+  await fsp.mkdir(store.dir, { recursive: true });
+  const bigPath = path.join(store.dir, `draft-${bigId}.json`);
+  // 33MB 的坏 JSON：内容不重要，只需要越过 32MB 闸门（真实场景：v1 正文内嵌 JSON 的元数据）。
+  await fsp.writeFile(bigPath, Buffer.alloc(33 * 1024 * 1024, 0x78));
+  reads.length = 0;
+
+  const info = await store.info();
+  assert.equal(info.oversized, 1, 'scan 口径：>32MB 的元数据记 oversized');
+  assert.equal(reads.includes(bigPath), false, 'scan 不读 >32MB 元数据（既有口径）');
+
+  reads.length = 0;
+  const read = await store.readDraft(bigId);
+  assert.equal(read.code, 'DRAFT_UNREADABLE', '按 id 读 >32MB 元数据：直接判读不出来');
+  assert.equal(reads.includes(bigPath), false, 'readDraft 不许把 >32MB 元数据 readFile 进内存');
+
+  reads.length = 0;
+  const kept = await store.markKeep(bigId);
+  assert.equal(kept.code, 'DRAFT_UNREADABLE', 'markKeep 也要走同一道闸');
+  assert.equal(kept.kept, 0);
+  assert.equal(reads.includes(bigPath), false, 'markKeep 不许整份读出再重写');
+
+  reads.length = 0;
+  assert.equal(await store.draftOwner(bigId), null, '归属查询同样不读超限文件');
+  assert.equal(reads.includes(bigPath), false);
+  assert.equal((await fsp.stat(bigPath)).size, 33 * 1024 * 1024, '超限文件一个字节都不动');
+});
+
 // A2-CRASH-01（2026-11-26 审计）：1MB 元数据闸门把 v1「正文内嵌 JSON」大草稿判成非草稿 ——
 // 升级前（≤2.0.0）的大草稿会既列不出来、又在 7 天后被 prune 静默删掉。现在元数据闸门与正文同
 // 一条线（32MB）：v1 大草稿照常列出 / 读回；>32MB 的记 oversized 并在 info() 上报（不读进内存）。
@@ -848,7 +944,9 @@ test('CRASH-04：正文 / 元数据 rename 之间被丢弃，草稿只能整份�
       return fsp.rename(from, to);
     }
   };
-  const storeA = storeAt(rootA, { fs: fsA, pid: 7001, ownerToken: 'token-c4' });
+  // 夹具时钟固定在草稿 at 附近：prune 的 7 天过期判定用 store 自己的 clock()，
+  // 不注入就会随真实日期漂移（2026-12-05 起 2026-11-26 的夹具已被判过期，写完整份草稿被 prune 删掉）。
+  const storeA = storeAt(rootA, { fs: fsA, pid: 7001, ownerToken: 'token-c4', now: () => new Date('2026-11-26T09:05:00.000Z') });
   const writingA = storeA.writeDraft(
     draft({ chapterId: 'ch_c4a', at: '2026-11-26T09:00:00.000Z', text: '作者已经决定丢弃的正文' }),
     { ownerToken: 'token-c4' }
@@ -896,7 +994,8 @@ test('CRASH-04：正文 / 元数据 rename 之间被丢弃，草稿只能整份�
       return fsp.rename(from, to);
     }
   };
-  const storeB = storeAt(rootB, { fs: fsB, pid: 7002, ownerToken: 'token-c4b' });
+  // 同上：固定夹具时钟（否则 7 天过期判定会把刚写好的草稿当过期删掉）。
+  const storeB = storeAt(rootB, { fs: fsB, pid: 7002, ownerToken: 'token-c4b', now: () => new Date('2026-11-26T09:05:00.000Z') });
   const writingB = storeB.writeDraft(
     draft({ chapterId: 'ch_c4b', at: '2026-11-26T09:00:00.000Z', text: '元数据落地前被丢弃的正文' }),
     { ownerToken: 'token-c4b' }
@@ -1055,3 +1154,264 @@ test('#11：v1 旁残留的正文与 writeAtomic 的 .tmp- 临时文件按宽限
   );
 });
 
+// A3-CRASH-01（第三轮审计·高）：作者在恢复提示里选「先留着，下次再恢复」= 明确要求保留这份草稿。
+// CRASH-03 只让 endSession 认 keep，另外两个出口照样能把唯一副本清掉：
+//   ① 同一章继续写作 → 30s 周期草稿 writeDraft 重写元数据（旧实现不带 keep）→ 正文被新内容覆盖；
+//   ② 改几个字 Ctrl+S → noteSaved 按书 + 章走 removeFor → 直接 unlink。
+// 现在两个出口都先读 keep：写入拒绝（回 DRAFT_KEPT，渲染层据此提示先处理保留草稿），删除拒绝
+// （removed:0）。作者真的恢复这份草稿后（主进程 consumed 分支调 releaseKeep）草稿位才重新可写 ——
+// 否则恢复后继续写作会永远写不进草稿位，崩溃时那段新正文只剩编辑区一份。
+test('A3-CRASH-01：keep 草稿不被同章后续写入 / 保存回执覆盖或删除，恢复后才让位', async () => {
+  const root = await newRoot();
+  const store = storeAt(root, { pid: 6006, ownerToken: 'token-keep' });
+  assert.equal((await store.beginSession()).ok, true);
+  const written = await store.writeDraft(draft({ text: '崩溃前那一段唯一副本' }), { ownerToken: 'token-keep' });
+  assert.equal(written.ok, true);
+  assert.deepEqual(await store.markKeep(written.draftId), { ok: true, kept: 1 });
+
+  // ① 继续写作：周期草稿要写同一章的新正文 —— 不许覆盖保留草稿。
+  const blocked = await store.writeDraft(
+    draft({ text: '关掉恢复提示后继续写的新正文' }),
+    { ownerToken: 'token-keep' }
+  );
+  assert.equal(blocked.ok, false, '保留草稿占着这一章：写入必须拒绝，不许静默覆盖');
+  assert.equal(blocked.code, 'DRAFT_KEPT');
+  const stillThere = await store.readDraft(written.draftId);
+  assert.equal(stillThere.ok, true);
+  assert.equal(stillThere.draft.text, '崩溃前那一段唯一副本', '被保留的正文一个字节都不许变');
+
+  // ② 保存回执（noteSaved → removeFor）：按「书 + 章」删同样要尊重 keep。
+  assert.deepEqual(
+    await store.removeFor({ bookPath: BOOK, chapterId: 'ch_001' }),
+    { ok: true, removed: 0, kept: 1 },
+    '保存别的修改不等于处理了保留草稿'
+  );
+  assert.equal((await store.readDraft(written.draftId)).ok, true);
+
+  // ③ 下次启动（新进程 / 新令牌）：仍列出、仍读得回 ——「下次再恢复」的承诺成立。
+  const next = storeAt(root, { pid: 7007, ownerToken: 'token-next' });
+  const began = await next.beginSession();
+  assert.equal(began.abnormal, true, '上次没走完退出流程（模拟崩溃）');
+  assert.equal(began.drafts.some((entry) => entry.draftId === written.draftId), true, '下次启动仍提示这份保留草稿');
+  const readBack = await next.readDraft(written.draftId);
+  assert.equal(readBack.ok, true);
+  assert.equal(readBack.draft.text, '崩溃前那一段唯一副本');
+
+  // ④ 作者恢复这份草稿（consumed 分支 releaseKeep）后草稿位让位：新周期草稿 / 保存回执恢复正常。
+  assert.deepEqual(await next.releaseKeep(written.draftId), { ok: true, released: 1 });
+  assert.deepEqual(await next.releaseKeep(written.draftId), { ok: true, released: 0 }, '重复清标记是幂等空操作');
+  const rewritten = await next.writeDraft(draft({ text: '恢复后又写的新正文' }), { ownerToken: 'token-next' });
+  assert.equal(rewritten.ok, true, '恢复之后这一章重新有崩溃草稿兜底');
+  assert.equal(rewritten.draftId, written.draftId, '仍是同一个草稿位（书 + 章）');
+  assert.deepEqual(
+    await next.removeFor({ bookPath: BOOK, chapterId: 'ch_001' }),
+    { ok: true, removed: 1 },
+    '恢复后保存回执照常删'
+  );
+  assert.equal((await next.readDraft(written.draftId)).ok, false);
+});
+
+// A3-CRASH-02（第三轮审计·中）：渲染进程崩溃后，窗口 X / 崩溃对话框「关闭这个窗口」都会直接
+// destroy 最后一扇窗 → will-quit → endSession。这不是「干净退出」：崩溃现场的未保存正文只有草稿
+// 里那一份（编辑区已随渲染进程没了），按 ownerToken 删掉 = 下次启动不再提示、唯一副本消失。
+// 主进程在 render-process-gone 后调 markUnclean()；endSession 见标记就保留本进程草稿与运行标记
+// （下次启动据此判「上次没走完退出流程」），普通干净退出仍照旧清。
+test('A3-CRASH-02：崩溃会话（unclean）退出不删本进程草稿；干净退出照旧清', async () => {
+  const root = await newRoot();
+  const store = storeAt(root, { pid: 8008, ownerToken: 'token-crash' });
+  assert.equal((await store.beginSession()).ok, true);
+  const crashed = await store.writeDraft(draft({ text: '崩溃现场唯一正文' }), { ownerToken: 'token-crash' });
+  assert.equal(crashed.ok, true);
+
+  // 渲染进程崩溃 → 主进程给仓库打「本次会话不干净」标记 → 从崩溃对话框关窗走到 will-quit。
+  store.markUnclean();
+  const closed = await store.endSession();
+  assert.equal(closed.ok, true);
+  assert.equal(closed.cleared, 0, 'unclean 会话的退出不许把崩溃现场当干净退出清掉');
+  const keptRead = await store.readDraft(crashed.draftId);
+  assert.equal(keptRead.ok, true);
+  assert.equal(keptRead.draft.text, '崩溃现场唯一正文');
+  assert.equal(
+    fsSync.existsSync(path.join(store.dir, draftLib.SESSION_FILE_NAME)),
+    true,
+    '运行标记也留着：下次启动据此判上次没走完退出流程'
+  );
+
+  // 下次启动：草稿仍在列表里，作者还能选恢复。
+  const next = storeAt(root, { pid: 9009, ownerToken: 'token-next' });
+  const began = await next.beginSession();
+  assert.equal(began.abnormal, true, '崩溃后的退出不算干净退出');
+  assert.equal(began.drafts.some((entry) => entry.draftId === crashed.draftId), true);
+  const readBack = await next.readDraft(crashed.draftId);
+  assert.equal(readBack.ok, true);
+  assert.equal(readBack.draft.text, '崩溃现场唯一正文');
+  await next.endSession();
+
+  // 对照：没崩溃过的普通干净退出仍按旧口径清本进程草稿。
+  const cleanRoot = await newRoot();
+  const clean = storeAt(cleanRoot, { pid: 1010, ownerToken: 'token-clean' });
+  await clean.beginSession();
+  const normal = await clean.writeDraft(draft({ chapterId: 'ch_clean', text: '正常写' }), { ownerToken: 'token-clean' });
+  const normalClosed = await clean.endSession();
+  assert.equal(normalClosed.cleared, 1, '没崩溃过：干净退出照旧清本进程草稿');
+  assert.equal((await clean.readDraft(normal.draftId)).ok, false);
+
+  // 关掉崩溃草稿开关时走 forceClear：即使本次会话崩溃过，也要把草稿目录清干净（默认关 = 不留数据）。
+  const forceRoot = await newRoot();
+  const forced = storeAt(forceRoot, { pid: 1111, ownerToken: 'token-force' });
+  await forced.beginSession();
+  const forcedDraft = await forced.writeDraft(
+    draft({ chapterId: 'ch_force', text: '关开关前写的' }),
+    { ownerToken: 'token-force' }
+  );
+  forced.markUnclean();
+  const purged = await forced.endSession({ forceClear: true });
+  assert.equal(purged.ok, true);
+  assert.equal(purged.cleared, 1, 'forceClear：关掉开关要清掉草稿');
+  assert.equal((await forced.readDraft(forcedDraft.draftId)).ok, false);
+});
+
+// A4-CRASH-01（第四轮审计·中）：prune 是第三条清理通道，两条清理分支都不读 keep —— 作者选了
+// 「先留着，下次再恢复」的那份唯一未保存正文，会在 8 天后启动时被当过期草稿静默 unlink，或在同一
+// 会话继续写满 9 个不同章节后被 8 份轮转挤掉。这里钉死：保留草稿既不过期，也不被轮转挤掉。
+test('A4-CRASH-01：keep 草稿不受 7 天过期约束，8 天后启动仍提示恢复', async () => {
+  const root = await newRoot();
+  const first = storeAt(root, {
+    pid: 1212,
+    ownerToken: 'token-keep',
+    now: () => new Date('2026-11-17T21:00:00.000Z')
+  });
+  assert.equal((await first.beginSession()).ok, true);
+  const kept = await first.writeDraft(draft({ text: '先留着、8 天后还要恢复的唯一副本' }), { ownerToken: 'token-keep' });
+  assert.equal(kept.ok, true);
+  assert.deepEqual(await first.markKeep(kept.draftId), { ok: true, kept: 1 });
+  assert.equal((await first.endSession()).cleared, 0, '带保留标记的草稿干净退出不删');
+
+  // 8 天后启动：beginSession → scan → prune 的过期分支以前只看 at，保留草稿被静默删掉。
+  const later = storeAt(root, {
+    pid: 1313,
+    ownerToken: 'token-later',
+    now: () => new Date('2026-11-25T21:00:00.000Z')
+  });
+  const began = await later.beginSession();
+  assert.equal(began.ok, true);
+  assert.equal(
+    began.drafts.some((entry) => entry.draftId === kept.draftId),
+    true,
+    '保留草稿不过期：8 天后启动仍要提示恢复'
+  );
+  const readBack = await later.readDraft(kept.draftId);
+  assert.equal(readBack.ok, true, '作者明确要留的那份正文不许被 prune 静默删掉');
+  assert.equal(readBack.draft.text, '先留着、8 天后还要恢复的唯一副本');
+  await later.endSession();
+});
+
+test('A4-CRASH-01：keep 草稿不被 8 份轮转挤掉，也不占普通草稿的轮转名额', async () => {
+  const root = await newRoot();
+  const store = storeAt(root, {
+    pid: 1414,
+    ownerToken: 'token-rot',
+    now: () => new Date('2026-11-17T22:30:00.000Z')
+  });
+  assert.equal((await store.beginSession()).ok, true);
+  const kept = await store.writeDraft(
+    draft({ chapterId: 'ch_keep', chapterName: '保留章', text: '第 1 章那份保留草稿', at: '2026-11-17T21:00:00.000Z' }),
+    { ownerToken: 'token-rot' }
+  );
+  assert.equal(kept.ok, true);
+  assert.deepEqual(await store.markKeep(kept.draftId), { ok: true, kept: 1 });
+
+  // 同一会话继续写 8 个不同章节：写路径每次末尾都 prune（只留最近 8 份）。
+  for (let i = 1; i <= 8; i += 1) {
+    const written = await store.writeDraft(
+      draft({
+        chapterId: `ch_${String(i).padStart(3, '0')}`,
+        chapterName: `第 ${i} 章`,
+        chapterIndex: i,
+        text: `另一章的周期草稿 ${i}`,
+        at: `2026-11-17T22:0${i}:00.000Z`
+      }),
+      { ownerToken: 'token-rot' }
+    );
+    assert.equal(written.ok, true);
+  }
+
+  const keptRead = await store.readDraft(kept.draftId);
+  assert.equal(keptRead.ok, true, '保留草稿不许被轮转当最旧的一份挤掉');
+  assert.equal(keptRead.draft.text, '第 1 章那份保留草稿');
+  const list = await store.listDrafts();
+  const normal = list.filter((entry) => entry.draftId !== kept.draftId);
+  assert.equal(normal.length, 8, '8 份轮转名额只算普通草稿：保留草稿不把别的章草稿提前挤掉');
+  assert.equal(list.some((entry) => entry.draftId === kept.draftId), true, '保留草稿仍在列表里');
+});
+
+// A4-CRASH-03（第四轮审计·低）：设置里关掉崩溃草稿 = 「不留数据」，但 forceClear 以前只跳过 unclean
+// 闸，后续仍按 ownerToken / keep 过滤 —— 作者选过「先留着」的那份（可达 500 万字）和上次运行留下的
+// 草稿会永久留在 crash-drafts：关掉后 crash:* 全 DISABLED、不再 prune，界面看不到也删不掉。
+// 现在 forceClear 清目录里的每一份草稿（注释与 E2E 的承诺）。
+test('A4-CRASH-03：forceClear 清掉全部草稿（含 keep / 上次运行留下的）', async () => {
+  const root = await newRoot();
+  const first = storeAt(root, { pid: 1501, ownerToken: 'token-old' });
+  await first.beginSession();
+  const oldDraft = await first.writeDraft(draft({ chapterId: 'ch_old', text: '上次运行留下的' }), {
+    ownerToken: 'token-old'
+  });
+  await first.markKeep(oldDraft.draftId);
+
+  const second = storeAt(root, { pid: 1602, ownerToken: 'token-new' });
+  await second.beginSession();
+  const ownDraft = await second.writeDraft(draft({ chapterId: 'ch_new', text: '本次运行的' }), {
+    ownerToken: 'token-new'
+  });
+  assert.equal(ownDraft.ok, true);
+
+  const purged = await second.endSession({ forceClear: true });
+  assert.equal(purged.ok, true);
+  assert.equal(purged.cleared, 2, 'keep 草稿与上次运行的草稿都要清掉（关开关 = 不留数据）');
+  assert.equal(fsSync.existsSync(path.join(second.dir, draftLib.SESSION_FILE_NAME)), false, '运行标记也删');
+  const left = await second.listDrafts();
+  assert.deepEqual(left, [], '一份草稿都不许留在 crash-drafts');
+  const files = fsSync.readdirSync(second.dir).filter((name) => name !== draftLib.SESSION_FILE_NAME);
+  assert.deepEqual(files, [], '目录里不许再有任何草稿文件（元数据 / 正文 / 临时文件）');
+});
+
+// A4U-11（待确认→确认）：草稿临时文件以前用 'w'（截断）打开 —— 同名文件存在（或是指向别处的链接）
+// 时会被静默清空 / 顺着链接写穿。改用 'wx'：预置同名文件 / 链接就直接失败（EEXIST），走既有
+// { ok:false } 失败路径，一个字都不覆盖。
+test('A4U-11：草稿临时文件用 wx 打开（预置同名文件 / 链接不覆盖，失败只回 ok:false）', async () => {
+  const root = await newRoot();
+  const flags = [];
+  const seen = {
+    ...failingFs(),
+    open: async (file, flag) => {
+      if (String(file).includes('.tmp-')) flags.push(flag);
+      return fsp.open(file, flag);
+    }
+  };
+  const store = storeAt(root, { fs: seen, pid: 7711, ownerToken: 'token-wx' });
+  await store.beginSession();
+  const saved = await store.writeDraft(draft({ text: '不覆盖别人' }), { ownerToken: 'token-wx' });
+  assert.equal(saved.ok, true);
+  assert.ok(flags.length >= 1, '写草稿要真的开临时文件');
+  assert.ok(flags.every((flag) => flag === 'wx'), '临时文件必须用 wx（实际：' + JSON.stringify(flags) + '）');
+
+  // 预置同名文件 / 链接：EEXIST 必须按失败返回，不覆盖、不抛
+  const blocker = {
+    ...failingFs(),
+    open: async (file, flag) => {
+      if (String(file).includes('.tmp-')) {
+        const err = new Error('已存在');
+        err.code = 'EEXIST';
+        throw err;
+      }
+      return fsp.open(file, flag);
+    }
+  };
+  const blocked = storeAt(root, { fs: blocker, pid: 7712, ownerToken: 'token-blocked' });
+  await blocked.beginSession();
+  const result = await blocked.writeDraft(draft({ text: '这次写不进去' }), { ownerToken: 'token-blocked' });
+  assert.equal(result.ok, false, '临时文件撞名 / 撞链接要如实失败');
+  assert.equal(result.code, 'EEXIST');
+  const list = await blocked.listDrafts();
+  assert.ok(!list.some((entry) => entry.body === '这次写不进去'), '失败时不许落半份草稿');
+});

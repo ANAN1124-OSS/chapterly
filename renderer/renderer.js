@@ -9,14 +9,47 @@
   // 首个报错会远在 init 的 call(api.getConfig)（TypeError: fn is not a function），
   // 没有错误码也没有指向；这里抛与 RENDERER_MODULE_MISSING 同结构的聚合错（点名 preload.js）。
   const api = window.api;
+  // A4-RENDER-01（第四轮审计·低）：兜底通道的安装点必须早于「它要覆盖的两类失败」——
+  // preload 未注入与模块漏打包都发生在脚本求值阶段（60 多个 create() 在 init 之前跑），
+  // 正式包没有 DevTools，只 console.error 等于零诊断。这里在 api 校验之后立刻挂最小上报器
+  // （只发 code / message 短字段，不依赖 toast / DOM）；toast 装配好后再接上提示出口。
+  const FAILURE_REPORT_MIN_GAP_MS = 1000;
+  let lastFailureReportAt = 0;
+  let failureGuardInstalled = false;
+  let failureToast = null;
+  function notifyFailure(message) {
+    if (typeof failureToast === 'function') failureToast(message);
+  }
+  function showStartupFailureNotice(message) {
+    // 最小可见提示：不依赖任何渲染层模块，装配期失败也能让作者知道「界面没起来、书没被动过」。
+    try {
+      const banner = document.createElement('div');
+      banner.id = 'startup-failure-banner';
+      banner.setAttribute('role', 'alert');
+      banner.style.cssText =
+        'position:fixed;top:16px;left:16px;z-index:2147483647;max-width:560px;padding:12px 14px;' +
+        'border:1px solid #a33;border-radius:8px;background:#fff4f2;color:#5b1b12;' +
+        'font:13px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;';
+      banner.textContent = message;
+      (document.body || document.documentElement).appendChild(banner);
+    } catch {
+      /* 提示失败不影响抛出诊断错误 */
+    }
+  }
   if (!api || typeof api !== 'object') {
     const missingPreload = new TypeError(
       '渲染层装配缺少模块：window.api（preload.js 没有注入，检查 preload.js 是否加载成功 / 路径是否正确）'
     );
     missingPreload.code = 'RENDERER_PRELOAD_MISSING';
     missingPreload.missing = ['window.api'];
+    showStartupFailureNotice(
+      '章回没能启动：界面缺少主进程桥（preload.js 未加载）。请重新安装，或把应用目录加入杀毒软件白名单；你的书库文件没有被改动。'
+    );
     throw missingPreload;
   }
+  // 函数声明提升：installFailureGuard 在下方定义，这里先装上 —— 模块清单校验（assertInstalled）
+  // 与后续 60 多个 create() 都在它之后才跑。
+  installFailureGuard();
   const $ = (id) => document.getElementById(id);
   const editorEl = $('editor');
   // WP-03：编辑区遮罩解除时把占位提示恢复成 index.html 里那句（只读一次，避免两处文案漂移）
@@ -357,9 +390,7 @@
   //   2) 需要让作者知道的，由调用方给一句固定提示（见 installFailureGuard / reportChainFailure）。
   // 主进程侧是白名单 IPC app:report-renderer-error（handle() 校验来源 + 参数白名单 + 脱敏，见 main.js）；
   // 每秒最多留痕一次，免得同一个错误连击把日志刷满、toast 刷屏。留痕本身失败也绝不影响主流程。
-  const FAILURE_REPORT_MIN_GAP_MS = 1000;
-  let lastFailureReportAt = 0;
-  let failureGuardInstalled = false;
+  // A4-RENDER-01：节流 / 安装标记 / toast 出口已在文件顶部声明（早于模块装配安装兜底）。
 
   // 返回 true 表示这次真的上报了（调用方据此决定要不要弹提示，避免连击刷屏）
   function reportBackgroundFailure(kind, err) {
@@ -399,7 +430,7 @@
     window.addEventListener('unhandledrejection', (event) => {
       const reported = reportBackgroundFailure('unhandledrejection', event ? event.reason : null);
       if (reported) {
-        toast('有一项后台操作失败了，已写进日志。写作和保存不受影响。', 'warn');
+        notifyFailure('有一项后台操作失败了，已写进日志。写作和保存不受影响。');
       }
     });
     window.addEventListener('error', (event) => {
@@ -410,7 +441,7 @@
       if (!err && !message) return;
       const reported = reportBackgroundFailure('uncaught-error', err || { message });
       if (reported) {
-        toast('界面出现了一个异常，已写进日志。写作和保存不受影响。', 'warn');
+        notifyFailure('界面出现了一个异常，已写进日志。写作和保存不受影响。');
       }
     });
   }
@@ -512,6 +543,8 @@
     jumpToken: 0, // 丢弃过期的异步匹配结果
     jumpTimer: null, // 输入防抖
     formatBookRunning: false, // 「一键整理本书」进行中（防重复触发）
+    // A3-REPLACE-02：整本替换进行中（长操作锁 + 进度条 + 关窗确认都读它；由 find-ui 置位 / 复位）
+    replaceBookRunning: false,
     // 查找会话（v0.8-11，提案 N11）：当前章的「上一处 / 下一处 + 结果持续高亮」。
     // 只记在内存里：不写配置、不写书库；改正文 / 切章 / 换书 / 离开写作页就结束。
     find: {
@@ -636,6 +669,8 @@
   // tests/toast-ui.test.js（8 秒自消失 / 点按钮先关再回调 / ?test=1 只记元信息）；这里只装配 + 转发。
   const toastUi = toastUiModule.create({ $, state, document });
   const { toast, toastActionable } = toastUi;
+  // A4-RENDER-01：兜底上报器（文件顶部已安装）从这里起可以弹固定提示了。
+  failureToast = toast;
 
   // ---------- 通用模态 ----------
   // WP-13（审计 C11）：询问框单实例 + 排队（modal-queue.js）。以前这里直接覆盖 state.modal，
@@ -1628,6 +1663,8 @@
     longOpLogic,
     staleGuard,
     imeGuard,
+    // A3-REPLACE-02：整本替换与「一键整理本书」对称——在途锁编辑区、逐章进度条长在模块里。
+    longOp: { begin: beginLongOpLock, end: endLongOpLock, locked: longOpLocked },
     // RPAN-A-02：查找面板的弹层遮挡检查走同一份注册表（17 层），不再自己维护互斥清单。
     backdropRegistry,
     find: { findLogic, editorEl, syncEditorOverlay, scrollCaretIntoView, onEditorInput },
@@ -2857,7 +2894,10 @@
       words: { refreshSensitiveWordList, refreshProofreadWordList, sensitiveWordListText, proofreadWordListText, pickSensitiveWords, pickProofreadWords },
       refreshShelf
     },
-    texts: { commonLib, formatBytes }
+    texts: { commonLib, formatBytes },
+    // A4-SETTINGS-01：本窗口在设置里换书架目录后自查当前书是否孤岛（换根广播按 except 跳过发起窗口）。
+    // configChangeUi 在本函数后面才创建 —— 这个闭包只在设置保存成功后调用，那时它已就绪。
+    onOwnBooksRootChange: (info) => configChangeUi.handleOwnBooksRootChange(info)
   });
   const { setSelectValue, renderSettingsCaretColors, renderChapterTemplatePreview, renderSensitiveSettings, renderProofreadSettings, checkUpdate, openUpdateDownload, previewSettings, openSettings, openStatsCalendar, closeSettings, cancelSettings, handleExternalConfigChange, resetBookDisplay, saveSettings, setupSettingsUi } = settingsUi;
 
@@ -2901,7 +2941,12 @@
     getTestLoadChapter: () => testLoadChapter,
     getTestSaveChapter: () => testSaveChapter,
     getTestVerifyBook: () => testVerifyBook,
-    getCrashRecoveryUi: () => crashRecoveryUi
+    getCrashRecoveryUi: () => crashRecoveryUi,
+    // A4-PANEL-03：切章后作废校对 / 敏感词面板里属于旧章的「本章」明细（整本结果不动）。
+    invalidateChapterScopedPanels: () => {
+      proofreadUi.invalidateChapterScopedProofread();
+      sensitiveUi.invalidateChapterScopedSensitive();
+    }
   });
   // ---------- A3 第三刀：书架视图模块装配（host 里全是已绑定的 const / 提升函数） ----------
   // 为什么放这里：本刀 host 依赖 renderShelf（bookinfo-ui 的 const）/ shelfSearchUi 的七个入口 /
@@ -3720,6 +3765,11 @@
   // 失败只记 console.error，不改变原有「启动失败就停下」的行为。
   document.addEventListener('DOMContentLoaded', () => {
     init().catch((err) => {
+      // A4-RENDER-01：启动失败也走同一份留痕 + 可见提示（以前只有 console，正式包看不到）。
+      reportBackgroundFailure('init-failed', err);
+      showStartupFailureNotice(
+        '章回没能完成启动：初始化过程中出错了（已写进日志）。你的书库文件没有被改动；可先重启应用，仍不行请把日志发给维护者。'
+      );
       console.error('启动失败', err);
     });
   });

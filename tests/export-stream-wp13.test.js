@@ -695,7 +695,22 @@ test('R9 静态闸门：ipc/export 流式接线 + 三个 core 模块不物化整
   assert.match(kernel, /atomicWriteFileStream\(filePath/, 'EPUB / DOCX 要流式原子写盘');
   assert.match(kernel, /options\.stream\(/, '共享内核要调格式的流式构建');
   assert.match(kernel, /readText: async \(index, chapter\)/, '共享内核要提供逐章读取回调');
-  assert.match(kernel, /loadChapterText\(bookPath, chapter\.file\)/, '逐章读取仍走 storage.loadChapterText');
+  // A3-EXPORT-02（第三轮审计）：逐章读取仍走 storage.loadChapterText，但套上了有界等待（网络盘挂起
+  // 时不能永不回执、只读租约不能常驻）—— 断言改成新的唯一出口，并钉住有界等待确实包住读盘。
+  // A4-IPC-01：有界等待从导出私有 helper 下沉到 ipc/read-deadline.js（校对 / 查找 / 载章共用）；
+  // 这里仍要求导出这条路经共享 helper 包住读盘，helper 本身由 tests/ipc-read-deadline.test.js 覆盖。
+  assert.match(
+    kernel,
+    /loadChapterTextWithinDeadline\(bookPath, chapter\.file\)/,
+    '逐章读取要走有界等待的 loadChapterText'
+  );
+  const boundedRead = sliceFrom(ipcSource, '  async function loadChapterTextWithinDeadline(bookPath, file) {');
+  assert.match(
+    boundedRead,
+    /readDeadline\.readWithinDeadline\(\(\) => storage\.loadChapterText\(bookPath, file\)/,
+    '有界等待必须真的包住 storage.loadChapterText'
+  );
+  assert.match(boundedRead, /EXPORT_READ_TIMEOUT/, '超时要回可判别的错误码（界面据 code 分支）');
   assert.doesNotMatch(kernel, /readExportTexts|collectExportTexts/, '共享内核不许再整本读 texts');
   assert.doesNotMatch(kernel, /convertTextsInPlace|releaseTexts/, '流式路径不需要整本转换 / 整本释放');
   assert.match(kernel, /chaptersLib\.countChars\((?:raw|text)\)/, 'chars 口径：原始正文去空白计数');
@@ -752,10 +767,11 @@ test('R10 保护性：buildZip / buildEpub / buildDocx 的固定 sha256 不回�
     'buildEpub 逐字节产物漂移（整本构建必须保持原样，T-11 去 EPUB2 弃用项后重新定基线）'
   );
   const docx = await docxLib.buildDocx({ meta, texts: [...texts], modified: FIXED, zipDate: FIXED });
-  assert.equal(docx.buffer.length, 3444, 'buildDocx 产物长度漂移');
+  // A4U-01：styles.xml 的 pPr 按 CT_PPr sequence 重排后，每个样式块少 2 字节（顺序变化不影响 zip 压缩率）。
+  assert.equal(docx.buffer.length, 3442, 'buildDocx 产物长度漂移');
   assert.equal(
     crypto.createHash('sha256').update(docx.buffer).digest('hex'),
-    '848ccc8ebaea84f60b36b2395e9eb42e2e19969e8d92f854ff0c8cfb44a3aa76',
+    'a344c9ef2cb8bcbbed87833ed6b971033c68fe3816dd6cdc4fbb8317df4ed08a',
     'buildDocx 逐字节产物漂移（整本构建必须保持原样）'
   );
   const zip = await zipLib.buildZip(

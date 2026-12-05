@@ -220,7 +220,10 @@ test('错误脱敏：渲染层失败上报只收 kind / code / message 三个短
 test('错误脱敏静态闸门：main.js 的 IPC 失败出口走 error-text，全部 core 不许把 err.message 直接拼给界面', () => {
   const mainText = fs.readFileSync(path.join(ROOT, 'main.js'), 'utf8');
   const failBody = mainText.slice(mainText.indexOf('function fail(err, channel)'));
-  const failEnd = failBody.indexOf('\n}\n');
+  // A3-STORAGE-05：fail() 里多了一个「透传 META_MISSING 的 mtime」白名单分支，长度超过旧的 1200 兜底；
+  // 且 main.js 是 CRLF，`'\n}\n'` 在 CRLF 文件里永远找不到（旧写法一直落到 1200 兜底才没暴露）。
+  // 这里按「行首的右花括号」收尾，两种行尾都成立。
+  const failEnd = failBody.search(/\r?\n\}/);
   const body = failBody.slice(0, failEnd === -1 ? 1200 : failEnd);
   // 回给渲染层的 code / message 必须来自 errorText.describeForUi（原始 err.message 只许进日志）
   assert.match(body, /errorText\.describeForUi\(err\)/);

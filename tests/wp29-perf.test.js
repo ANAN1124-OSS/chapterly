@@ -106,7 +106,17 @@ test('B9：字体读盘缓存按 realpath + mtime + size 命中，LRU 只保最�
     '缓存命中时跳过一次读盘（E2 同句柄：未命中才从同一句柄读）'
   );
   assert.match(fontRead, /openFontFile\(fs, realPath, \{/, 'E2：大小闸 / 读盘走同一句柄，不按路径 stat / readFile');
-  assert.match(between(main, "browserWin.on('closed'", "browserWin.on('focus'"), /pickedFontPaths\.delete\(session\.id\)/);
+  // A4-MAIN-02：写入 / 读取都用 String(windowId) 归一，关窗清理也必须删同一个键型 ——
+  // 旧表达式 pickedFontPaths.delete(session.id) 删的是 number 键，清理恒 no-op（这个闸门以前把它钉成了契约）。
+  assert.match(
+    between(main, "browserWin.on('closed'", "browserWin.on('focus')"),
+    /pickedFontPaths\.delete\(String\(session\.id\)\)/
+  );
+  assert.equal(
+    /pickedFontPaths\.delete\(session\.id\)/.test(main),
+    false,
+    '清理与写入必须同一键型（String(windowId)）'
+  );
 });
 
 // ---------------------------------------------------------------- B10

@@ -25,7 +25,7 @@ const tmpCleanup = require('./tmp-cleanup');
 // TB-02：临时目录统一经 tests/tmp-cleanup.js 的 mkTmp（mkdtemp + 登记回收）。
 const mkTmp = (prefix = 'cw-export-shared-') => tmpCleanup.mkTmp(prefix);
 
-function makeHost({ targetPath, canceled = false, readHook = null, docxLib: docxLibOverride = null, epubLib: epubLibOverride = null, booksRoot = '', config = {} } = {}) {
+function makeHost({ targetPath, canceled = false, readHook = null, docxLib: docxLibOverride = null, epubLib: epubLibOverride = null, booksRoot = '', config = {}, fsOverride = null, hangsOnRead = false, exportDeadlineMs = 0 } = {}) {
   const channels = new Map();
   const calls = { dialogs: [], exportDirs: [], reads: 0 };
   const host = {
@@ -37,6 +37,8 @@ function makeHost({ targetPath, canceled = false, readHook = null, docxLib: docx
       readBookMeta: (bookPath) => storage.readBookMeta(bookPath),
       loadChapterText: async (bookPath, file) => {
         calls.reads += 1;
+        // A3-EXPORT-02：模拟网络盘挂起 —— 永不 resolve 的读盘
+        if (hangsOnRead) return new Promise(() => {});
         if (readHook) await readHook(bookPath, file);
         return storage.loadChapterText(bookPath, file);
       },
@@ -54,7 +56,7 @@ function makeHost({ targetPath, canceled = false, readHook = null, docxLib: docx
     path,
     pathUtils,
     app: { getPath: () => path.join(os.tmpdir(), 'cw-documents') },
-    fs,
+    fs: fsOverride || fs,
     fsSync: require('node:fs'),
     getConfig: async () => ({ exportConversion: '', lastExportDir: '', booksRoot, ...config }),
     getClipboard: () => ({ writeText: async () => {} }),
@@ -65,7 +67,9 @@ function makeHost({ targetPath, canceled = false, readHook = null, docxLib: docx
     },
     rememberExportDir: async (dir) => { calls.exportDirs.push(dir); },
     atomicWriteFile: atomic.atomicWriteFile,
-    atomicWriteFileStream: atomic.atomicWriteFileStream
+    atomicWriteFileStream: atomic.atomicWriteFileStream,
+    // A3-EXPORT-02：只给单测注入小截止值（生产不传，默认 30 秒）
+    exportReadDeadlineMs: exportDeadlineMs
   };
   exportIpc.register(host);
   return { channels, calls };
@@ -224,6 +228,140 @@ test('N-16：导出落点落在书库内 / 等于章节 txt → 软错误拒绝�
   assert.equal(ok.filePath, outside);
 });
 
+// A3-EXPORT-01（第三轮审计·中）：realpath 只解目录联接 / 符号链接，不归并「映射盘 / UNC / \\localhost\D$」
+// 这类共享别名 —— 字符串与真实路径两层都可能判不出落点在书库内：保存对话框经别名选中已有章节 txt 并
+// 确认替换，整本导出内容就把章节正文静默覆盖（章节没有自动备份）。补一层文件身份（dev/ino）判定：
+// 从落点最深已存在祖先逐级上溯，任一级与书库根同一文件身份就拒绝。这里注入「别名目录 stat 回报书库
+// 根的 dev/ino」模拟 realpath 认不出的别名。
+test('A3-EXPORT-01：共享别名（realpath 认不出）经文件身份识别出书库落点 → 三个导出都拒绝且不写盘', async () => {
+  const dir = await mkTmp();
+  const root = path.join(dir, '书库');
+  await fs.mkdir(root, { recursive: true });
+  const bookPath = await makeBook(root);
+  const meta = await storage.readBookMeta(bookPath);
+  const chapterPath = path.join(bookPath, meta.chapters[0].file);
+  const beforeChapter = await fs.readFile(chapterPath);
+
+  // 别名落点：盘上是一个库外目录，但它的文件身份就是书库根（同形于 Windows 上映射盘 / UNC 指向同一共享）。
+  const aliasDir = path.join(dir, '别名落点');
+  await fs.mkdir(aliasDir, { recursive: true });
+  // A3-EXPORT-01：文件身份判定读 { bigint: true } 的 stat（64 位 ino 不丢精度），桩也照同一口径回。
+  const rootStat = await fs.stat(root, { bigint: true });
+  const aliasingFs = {
+    ...fs,
+    stat: async (target, ...rest) => {
+      if (path.resolve(String(target)) === path.resolve(aliasDir)) {
+        return {
+          dev: rootStat.dev,
+          ino: rootStat.ino,
+          isDirectory: () => true,
+          isFile: () => false,
+          size: 0,
+          mtimeMs: 0
+        };
+      }
+      return fs.stat(target, ...rest);
+    }
+  };
+
+  for (const [channel, target] of [
+    ['book:export', path.join(aliasDir, '导出.txt')],
+    ['book:export-epub', path.join(aliasDir, '导出.epub')],
+    ['book:export-docx', path.join(aliasDir, '导出.docx')]
+  ]) {
+    const { channels, calls } = makeHost({ targetPath: target, booksRoot: root, fsOverride: aliasingFs });
+    await assert.rejects(
+      () => channels.get(channel)(bookPath, null, null),
+      (err) => err && err.code === 'EXPORT_TARGET_IN_LIBRARY' && /书库/.test(err.message),
+      `${channel}：共享别名落点必须拒绝`
+    );
+    assert.equal(calls.reads, 0, `${channel}：拒绝发生在读正文之前`);
+    assert.deepEqual(calls.exportDirs, [], `${channel}：拒绝不记导出目录`);
+  }
+  assert.deepEqual(await fs.readFile(chapterPath), beforeChapter, '章节正文一个字节不动');
+  assert.deepEqual(await fs.readdir(aliasDir), [], '别名落点目录里不许写出导出产物');
+});
+
+// A3-EXPORT-01 回归（2026-11-30 收尾复核）：Windows 的 NTFS 文件 ID 是 64 位，fs.stat 默认把
+// ino 装进 double —— 大于 2^53 的 ID 会被四舍五入，两个不同目录可能得到同一个 Number(ino)。
+// 身份闸若按 Number 比较，就会把书库外的合法落点误判成书库（全量并发跑单测时约每 4 轮复现一次，
+// 表现为 N-16 / A3-EXPORT-02 等用例随机红）。修法：身份判定改读 { bigint: true } 的 stat。
+test('A3-EXPORT-01 回归：64 位 ino 的 double 精度碰撞不得把书库外落点误判成书库', async (t) => {
+  const base = await mkTmp('cw-export-ino-');
+  let collision = null;
+  const byPlainIno = new Map();
+  for (let i = 0; i < 600 && !collision; i += 1) {
+    const dir = path.join(base, `d${i}`);
+    await fs.mkdir(dir);
+    const plain = await fs.stat(dir);
+    const big = await fs.stat(dir, { bigint: true });
+    const key = String(plain.ino);
+    const prev = byPlainIno.get(key);
+    if (prev && prev.ino !== big.ino) collision = { outside: prev.dir, library: dir };
+    else byPlainIno.set(key, { dir, ino: big.ino });
+  }
+  if (!collision) {
+    t.skip('本机文件系统没有出现 64 位 ino 的 double 精度碰撞，跳过');
+    return;
+  }
+  const bookPath = await makeBook(collision.library);
+  const target = path.join(collision.outside, '合法导出.txt');
+  const { channels } = makeHost({ targetPath: target, booksRoot: collision.library });
+  const result = await channels.get('book:export')(bookPath, null, null);
+  assert.equal(result.canceled, false, '书库外落点必须照常导出（不许被精度碰撞误拒）');
+  assert.equal(result.filePath, target);
+  assert.ok((await fs.stat(target)).size > 0, '导出产物真的写出来了');
+});
+
+// A3-EXPORT-02（第三轮审计·中）：三导出 / 整本复制的逐章读盘以前没有截止 —— 映射网络盘 / 休眠 USB
+// 在导出途中断开、SMB 读挂起时 await 永不结束、finally 不执行，只读租约常驻：界面永久停在
+// 「正在导出…」，同书删除一直 READ_LEASE_BUSY，只能重启。现在每章读盘套有界等待
+// （host.exportReadDeadlineMs 给单测注入 30ms），超时抛 EXPORT_READ_TIMEOUT，租约照常释放。
+const LOOP_GUARD = Symbol('export-loop-guard');
+async function waitWithLoopGuard(promise, timeoutMs = 5000) {
+  let timer = null;
+  const guard = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(LOOP_GUARD), timeoutMs);
+  });
+  try {
+    const result = await Promise.race([promise, guard]);
+    assert.notEqual(result, LOOP_GUARD, `导出必须在 ${timeoutMs}ms 内自己结束（不许永远挂住）`);
+    return result;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+test('A3-EXPORT-02：章节读盘挂起时导出有界失败、租约释放（三导出 + 整本复制）', async () => {
+  const dir = await mkTmp();
+  const root = path.join(dir, '书库');
+  await fs.mkdir(root, { recursive: true });
+  const bookPath = await makeBook(root);
+  for (const channel of ['book:export', 'book:export-epub', 'book:export-docx', 'book:copy']) {
+    const target = path.join(dir, `${channel.replace(':', '-')}.out`);
+    const { channels, calls } = makeHost({
+      targetPath: target,
+      booksRoot: root,
+      hangsOnRead: true,
+      exportDeadlineMs: 30
+    });
+    await assert.rejects(
+      () => waitWithLoopGuard(channels.get(channel)(bookPath, null, null), 5000),
+      (err) => err && err.code === 'EXPORT_READ_TIMEOUT' && /超时/.test(err.message),
+      `${channel}：读盘挂起必须有界失败`
+    );
+    assert.equal(calls.reads, 1, `${channel}：只尝试读取挂起的那一章`);
+    // 租约已释放：同书删除不再被 READ_LEASE_BUSY 拦下（否则删书一直忙到重启）
+    assert.doesNotThrow(
+      () => storage.assertBookNotBusy(bookPath, 'win-any', 'delete'),
+      `${channel}：超时后只读租约必须释放`
+    );
+    if (channel !== 'book:copy') {
+      await assert.rejects(() => fs.stat(target), /ENOENT/, `${channel}：超时不许留下导出产物`);
+    }
+  }
+});
+
 // 五-M33（IE-02）：导出 / 整本复制是只读长流程 —— 不拿书写锁（会阻塞同书正常保存），但同窗口
 // 「回书架 → 删同书」在逐章读盘期间能把源文件夹整个搬进回收站，导出中途撞 CHAPTER_MISSING。
 // 现在主进程按 bookPath 登记在途租约：book:delete 的闸门据此拒绝（保存 / 整理等写操作照常），
@@ -347,4 +485,130 @@ test('EXPORT-01：落点经联接指进书库 → 按真实路径拒绝，章节
   assert.equal(result.canceled, false, '库外普通目录要照常导出');
   assert.equal((await fs.readFile(path.join(outside, '导出.txt'), 'utf8')).includes('第一段正文'), true);
   assert.deepEqual(await fs.readFile(chapterPath), before, '导出外部目录不影响章节');
+});
+
+// A3-EXPORT-03（2026-11-30 第三轮审计）：override 的 5M 正文闸以前在「范围解析之前」统一过 ——
+// 老版 raw 导入 / 外部换入的 5M–30M 字章处于未保存状态时，导出任意范围（甚至另一卷）与整本复制
+// 都会被 TEXT_TOO_LARGE 封死，而错误只说「正文太长」。现在先解析范围：override 章不在本次范围内
+// 就整个忽略（includedUnsaved:false），只有真要用它拼正文时才过 5M 闸。
+// A3-EXPORT-03（收尾轮 E2E 61f 抓出的边界）：范围判定按「章」而不是按「正文类型」——override 的
+// chapterId 命中本次范围时，坏正文类型仍要按 BAD_TEXT 拒绝（IPC 边界的既有契约）；范围外的坏正文
+// 整个忽略，不许把范围外那章的脏数据变成整次导出的错误。
+test('A3-EXPORT-03：范围内 override 正文类型不对仍按 BAD_TEXT 拒绝，范围外的坏正文整个忽略', async () => {
+  const dir = await mkTmp();
+  const root = path.join(dir, '书库');
+  await fs.mkdir(root, { recursive: true });
+  const bookPath = await makeBook(root);
+  await storage.createChapterWithText(bookPath, { insertIndex: 1, name: '第二章', text: '第二章正文。' });
+  const meta = await storage.readBookMeta(bookPath);
+  const { channels } = makeHost({ targetPath: path.join(dir, '坏类型.txt') });
+  await assert.rejects(
+    () => channels.get('book:export-plan')(bookPath, { chapterId: meta.chapters[0].id, text: 123 }, null),
+    (err) => err && err.code === 'BAD_TEXT',
+    '范围内那章的 override 正文类型不对仍必须报 BAD_TEXT'
+  );
+  const plan = await channels.get('book:export-plan')(
+    bookPath,
+    { chapterId: meta.chapters[1].id, text: 123 },
+    { mode: 'range', from: 1, to: 1 }
+  );
+  assert.equal(plan.chapterCount, 1);
+  assert.equal(plan.includedUnsaved, false, '范围外那章的坏正文不该参与本次导出');
+});
+
+test('A3-EXPORT-03：override 章不在导出范围时不再被 5M 闸封死（includedUnsaved:false）', async () => {
+  const dir = await mkTmp();
+  const root = path.join(dir, '书库');
+  await fs.mkdir(root, { recursive: true });
+  const bookPath = await makeBook(root);
+  await storage.createChapterWithText(bookPath, { insertIndex: 1, name: '第二章', text: '第二章正文。' });
+  const meta = await storage.readBookMeta(bookPath);
+  const huge = '字'.repeat(6000000);
+  const { channels } = makeHost({ targetPath: path.join(dir, '范围外.txt') });
+  const range = { mode: 'range', from: 1, to: 1 };
+  // 选第 1 章，override 是第 2 章的 600 万字未保存正文：范围外 → 不参与、也不报错
+  const plan = await channels.get('book:export-plan')(bookPath, { chapterId: meta.chapters[1].id, text: huge }, range);
+  assert.equal(plan.chapterCount, 1);
+  assert.equal(plan.includedUnsaved, false, '范围外那章的未保存正文不该被算进来');
+  // 整本导出的准备 / 复制选中章同样不再被范围外的大 override 封死
+  const exported = await channels.get('book:export')(bookPath, { chapterId: meta.chapters[1].id, text: huge }, range);
+  assert.equal(exported.canceled, false);
+  assert.equal(exported.includedUnsaved, false, '导出照常完成，范围外 override 被忽略');
+  assert.ok(exported.chars > 0, '范围内的正文照常导出（字数按磁盘正文计）');
+  const copied = await channels.get('book:copy')(bookPath, { chapterId: meta.chapters[1].id, text: huge }, [0]);
+  assert.equal(copied.chapterCount, 1);
+  assert.equal(copied.includedUnsaved, false, '复制选中章同样忽略范围外 override');
+  // 反向：override 就是范围内那一章 → 仍按 5M 闸拒绝（不许绕过正文上限）
+  await assert.rejects(
+    () => channels.get('book:export-plan')(bookPath, { chapterId: meta.chapters[0].id, text: huge }, range),
+    (err) => err && err.code === 'TEXT_TOO_LARGE',
+    '范围内的超大未保存正文仍必须报 TEXT_TOO_LARGE'
+  );
+});
+
+// A4-IPC-01（第四轮审计·中）：chapter:copy-platform 的「按磁盘读本章」也是读盘出口 —— 网络盘挂起时
+// 旧实现永久转圈（面板锁 + 只读租约常驻）。现在与三个导出共用同一份有界读盘。
+test('A4-IPC-01：chapter:copy-platform 读盘挂起时有界失败（EXPORT_READ_TIMEOUT）', async () => {
+  const dir = await mkTmp();
+  const root = path.join(dir, '书库');
+  await fs.mkdir(root, { recursive: true });
+  const bookPath = await makeBook(root);
+  const meta = await storage.readBookMeta(bookPath);
+  const chapter = meta.chapters[0];
+  const host = makeHost({
+    targetPath: path.join(dir, 'unused.txt'),
+    booksRoot: root,
+    hangsOnRead: true,
+    exportDeadlineMs: 30
+  });
+  await assert.rejects(
+    () => waitWithLoopGuard(host.channels.get('chapter:copy-platform')(bookPath, { chapterId: chapter.id }), 5000),
+    (err) => err && err.code === 'EXPORT_READ_TIMEOUT' && /超时/.test(err.message),
+    '复制本章：读盘挂起必须有界失败'
+  );
+});
+// A4-EXPORT-01（第四轮审计·低）：override 的章身份上游用**原始** chapterId 算下标（能找到章），
+// 但 sanitizeOverride 会按 200 字上限丢掉超长 id，下游导出/复制再按清洗后的身份重算 → -1，退回磁盘
+// 旧正文 —— 预览说「含当前章未保存内容」，产物却是旧版。现在命中下标后用书目里那一章的真实身份回填。
+test('A4-EXPORT-01：超长 chapter id 的未保存 override 仍能命中，产物与预览一致', async () => {
+  const dir = await mkTmp();
+  const root = path.join(dir, '书库');
+  await fs.mkdir(root, { recursive: true });
+  const bookPath = await makeBook(root);
+  // 造一个 201 字的 chapter id（手工改 / 同步盘合并 / 第三方工具可能产生）
+  const metaPath = path.join(bookPath, '书目.json');
+  const raw = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+  const longId = 'ch_' + 'i'.repeat(201);
+  raw.chapters[0].id = longId;
+  await fs.writeFile(metaPath, JSON.stringify(raw, null, 2) + '\n', 'utf8');
+
+  const override = { chapterId: longId, text: '编辑区里还没保存的新正文' };
+  const target = path.join(dir, '超长id导出.txt');
+  const host = makeHost({ targetPath: target, booksRoot: root });
+  const plan = await host.channels.get('book:export-plan')(bookPath, override, null);
+  assert.equal(plan.includedUnsaved, true, '预览要如实说「含当前章未保存内容」');
+
+  const result = await host.channels.get('book:export')(bookPath, override, null);
+  assert.equal(result.canceled, false);
+  assert.equal(result.includedUnsaved, true, '产物回执与预览同一口径');
+  const written = await fs.readFile(target, 'utf8');
+  assert.ok(written.includes('编辑区里还没保存的新正文'), '产物必须含编辑区未保存正文（不许退回磁盘旧版）');
+
+  // 复制本章同一条身份解析：修好后不许再报「找不到这一章」
+  const copied = await host.channels.get('chapter:copy-platform')(bookPath, override);
+  assert.equal(copied.empty, false, '超长 id 的复制本章也要命中');
+  assert.equal(copied.includedUnsaved, true, '复制的是编辑区那一版');
+  assert.ok(copied.chars > 0);
+});
+
+// A4U-02 接线闸门：EPUB 导出必须用**转换前**的书目身份做 identifier 种子 —— 否则无 meta.id 的书
+// 简 / 繁两档会得到两个 dc:identifier（阅读器当成两本书）。
+test('A4U-02 接线闸门：EPUB 导出把转换前 meta 的 id/title 作为 identitySeed 传下去', () => {
+  const src = require('node:fs')
+    .readFileSync(require('node:path').join(__dirname, '..', 'ipc', 'export.js'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  const metaConvertAt = src.indexOf('const exportMeta = s2tLib.convertMeta(meta, conversion);');
+  assert.ok(metaConvertAt > 0, '找不到简繁转换点');
+  const seedAt = src.indexOf("identitySeed: String(meta.id || meta.title || '')");
+  assert.ok(seedAt > metaConvertAt, 'identitySeed 要用原始 meta（不是 exportMeta）');
 });

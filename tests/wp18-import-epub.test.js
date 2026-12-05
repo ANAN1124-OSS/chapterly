@@ -123,7 +123,20 @@ test('R2 X-N6 章节目录：冲突副本不进复制 / 超限清单；真章完
   const res = await importer.importFolders(booksRoot, [src]);
   assert.equal(res.failed.length, 0, `不该失败：${JSON.stringify(res.failed)}`);
   assert.equal(res.imported.length, 1);
-  assert.deepEqual(res.skipped || [], [], '被过滤的冲突副本不该再进「超限跳过」清单');
+  // A3-IMPORT-02（第三轮审计）：冲突副本不是「超限」，但也不许静默消失 —— 逐条进 skipped
+  //（code=CONFLICT_COPY、tooLarge:false）；128 MB 的稀疏冲突副本同样只算冲突副本，不报超限。
+  const conflictSkips = (res.skipped || []).filter((entry) => entry.code === 'CONFLICT_COPY');
+  assert.deepEqual(
+    conflictSkips.map((entry) => entry.source).sort(),
+    ['003-丙-冲突副本.txt', '004-超大-冲突副本.txt'],
+    '被过滤的冲突副本要如实进 skipped（回包与磁盘一致）'
+  );
+  assert.equal(conflictSkips.every((entry) => entry.tooLarge === false), true, '冲突副本不该被报成超限');
+  assert.equal(
+    (res.skipped || []).some((entry) => entry.code === 'FILE_TOO_LARGE'),
+    false,
+    '冲突副本既不复制、也不进「超限」清单'
+  );
   const importedPath = res.imported[0].path;
   const files = (await fs.readdir(importedPath)).filter((name) => name !== storage.BOOK_FILE).sort();
   assert.deepEqual(files, ['001-甲.txt', '002-乙.txt'], '只复制真章节');

@@ -106,7 +106,9 @@ function makeHost(options = {}) {
     },
     writeTimerUi: {
       handleSystemSuspend: () => calls.push(['handleSystemSuspend']),
-      handleSystemResume: () => calls.push(['handleSystemResume'])
+      handleSystemResume: () => calls.push(['handleSystemResume']),
+      // A4-SAVEUI-02：配置广播落地后要重新应用写作时长设置（幂等）
+      applyWriteTimerConfig: () => calls.push(['applyWriteTimerConfig'])
     },
     showFormatBookProgress: record('showFormatBookProgress'),
     shelfQueryText: () => (options.shelfQuery === undefined ? '关键词' : options.shelfQuery),
@@ -245,6 +247,20 @@ test('捕获触发：超限元数据只提示「拆段 / 导入小说」，不�
   assert.ok(String(raw.calls[1][1]).includes('3100000 个字符'), '原文超长按原文长度报原因');
 });
 
+// A4-SAVEUI-02（第四轮审计·低）：别的窗口关掉「写作时长」并保存后，本窗口只刷新了 state.config，
+// 秒表仍在跑（按钮隐藏、flush 不写盘）：不可见地累计数小时，之后重开开关会把积压补记，与作者意图相反。
+// 配置广播落地后要补一次 applyWriteTimerConfig()（幂等，按最新配置停表 / 复位）。
+test('A4-SAVEUI-02：别的窗口改配置后本窗口重新应用写作时长设置（秒表停）', async () => {
+  const h = makeHost();
+  h.emit('onConfigChanged', { reason: 'config', changed: ['writeDurationEnabled'] });
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(
+    h.calls.some((item) => item[0] === 'applyWriteTimerConfig'),
+    '配置广播后要调用 writeTimerUi.applyWriteTimerConfig（实际调用：' + JSON.stringify(h.calls) + '）'
+  );
+});
+
 // ------------------------------------------------------------------ 剪贴板变化
 test('剪贴板变化：字数无效直接忽略（不提示、不刷新）', () => {
   for (const payload of [null, {}, { chars: 0 }, { chars: -1 }, { chars: 'abc' }]) {
@@ -264,6 +280,35 @@ test('剪贴板变化：单条超限给 warn 文案，不再弹「要捕获吗�
       'warn'
     ]
   ]);
+});
+
+// A4-TEXT-01（第四轮审计·低）：后台监听记不上的原因有两种 —— 字数超单条上限 / 原文（空行空格多）
+// 超队列缓冲预算。旧实现一律说「这段 N 字超过单条上限」，原文超长时把原因说错、建议的 Ctrl+Alt+V
+// 也必然失败。主进程把 tooLongBy / rawLength 一起发来，这里按原因给两句中的一句。
+test('A4-TEXT-01：原文超长（tooLongBy=raw）走「原文 N 个字符」文案，不再说成字数超限', () => {
+  const h = makeHost();
+  h.emit('onClipboardChanged', { chars: 250000, tooLarge: true, tooLongBy: 'raw', rawLength: 3100000 });
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0][0], 'toast');
+  const message = String(h.calls[0][1]);
+  assert.ok(message.includes('3100000'), '按原文长度报原因');
+  assert.ok(message.includes('字符'), '单位是字符（不是「字」）');
+  assert.equal(/250000 字超过单条上限/.test(message), false, '不许把原文超长说成字数超限');
+  assert.equal(h.calls[0][2], 'warn');
+
+  // 对照：字数超限仍是原来的文案
+  const charsCase = makeHost();
+  charsCase.emit('onClipboardChanged', { chars: 400000, tooLarge: true, tooLongBy: 'chars' });
+  assert.match(String(charsCase.calls[0][1]), /这段 400000 字超过单条上限/);
+});
+
+test('A4-TEXT-01 接线闸门：main.js 的 too-large 广播要带 tooLongBy / rawLength', () => {
+  const MAIN = require('node:fs')
+    .readFileSync(require('node:path').join(__dirname, '..', 'main.js'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  const block = MAIN.slice(MAIN.indexOf("if (!added.added && added.reason === 'too-large')"), MAIN.indexOf('const recordedPayload'));
+  assert.match(block, /tooLongBy: added\.tooLongBy/, '要把「为什么太大」原样带给界面');
+  assert.match(block, /rawLength: added\.rawLength/, '原文长度也要带（文案按它报数）');
 });
 
 test('剪贴板变化：单条超限优先于「面板开着 / 询问框开着」', () => {
@@ -359,7 +404,12 @@ test('配置变更：换根 → configChangeUi + 表单重定基；非换根先�
   const plain = makeHost();
   plain.emit('onConfigChanged', { reason: 'config', changed: ['theme'] });
   await flush();
-  assert.deepEqual(namesOf(plain.calls), ['refreshGlobalConfigFromMain', 'handleExternalConfigChange'], '非换根：先刷新 globalConfig 快照再重定基');
+  // A4-SAVEUI-02：配置落地后还要重新应用写作时长设置（停掉别窗关开关后本窗口的秒表）。
+  assert.deepEqual(
+    namesOf(plain.calls),
+    ['refreshGlobalConfigFromMain', 'handleExternalConfigChange', 'applyWriteTimerConfig'],
+    '非换根：先刷新 globalConfig 快照再重定基，最后应用写作时长设置'
+  );
 
   const bad = makeHost();
   bad.emit('onConfigChanged', null);

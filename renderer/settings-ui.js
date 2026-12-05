@@ -69,6 +69,12 @@
 
   const REQUIRED_HOST = ['$', 'state', 'api', 'call', 'toast', 'display', 'peers', 'texts', 'chaptersLib'];
 
+  // A4-SETTINGS-01：可选成员（老宿主 / 老单测没有它 = 不补自查，行为与以前一致，不新增必填契约）。
+  // 由 renderer.js 接到 configChangeUi.handleOwnBooksRootChange。
+  function ownBooksRootChangeHandler(host) {
+    return host && typeof host.onOwnBooksRootChange === 'function' ? host.onOwnBooksRootChange : null;
+  }
+
   // RPAN-C08 / RSHE-A-05：嵌套分组的契约规格。以前六个分组各写一段「判对象 + for 循环判键」的
   // 同构样板（约 25 行），现在交给 core/assert-host.js 的第四个参数统一校验（文案逐字不变：
   // `host.<path> 必须是对象` / `host.<path> 缺少 key`）。顶层成员仍留在 REQUIRED_HOST 里。
@@ -101,6 +107,8 @@
     // REQUIRED_GROUPS（RPAN-C08 / RSHE-A-05，六段样板收敛成上面的七行声明）。
     assertHost('createSettingsUi', host, REQUIRED_HOST, REQUIRED_GROUPS);
     const { $, state, api, call, toast, display, peers, texts, chaptersLib } = host;
+    // A4-SETTINGS-01：本窗口换根后的孤岛自查（可选成员，见 ownBooksRootChangeHandler 的口径）。
+    const onOwnBooksRootChange = ownBooksRootChangeHandler(host);
     const { applyEditorStyle, syncCaretParagraphFromConfig, effectiveConfig, applySidebarWidth, loadCustomFont, readDisplayForm, displaySettingsIds, caretColorLib, s2tLib, templateLib, editorLogic, applyChapterNumbering } = display;
     const { refreshStats, renderStatsChart } = peers.stats;
     const { renderDurationSettings, renderWriteTimer, applyWriteTimerConfig, writeDurationEnabled, flushWriteTimer } = peers.writeTimer;
@@ -537,7 +545,7 @@
   }
 
   // 打开设置时按已保存的路径读一次词表状态（刚选的草稿直接用 pick 返回的信息，不重读）
-  async function refreshSensitiveSettingsInfo() {
+  async function refreshSensitiveSettingsInfo(seq) {
     if (!state.sensitiveWordsDraft) {
       state.sensitiveWordsInfo = null;
       renderSensitiveSettings();
@@ -548,6 +556,9 @@
     } catch (err) {
       state.sensitiveWordsInfo = { ok: false, message: `读取词表失败：${err.message}` };
     }
+    // A4U-08（待确认→确认）：render 早于 openSettings 末尾的 A3U-07 守卫 —— 回执迟到时弹层可能
+    // 已被关掉 / 重新打开（新世代），旧链不许再往旧 / 新那一层写隐藏 DOM。调用方传 seq 时在这里就判。
+    if (seq !== undefined && (seq !== settingsOpenSeq || !settingsOpen)) return state.sensitiveWordsInfo;
     renderSensitiveSettings();
     return state.sensitiveWordsInfo;
   }
@@ -610,7 +621,7 @@
   }
 
   // 打开设置时按已保存的路径读一次校对词表状态（只读，不复制词表）
-  async function refreshProofreadSettingsInfo() {
+  async function refreshProofreadSettingsInfo(seq) {
     // 多份列表也走 words-info：旧单份路径为空（V52 的典型现场）时仍要读回份数与合计词数。
     if (!state.proofreadWordsDraft && !proofreadSettingsMulti()) {
       state.proofreadWordsInfo = null;
@@ -622,6 +633,8 @@
     } catch (err) {
       state.proofreadWordsInfo = { ok: false, message: `读取校对词表失败：${err.message}` };
     }
+    // A4U-08：同敏感词词表 —— 只在仍是同一世代且弹层开着时渲染。
+    if (seq !== undefined && (seq !== settingsOpenSeq || !settingsOpen)) return state.proofreadWordsInfo;
     renderProofreadSettings();
     return state.proofreadWordsInfo;
   }
@@ -650,12 +663,14 @@
   }
 
   // 打开设置弹层时读一次日志目录（只读；写作页的按书设置里不显示这一组）
-  async function refreshLogInfo() {
+  async function refreshLogInfo(seq) {
     try {
       state.logInfo = await call(api.logInfo);
     } catch (err) {
       state.logInfo = { error: err.message };
     }
+    // A4U-08：日志目录回执同样可能迟到到弹层关闭 / 重开之后。
+    if (seq !== undefined && (seq !== settingsOpenSeq || !settingsOpen)) return state.logInfo;
     renderLogSettings();
     return state.logInfo;
   }
@@ -865,11 +880,12 @@
       // 三者互不依赖，一次并发发起，省掉两趟串行 IPC；各自的返回值、状态字段与分区渲染都不变。
       if (state.settingsScope === 'global') {
         await Promise.all([
-          refreshSensitiveSettingsInfo(),
-          refreshProofreadSettingsInfo(),
-          refreshLogInfo()
+          refreshSensitiveSettingsInfo(seq),
+          refreshProofreadSettingsInfo(seq),
+          refreshLogInfo(seq)
         ]);
-        if (seq !== settingsOpenSeq) return state.settingsScope;
+        // A3U-07：与上面 stats 那一段同口径 —— 台账回来时弹层可能已经被取消关掉，旧链不许再写隐藏 DOM。
+        if (seq !== settingsOpenSeq || !settingsOpen) return state.settingsScope;
       }
       // 检查更新：只显示当前版本和上次检查结果（不自动联网；点按钮才检查）
       if (state.settingsScope === 'global') renderUpdateSettings();
@@ -896,6 +912,12 @@
     if (restore && state.settingsBackup) {
       state.config = state.settingsBackup;
       applyEditorStyle();
+      // A4-SETTINGS-02：预览时 loadCustomFont 已经把旧 face clear / 换成新 face；只回写配置与
+      // CSS 变量的话，编辑区会回落宋体（配置仍说 A）直到重开书。按恢复后的配置重载一次 face。
+      const restoredConfig = state.config || {};
+      if (restoredConfig.editorFont === 'custom' && restoredConfig.editorCustomFontPath) {
+        void loadCustomFont(restoredConfig.editorCustomFontPath, { silent: true });
+      }
       // 取消设置：开关 / 颜色回到打开前的生效配置（只读配置，不写盘）
       syncCaretParagraphFromConfig();
       renderWriteTimer();
@@ -1020,7 +1042,15 @@
     setSettingsActionsDisabled(true);
     try {
       const form = readDisplayForm();
-      if (state.settingsScope === 'book' && state.bookId) {
+      // A3U-06：作用域在打开设置时定下，bookId 可能在保存前丢了（书被关掉 / 渲染层状态被清）。
+      // 按书保存必须用打开时的这本书；缺 bookId 时中止并提示，绝不静默落进下面的全局写盘分支
+      //（那会把按书表单当全局默认写进 config.json）。bookId 快照也保证 await 期间不会换书。
+      const bookId = state.bookId;
+      if (state.settingsScope === 'book') {
+        if (!bookId) {
+          toast('这本书已经关闭，按书设置没有保存；请重新打开这本书后再试', 'error');
+          return;
+        }
         // 章号是书目字段（不是 bookDisplay）：先按需写 书目.json，再存显示设置
         const numberingEl = $('settings-chapter-numbering');
         const numberingWanted = numberingEl && numberingEl.value === 'volume' ? 'volume' : 'continuous';
@@ -1037,7 +1067,7 @@
             numberingWritten = true;
             if (saved && saved.meta) applyChapterNumbering(saved.meta);
           }
-          const display = await call(api.setBookDisplay, state.bookId, form);
+          const display = await call(api.setBookDisplay, bookId, form);
           displayWritten = true;
           state.bookDisplay = display || {};
           state.config = effectiveConfig();
@@ -1069,6 +1099,10 @@
       if (writeDurationEnabled() && $('settings-write-duration').checked !== true) {
         await flushWriteTimer();
       }
+      // A4-SETTINGS-01：先记下保存前的生效书架根 —— 保存成功后要判「本窗口是不是刚换了根」；
+      // 换根广播按 except 跳过发起窗口，孤岛自查只能在这里补。
+      const previousBooksRoot =
+        state.config && typeof state.config.booksRoot === 'string' ? state.config.booksRoot : '';
       const cfg = await call(api.setConfig, {
         booksRoot: $('settings-root').value.trim(),
         ...form,
@@ -1085,13 +1119,28 @@
         // 判定优先 words-info 的 multi（主进程按配置算），没读到时回落全局配置的数组长度。
         ...(proofreadSettingsMulti() ? {} : { proofreadWordsPath: (state.proofreadWordsDraft || '').trim() })
       });
-      state.globalConfig = cfg;
-      state.config = effectiveConfig();
-      applyEditorStyle();
-      syncCaretParagraphFromConfig();
-      applyWriteTimerConfig();
-      closeSettings({ restore: false });
-      toast('设置已保存（全局默认）');
+      // A3U-05：setConfig 回执落地 = 配置真的写进磁盘了。从这里往后的状态更新 / 重绘 / 关层
+      // 另起 try —— 以前它们在主 try 里，同步重绘抛错会走「保存设置失败」catch（弹层不关），
+      // 作者再点取消就把旧值写回 state，提示与磁盘真实状态相反。
+      let refreshError = null;
+      try {
+        state.globalConfig = cfg;
+        state.config = effectiveConfig();
+        applyEditorStyle();
+        syncCaretParagraphFromConfig();
+        applyWriteTimerConfig();
+      } catch (err) {
+        refreshError = err;
+      }
+      try {
+        closeSettings({ restore: false });
+      } catch (err) {
+        if (!refreshError) refreshError = err;
+      }
+      toast(
+        refreshError ? `设置已保存，但界面刷新失败：${refreshError.message}` : '设置已保存（全局默认）',
+        refreshError ? 'error' : undefined
+      );
       // RSHE-A-03：setConfig 回执落地 = 配置真的写进磁盘了。收尾刷新另起 try ——
       // 以前它们在主 try 里，收尾同步渲染抛错会走到 catch 报「保存设置失败」，
       // 而弹层已关、配置已落盘，提示与磁盘真实状态相反（按书链路 1021-1033 行早就这么分流了）。
@@ -1102,6 +1151,18 @@
         await refreshProofreadWordList();
       } catch (err) {
         toast(`设置已保存，但刷新书架 / 词表状态失败：${err.message}`, 'error');
+      }
+      // A4-SETTINGS-01：本窗口自己换了书架根时自查当前书是否已成孤岛（还在旧根下 = 以后保存会被
+      // BAD_PATH 拦下）。判据 / 提示 / 救稿出口复用 config-change-ui 的同一条路径；自查失败只提示、
+      // 不反悔（配置已经落盘）。
+      if (onOwnBooksRootChange && cfg && typeof cfg.booksRoot === 'string' && previousBooksRoot) {
+        if (previousBooksRoot !== cfg.booksRoot) {
+          try {
+            await onOwnBooksRootChange({ previousRoot: previousBooksRoot, booksRoot: cfg.booksRoot });
+          } catch (err) {
+            toast(`书架目录已更换，但孤岛检查失败：${err.message}`, 'error');
+          }
+        }
       }
     } catch (err) {
       toast(`保存设置失败：${err.message}`, 'error');
@@ -1239,7 +1300,15 @@
         const picked = await call(api.pickFont);
         if (!picked || picked.canceled || !picked.path) return;
         const ok = await loadCustomFont(picked.path);
-        if (!ok) return;
+        if (!ok) {
+          // A4-SETTINGS-02：加载失败时新 face 寄存器里没有、旧 face 又被 clear 了 —— 按当前生效配置
+          // 重载一次，避免编辑区在预览失败后一直回落宋体。
+          const current = state.config || {};
+          if (current.editorFont === 'custom' && current.editorCustomFontPath) {
+            await loadCustomFont(current.editorCustomFontPath, { silent: true });
+          }
+          return;
+        }
         state.settingsFontDraft = { path: picked.path, name: picked.name };
         $('settings-font-name').value = picked.name;
         $('settings-font').value = 'custom';

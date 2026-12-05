@@ -295,3 +295,70 @@ test('IPC-02：删除持锁在途时另一窗口的 book:open 必须排队，不
     storage.releaseOpenBookPath(bookPath);
   }
 });
+
+// A4-SHELF-03（第四轮审计·低）：主进程对每一次 book:open 都 registerOpenBook；渲染层把后到的旧回包
+// 判 STALE 时只 return，不回滚已经完成的登记 —— 登记表里本窗口开着 A，界面显示 B；别的窗口打开 A
+// 被拒且焦点被抢，写操作被 CROSS_WINDOW_BUSY 拒，直到本窗口下次成功开书 / 回书架 / 关窗。
+// 现在 book:open 入口给每扇窗口记自增请求号，只有「仍是该窗口最新一次请求」的回包才登记。
+test('A4-SHELF-03：连点两本书时只有最新一次 book:open 登记（旧回包不抢登记）', async () => {
+  const root = await mkTmp();
+  const { path: bookA } = await storage.createBook(root, '甲书');
+  const { path: bookB } = await storage.createBook(root, '乙书');
+  let releaseA = () => {};
+  const gateA = new Promise((resolve) => {
+    releaseA = resolve;
+  });
+  let markAStarted = () => {};
+  const aStarted = new Promise((resolve) => {
+    markAStarted = resolve;
+  });
+  const delayedStorage = Object.create(storage);
+  delayedStorage.openBook = async (...args) => {
+    if (String(args[0]) === String(bookA)) {
+      markAStarted();
+      await gateA;
+    }
+    return storage.openBook(...args);
+  };
+  const channels = makeHost(root, { storage: delayedStorage });
+
+  try {
+    const openingA = channels.get('book:open')(bookA);
+    await aStarted;
+    // B 快、先完成：这是作者最后点的那一本，登记应当落到 B
+    await channels.get('book:open')(bookB);
+    assert.equal(storage.findOpenBookWindow(bookB), 'win-a', '最新一次请求照常登记');
+
+    releaseA();
+    await openingA;
+    assert.equal(storage.findOpenBookWindow(bookB), 'win-a', 'B 的登记必须还在');
+    assert.equal(
+      storage.findOpenBookWindow(bookA),
+      null,
+      'A 是过期回包：不许登记（否则别的窗口打开 A 会被误拒，写操作也会 CROSS_WINDOW_BUSY）'
+    );
+  } finally {
+    storage.releaseOpenBook('win-a');
+  }
+});
+
+// A4U-07（待确认→确认）：?open= 的第二窗口崩溃重载会重新跑启动自动开书，预登记不能先无条件释放
+// （释放到自动开书成功之间的空窗会被别的窗口抢走这本书 / 反过来顶掉对方）。
+test('A4U-07 静态闸门：?open= 重载时不先释放预登记，失败仍由 StartupOpenNeedsRelease 回滚', () => {
+  const main = require('node:fs')
+    .readFileSync(require('node:path').join(__dirname, '..', 'main.js'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  const start = main.indexOf('if (reloaded) {');
+  assert.ok(start > 0, '找不到 did-finish-load 的重载分支');
+  const block = main.slice(start, start + 1200);
+  assert.match(block, /searchParams\.has\('open'\)/, '要按 URL 的 open 参数判断');
+  assert.match(block, /if \(!hasStartupOpen\) \{[\s\S]{0,240}?storage\.releaseOpenBook\(session\.id\)/, '只有非 ?open= 重载才先释放');
+  const renderer = require('node:fs')
+    .readFileSync(require('node:path').join(__dirname, '..', 'renderer', 'renderer.js'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  assert.match(
+    renderer,
+    /startupOpenNeedsRelease\(started\)[\s\S]{0,400}?call\(api\.releaseBook\)/,
+    '自动开书失败仍要回滚预登记'
+  );
+});

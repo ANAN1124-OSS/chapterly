@@ -330,6 +330,52 @@ test('正文索引：整本建位图按批累积，跨批边界结果与整本�
   assert.equal(body.includes('missingText'), true);
 });
 
+// A3-SEARCH-01（第三轮审计·低）：某章永久读不出正文（> 128 MB / > 3000 万字符 / 长期被独占）时，
+// buildBookEntry 返回空位图，但 bloomOmitted / bloomDropped 都是 false —— 下一趟深度校验的复用门槛
+// 只认这三种「没有位图」的状态，于是每次都整本重读到同一坏章，永不收敛（坏章越靠后每次重读越多；
+// 这本书每次搜索还都要逐章读盘核对）。这条结论必须粘住：与「双字太多主动放弃」同一口径，只降速
+// 不漏报；坏章修好（信封变化）时会自然重建。
+test('A3-SEARCH-01：坏章让位图作废的结论要复用，下一趟校验不再整本重读', async () => {
+  const base = await mkTmp();
+  const { booksRoot } = await makeWorld(base);
+  const { bookPath } = await makeBook(booksRoot, '坏章书', '坏章书', [
+    { name: '一', text: '第一段正文。' },
+    { name: '二', text: '第二段正文（永远读不出来）。' },
+    { name: '三', text: '第三段正文。' }
+  ]);
+  const meta = await readMeta(bookPath);
+  const badFile = meta.chapters[1].file;
+  const originalLoad = storage.loadChapterText;
+  let reads = 0;
+  storage.loadChapterText = async (target, file) => {
+    reads += 1;
+    if (file === badFile) throw new Error('模拟永久读不出来');
+    return originalLoad(target, file);
+  };
+  try {
+    const first = await search.buildBookEntry(bookPath, '坏章书', null, {});
+    assert.equal(first.entry.bloom, '', '读不了正文 → 不给位图');
+    assert.equal(first.entry.bloomOmitted, true, '「读正文失败 → 不用位图」必须落成可复用的粘性结论');
+    assert.equal(first.rebuilt, true);
+
+    // 第二趟 = 深度校验的常态：书目 / 章节信封全没变、本趟不复核指纹
+    reads = 0;
+    const second = await search.buildBookEntry(bookPath, '坏章书', first.entry, { recheckHashes: false });
+    assert.equal(second.rebuilt, false, '没有变化 → 复用上一版结论');
+    assert.equal(second.entry.bloomOmitted, true, '复用后仍是「这本书当候选、逐章核对」');
+    assert.equal(reads, 0, `第二趟不许再整本重读（实际读了 ${reads} 章）`);
+
+    // 坏章修好（信封变化：mtime / size 都变）→ 必须重建出真位图，不会被粘性结论永久锁死
+    storage.loadChapterText = originalLoad;
+    await fs.appendFile(path.join(bookPath, badFile), '补写的一段正文。', 'utf8');
+    const fixed = await search.buildBookEntry(bookPath, '坏章书', second.entry, {});
+    assert.notEqual(fixed.entry.bloom, '', '坏章恢复且信封变化 → 重新建位图');
+    assert.equal(fixed.entry.bloomOmitted, false);
+  } finally {
+    storage.loadChapterText = originalLoad;
+  }
+});
+
 // V107（v1.8.0 WP-21）：lastModified 以前写 `Math.max(metaMtimeMs, ...chapters.map(...), 0)` ——
 // 把整个章节数组展开成函数实参，10 万+ 章时抛 RangeError，又被 buildBookEntry 外层吞成
 // 「这本书不建索引」（书还在书架上却搜不到）。现在改循环累加：这里用 20 万条假章节钉住

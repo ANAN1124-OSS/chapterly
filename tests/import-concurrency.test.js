@@ -224,8 +224,12 @@ test('X-N2 C6：并发同名导入、一方失败 → 成功的书完整，失�
   assert.equal(goodMeta.chapters.length, 6, '成功方不许被失败方的清理删掉内容');
 
   assert.equal(bad.imported.length, 0);
-  assert.equal(bad.failed.length, 1, '失败方要如实记 failed');
-  assert.match(bad.failed[0].message, /同步冲突副本/);
+  // A3-IMPORT-06（第三轮审计·低）：只含同步冲突副本的来源是「跳过」（NO_FILES 归 skipped），
+  // 不是「复制失败」—— 文案仍要保留「同步冲突副本」这条可操作线索。
+  assert.equal(bad.failed.length, 0, `这是跳过，不是复制失败：${JSON.stringify(bad.failed)}`);
+  assert.equal(bad.skipped.length, 1, `失败方要如实记跳过：${JSON.stringify(bad.skipped)}`);
+  assert.equal(bad.skipped[0].code, 'NO_FILES');
+  assert.match(bad.skipped[0].reason, /同步冲突副本/);
   assert.deepEqual(await stagingLeftovers(booksRoot), [], '失败方只许清自己的暂存');
   const books = await storage.listBooks(booksRoot);
   assert.equal(books.length, 1, '书架上只有成功的那一本');

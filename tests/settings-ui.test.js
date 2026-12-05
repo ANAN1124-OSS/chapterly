@@ -400,6 +400,23 @@ test('M16（SS-05）：连点「设置」只跑一条打开链；打开链在途
   assert.equal(closed.dom.map.get('settings-backdrop').classList.contains('hidden'), true);
 });
 
+// A3U-07（第三轮审计·待确认）：打开链在「台账读取」往返期间被取消时，旧实现只比世代
+//（seq !== settingsOpenSeq），不比 settingsOpen —— 弹层已经关了，旧链回来仍会 renderUpdateSettings
+// 往隐藏 DOM 里写版本 / 状态。改成与 stats 那段相同的双条件。
+test('A3U-07：台账等待期间关掉弹层，旧链回来不再写更新区块（隐藏 DOM）', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const ctx = build({ view: 'shelf', bookId: null, config: { booksRoot: '/书库' }, infoGate: gate });
+  const opening = ctx.ui.openSettings({ scope: 'global' });
+  for (let i = 0; i < 3; i += 1) await flush();
+  assert.equal(ctx.calls.logInfo, 1, '前提：打开链已经停在台账读取');
+  assert.equal(ctx.dom.map.get('settings-update-version').textContent, '', '台账回来之前更新区块还没写');
+  ctx.ui.closeSettings();
+  release();
+  await opening;
+  assert.equal(ctx.dom.map.get('settings-update-version').textContent, '', '弹层已关：旧链不许再往隐藏 DOM 写版本');
+});
+
 // V34：设置面板打开时三份台账（词表 / 校对词表 / 日志目录）互不依赖——要并发发起，不许一个等一个。
 test('打开设置：三份台账读取并发发起（不串行等）', async () => {
   let release;

@@ -213,6 +213,24 @@ test('打开：队列非空 → 直接列表（previewText 来自 list / 序号 
     assert.equal(ctx.dom.map.get('capture-queue-empty').classList.contains('hidden'), true);
   }));
 
+// A4-TEXT-02（第四轮审计·低）：主进程按统一采集上限拒了这次读剪贴板 —— 回包只有元数据（没有
+// text）。面板要照同一句「太长」文案说明，不能把空正文当成「剪贴板里没有文字」。
+test('A4-TEXT-02：读剪贴板超限（无正文）→ 提示原因、不把空串当「剪贴板没有文字」', async () => {
+  const ctx = build({ queue: [], clipboardPayload: { tooLarge: true, reason: 'raw', chars: null, rawLength: 3100000 } });
+  const ui = captureUiModule.create(ctx.host);
+  const result = await ui.open();
+  assert.equal(result.tooLarge, true, '回执要能分辨这是「太长」而不是别的失败');
+  assert.ok(
+    ctx.log.some((item) => item.startsWith('toast:warn:') && item.includes('原文') && item.includes('字符')),
+    '按原文长度提示（' + ctx.log.join(' | ') + '）'
+  );
+  assert.equal(
+    ctx.log.some((item) => item.includes('剪贴板里没有文字')),
+    false,
+    '不许把超限说成空剪贴板'
+  );
+});
+
 test('打开：传入原文 → 只有 pending 一条；空白原文 / 空剪贴板 toast 且不开面板', () =>
   withFakeDocument(async () => {
     const ctx = build({ queue: [{ text: QUEUE_A }] });

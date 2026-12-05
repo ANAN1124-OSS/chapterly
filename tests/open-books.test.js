@@ -183,6 +183,57 @@ test('保存前校验：书目读不出来 → 阻止保存（解析失败给出
   assert.match(broken.message, /修复/);
 });
 
+// A4-STORAGE-02（第四轮审计·低）：书目读不出来不只有「被删了」一种现场 —— 权限 / 被占用 /
+// 超限 / 格式坏都要按 metaCode 分档：损坏类指向「修复这本书」，占用类保留原错误码并给出可执行下一步。
+// 旧实现把除 PARSE_ERROR 以外的一切都说成 BOOK_MISSING「书目已经不在了」，会诱导作者拿更旧的 .bak
+// 去覆盖当前书目。
+test('A4-STORAGE-02：书目读失败按 metaCode 分档 —— 占用不回 BOOK_MISSING，损坏类指向修复', () => {
+  const busy = openBooks.verifySaveTarget({
+    bookPath: BOOK_A,
+    bookExists: true,
+    meta: null,
+    metaCode: 'EBUSY',
+    chapterId: 'ch_001',
+    chapterExists: true
+  });
+  assert.equal(busy.ok, false);
+  assert.equal(busy.code, 'EBUSY', '权限 / 占用要保留原错误码');
+  assert.match(busy.message, /占用|重试|权限/, '要讲清「关掉占用程序后重试」');
+  assert.doesNotMatch(busy.message, /已经不在了|影子文件/, '不许把被占用说成被删');
+
+  const tooLarge = openBooks.verifySaveTarget({
+    bookPath: BOOK_A,
+    bookExists: true,
+    meta: null,
+    metaCode: 'META_TOO_LARGE',
+    chapterId: 'ch_001',
+    chapterExists: true
+  });
+  assert.equal(tooLarge.code, 'META_TOO_LARGE', '超限是书目的问题，不是书没了');
+  assert.match(tooLarge.message, /修复/, '损坏类要指向修复入口');
+
+  const tooMany = openBooks.verifySaveTarget({
+    bookPath: BOOK_A,
+    bookExists: true,
+    meta: null,
+    metaCode: 'META_TOO_MANY_CHAPTERS',
+    chapterId: 'ch_001',
+    chapterExists: true
+  });
+  assert.equal(tooMany.code, 'META_TOO_MANY_CHAPTERS');
+  assert.match(tooMany.message, /修复/);
+
+  const gone = openBooks.verifySaveTarget({
+    bookPath: BOOK_A,
+    bookExists: true,
+    meta: null,
+    metaCode: 'NO_BOOK',
+    chapterId: 'ch_001',
+    chapterExists: true
+  });
+  assert.equal(gone.code, openBooks.CODE.BOOK_MISSING, '真的没有书目才回 BOOK_MISSING');
+});
+
 test('保存前校验：章节已不在书目里 → 阻止保存', () => {
   const meta = { chapters: [{ id: 'ch_001', file: '001-未命名.txt' }] };
   const result = openBooks.verifySaveTarget({
@@ -363,10 +414,52 @@ test('KNOWN-SINGLE：第二个实例的处置（有窗口聚焦 / 启动建窗�
   const block = main.slice(at, at + 1400);
   assert.match(block, /openBooksLib\.secondInstanceAction\(\{/, 'second-instance 要走唯一判据');
   assert.match(block, /startupPending: startupWindowPending/, '判据要读启动建窗在途标记');
-  assert.match(main, /let startupWindowPending = false;/, '要声明启动建窗标记');
   assert.match(
     main,
-    /startupWindowPending = true;[\s\S]{0,120}?await createWindow\(\{ runAutomationFlow: true \}\)/,
-    '建窗前把标记置位'
+    /let startupWindowPending = true;/,
+    '拿到单实例锁起到第一扇窗建好之前都在途（第二实例可能早于 whenReady 回调）'
   );
+  // A3-MAIN-01（第三轮审计·中）：置位必须覆盖 whenReady 整段启动清理 —— getConfig / 崩溃草稿会话 /
+  // userData 孤儿回收 / 导出目录回收（≤2s）/ 导入暂存回收（≤2s）期间 windowSessions 还是空的，
+  // 第二次双击会判 create 再开一扇窗。旧断言只钉「createWindow 前 120 字符」，恰好漏掉这一段
+  // （置位点贴着 createWindow 放），会静默复发 —— 现在钉「whenReady 回调第一行」+ 建窗后复位。
+  assert.match(
+    main,
+    /app\.whenReady\(\)\.then\(async \(\) => \{\s*\n\s*startupWindowPending = true;/,
+    'whenReady 回调第一行就置位（覆盖后面整段启动清理）'
+  );
+  assert.match(
+    main,
+    /startupWindowPending = true;[\s\S]{0,8000}?await createWindow\(\{ runAutomationFlow: true \}\)/,
+    '建窗前全程保持在途标记'
+  );
+  assert.match(
+    main,
+    /await createWindow\(\{ runAutomationFlow: true \}\);\s*\n\s*startupWindowPending = false;/,
+    '启动建窗成功后复位'
+  );
+  assert.match(main, /startupWindowPending = false;[\s\S]{0,300}?app\.exit\(1\)/, '建窗失败先复位再退出');
+  // second-instance 自己建的那扇窗同样在途：共用同一个标记，建窗期间再来的实例不许再开一扇。
+  assert.match(
+    main,
+    /action === 'create'\) \{[\s\S]{0,300}?startupWindowPending = true;[\s\S]{0,300}?createWindow\(\{ runAutomationFlow: false \}\)/,
+    'second-instance 建窗共用在途标记'
+  );
+});
+
+// A3-MAIN-02（第三轮审计·低）：崩溃 / 无响应后的自动 reload 让新文档从书架起步（渲染层状态没了），
+// 但主进程的「打开登记」还挂着这本书 —— 别的窗口对它改名 / 删除 / 新窗口打开都被 CROSS_WINDOW_BUSY
+// 拒掉，切过去只有书架。重载（非首次加载）即视为回到书架：释放登记 + 清书 id + 标题栏配色回全局主题；
+// 脏状态归零的既有语义（CLOSE-02）不变。
+test('A3-MAIN-02：崩溃自动重载回书架后释放打开登记', () => {
+  const fs = require('node:fs');
+  const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const at = main.indexOf("webContents.on('did-finish-load'");
+  assert.ok(at > 0, '找不到 did-finish-load 处理器');
+  const block = main.slice(at, at + 1400);
+  assert.match(block, /session\.dirty = false;/, '脏状态归零的既有语义不变（CLOSE-02）');
+  assert.match(block, /reloaded|didLoadOnce|loadedOnce/, '必须区分首次加载与崩溃重载（首次加载不能释放）');
+  assert.match(block, /storage\.releaseOpenBook\(session\.id\)/, '重载回书架必须释放打开登记');
+  assert.match(block, /session\.bookId = ''/, '书 id 一起清掉（标题栏配色回全局主题）');
+  assert.match(block, /applyWindowChrome\(session\)/, '标题栏配色跟着刷新');
 });

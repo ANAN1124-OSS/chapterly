@@ -229,18 +229,20 @@
       return;
     }
     const truncatedNote = payload.truncated ? '（明细只列出一部分）' : '';
+    // A4U-10：正文超过 100 万字只检查了前 100 万字，如实说明（与校对 B4 同一口径）。
+    const tooLargeNote = payload.tooLarge ? '（正文超过 100 万字，只检查了前 100 万字）' : '';
     const words = sensitiveWordSummary(payload);
     if (payload.scope === 'book') {
       const skipped = Number(payload.skippedChapters) || 0;
       summary.textContent = payload.total
-        ? `全书 ${payload.chapterCount} 章命中 ${payload.total} 处，涉及 ${payload.chapterHitCount} 章、${payload.wordHitCount} 个词${words}${truncatedNote}`
+        ? `全书 ${payload.chapterCount} 章命中 ${payload.total} 处，涉及 ${payload.chapterHitCount} 章、${payload.wordHitCount} 个词${words}${truncatedNote}${tooLargeNote}`
         : `全书 ${payload.chapterCount} 章没有命中词表里的词${
             skipped ? `（跳过 ${skipped} 个缺文件的章节）` : ''
           }`;
       return;
     }
     summary.textContent = payload.total
-      ? `本章命中 ${payload.total} 处，涉及 ${payload.wordHitCount} 个词${words}${truncatedNote}`
+      ? `本章命中 ${payload.total} 处，涉及 ${payload.wordHitCount} 个词${words}${truncatedNote}${tooLargeNote}`
       : '本章没有命中词表里的词（只按你的词表做字面匹配，不判断文字好坏）';
   }
 
@@ -518,7 +520,19 @@
   }
 
 
+    // A4-PANEL-03：与校对同一条口径 —— 切章后「本章」预检明细作废并提示重新检查（整本结果不动）。
+    function invalidateChapterScopedSensitive() {
+      if (sensitiveScope() !== 'current') return false;
+      if (!state.sensitive || state.sensitive.scope === 'book') return false;
+      state.sensitive = null;
+      $('sensitive-results').innerHTML = '';
+      $('sensitive-summary').textContent =
+        '已经切到另一章：上一章的预检结果已作废，点「开始预检」重新检查这一章';
+      return true;
+    }
+
     return {
+      invalidateChapterScopedSensitive,
       sensitiveWordListText,
       refreshSensitiveWordList,
       openSensitivePanel,

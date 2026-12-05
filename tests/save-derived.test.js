@@ -73,7 +73,8 @@ test('统计写盘失败不阻塞保存：recordSaveChars 把拒绝收成结果�
 test('静态闸门：保存链 4 项派生失败各记一条 warn 日志（固定错误码）', () => {
   const body = between(SAVE, "handleBook('chapter:save'", '\n  }, { mutation: MUTATION.SAVE });');
   const calls = body.match(/logError\('save-derived', [^)]*, \{ level: 'warn', code: '[A-Z_]+' \}\)/g) || [];
-  assert.equal(calls.length, 4, `4 个 catch 各要一条 warn：${calls.join(' / ')}`);
+  // 4 项派生失败各一条；A4U-04 在 META_MISSING 分支另加一条统计兜底留痕（同码第 2 处），所以是 5 处。
+  assert.equal(calls.length, 5, `4 项派生失败 + A4U-04 的 META_MISSING 统计兜底各要一条 warn：${calls.join(' / ')}`);
   for (const code of [
     'CHARS_BASELINE_MISSING',
     'SNAPSHOT_FAILED',
@@ -84,11 +85,13 @@ test('静态闸门：保存链 4 项派生失败各记一条 warn 日志（固�
     assert.ok(calls.some((line) => line.includes(`level: 'warn'`)), `${code} 应是 warn 级别`);
   }
   // 4 处派生失败都只是「记日志 + 带回原因」，不许把保存改判成失败：整个保存体里的 throw 只有
-  // 两处，都是「正文已落盘」的收尾 —— WP1（E-N1）的 META_CHANGED 与 A7 的 META_SAVE_FAILED
-  // （后者带 bodySaved 部分成功语义，不变）。
+  // 三处，都是「正文已落盘」的收尾 —— WP1（E-N1）的 META_CHANGED、A3-STORAGE-05 的 META_MISSING
+  // （书目被删 / 移走，与「被改过」分开回码）与 A7 的 META_SAVE_FAILED（后者带 bodySaved 部分成功
+  // 语义，不变）。
   const throws = body.match(/throw\s/g) || [];
-  assert.equal(throws.length, 2, '派生失败不许重抛；保存体里只该保留「正文已落盘」的两处 throw');
+  assert.equal(throws.length, 3, '派生失败不许重抛；保存体里只该保留「正文已落盘」的三处 throw');
   assert.match(body, /code: 'META_CHANGED'/);
+  assert.match(body, /code: 'META_MISSING'/);
   assert.match(body, /code: 'META_SAVE_FAILED', bodySaved: true/);
 });
 

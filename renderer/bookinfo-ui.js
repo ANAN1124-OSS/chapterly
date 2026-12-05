@@ -73,6 +73,10 @@
   // 只比引用认不出这是两次打开：在飞保存的收尾会通过 stale 检测、关掉新弹层并吞掉新输入。
   // open / close 各推进一次，保存收尾按令牌判断自己是否已经过期。
   let bookInfoSession = 0;
+  // A3-BOOKINFO-01（第三轮审计·中）：开窗时的书籍信息快照。保存时只提交**相对这一版改过**的字段 ——
+  // 旧实现把表单四个字段整份回写，存储层「读最新书目再合并」的防覆盖意图被废掉：另一个窗口刚存进
+  // 书目的作者 / 分组 / 标签 / 简介会被开窗快照的旧值静默盖回去（界面还提示「已保存」）。
+  let bookInfoBaseline = null;
   // B14（v1.8.0 WP-29）：分组 / 标签下拉的内容签名。renderShelf 每次刷新（保存 / 索引进度 /
   // 统计）都会调 renderShelfGroupBar；下拉选项只由「分组名 + 计数 + 标签名 + 计数」决定，
   // 签名没变就不重建 innerHTML —— 否则下拉正展开时会被整段重绘打断。
@@ -110,6 +114,8 @@
     state.bookInfoBook = book;
     bookInfoSession += 1; // RSHE-B-02：这是一次新的弹层会话（同一本书关掉再重开也算）
     const info = bookInfoLib.readBookInfo(book);
+    // A3-BOOKINFO-01：记下这一版，保存时据此只提交真的改过的字段。
+    bookInfoBaseline = info;
     $('bookinfo-book').textContent = `《${book.title || book.folder || ''}》`;
     $('bookinfo-book').title = book.path || '';
     $('bookinfo-author').value = info.author;
@@ -131,6 +137,7 @@
 
   function closeBookInfoDialog() {
     bookInfoSession += 1; // RSHE-B-02：关掉即作废在飞保存的收尾
+    bookInfoBaseline = null; // A3-BOOKINFO-01：快照只在这一次弹层会话里有效
     state.bookInfoBook = null;
     $('bookinfo-backdrop').classList.add('hidden');
     $('bookinfo-error').textContent = '';
@@ -143,6 +150,22 @@
       tags: $('bookinfo-tags').value,
       brief: $('bookinfo-brief').value
     };
+  }
+
+  // A3-BOOKINFO-01：表单 → 只含「相对开窗快照真的改了」的字段。
+  // 与 readBookInfo 同一套清洗口径逐字段比对（不是拿原始输入比，尾随空格 / 标签重复不会被当成修改）；
+  // 标签逐元素比（不 join —— 标签里带分隔符时 join 会误判「没变」）。
+  function bookInfoPatchFromForm(form, baseline) {
+    const tags = bookInfoLib.sanitizeTags(form.tags);
+    const next = bookInfoLib.readBookInfo({ author: form.author, group: form.group, brief: form.brief, tags });
+    const patch = {};
+    for (const key of ['author', 'group', 'brief']) {
+      if (next[key] !== baseline[key]) patch[key] = next[key];
+    }
+    const sameTags =
+      tags.length === baseline.tags.length && tags.every((tag, index) => tag === baseline.tags[index]);
+    if (!sameTags) patch.tags = next.tags;
+    return patch;
   }
 
   async function saveBookInfoDialog() {
@@ -165,14 +188,19 @@
     const sessionAtStart = bookInfoSession;
     try {
       const form = readBookInfoForm();
-      // 标签先按应用规则清洗（去空 / 去重 / 最多 10 个），免得作者以为自己存了 15 个
-      const tags = bookInfoLib.sanitizeTags(form.tags);
-      const result = await call(api.updateBookInfo, book.path, {
-        author: form.author,
-        brief: form.brief,
-        group: form.group,
-        tags
-      });
+      // A3-BOOKINFO-01：只提交相对「开窗时那一版」改过的字段 —— 没改的字段一个都不发给存储层，
+      // 另一窗口刚存的作者 / 分组 / 标签 / 简介就不会被这次保存的陈旧快照静默回退。
+      // （清洗口径见 bookInfoPatchFromForm：标签去空 / 去重 / 最多 10 个，与 readBookInfo 同源。）
+      const baseline = bookInfoBaseline || bookInfoLib.readBookInfo(book);
+      const patch = bookInfoPatchFromForm(form, baseline);
+      if (!Object.keys(patch).length) {
+        // 一个字段都没改：不写盘、不报错（旧行为由存储层 sameBookInfo 判「没有变化」，这里提前判掉）。
+        closeBookInfoDialog();
+        toast('书籍信息没有变化');
+        await refreshShelf();
+        return { ok: true, changed: false };
+      }
+      const result = await call(api.updateBookInfo, book.path, patch);
       // V75：await 期间作者可能已经关掉 A 的弹层、打开了 B（甚至换了同一本书的另一次编辑）。
       // 身份不一致说明这次保存的「收尾」已经过期：不关窗、不提示、不刷新书架，交给当前弹层。
       // RSHE-B-02：同一本书的「关掉再重开」也必须判过期 —— 只比 book 引用认不出两次打开。
@@ -1073,6 +1101,46 @@
     return cursor || null;
   }
 
+  // A3-RENDER-01：控件身份指纹 —— 标签 + 类名 + data-* 键值。章名按钮靠 data-chapter-index
+  // 区分是哪一章，所以逐值比对（只比标签 / 类名会让「另一章的按钮」也过关，按 Enter 就开错章）。
+  // 不比文本：文本是数据（书名 / 章名会变），只比结构身份。
+  function controlIdentity(node) {
+    if (!node || !node.tagName) return null;
+    const data = {};
+    const source = node.dataset || {};
+    for (const key of Object.keys(source)) data[key] = String(source[key]);
+    return {
+      tag: String(node.tagName).toLowerCase(),
+      className: String(node.className || ''),
+      data
+    };
+  }
+
+  function sameControlIdentity(left, right) {
+    if (!left || !right) return false;
+    if (left.tag !== right.tag || left.className !== right.className) return false;
+    const keys = Object.keys(left.data);
+    if (keys.length !== Object.keys(right.data).length) return false;
+    return keys.every((key) => left.data[key] === right.data[key]);
+  }
+
+  // 结构变了时按身份在新卡里找回同一个控件；命中不止一个就不猜（返回 null，调用方退回聚焦书卡）。
+  function findControlByIdentity(root, identity) {
+    if (!root || !identity) return null;
+    let found = null;
+    const stack = [root];
+    while (stack.length) {
+      const node = stack.pop();
+      if (node !== root && sameControlIdentity(identity, controlIdentity(node))) {
+        if (found) return null;
+        found = node;
+      }
+      const children = node.children || [];
+      for (let index = children.length - 1; index >= 0; index -= 1) stack.push(children[index]);
+    }
+    return found;
+  }
+
   // RSHE-C-01：shelf:changed 的单卡增量以前只更新数据层，书卡 DOM 仍由 renderShelf 整块重建
   // （书多时白建 N 张卡，焦点 / 滚动位置也会丢）。这里只换那一张卡：筛选集与顺序都没变时
   // 返回 true；书被筛掉 / 排序改变 / 当前是空态时返回 false，调用方退回整表渲染。
@@ -1100,13 +1168,22 @@
     if (!fresh) return false;
     const oldCard = domCards[at];
     // A2-FOCUS-01：换卡前记下卡内焦点（如果有），换完在新卡的同一位置恢复。
+    // A3-RENDER-01：索引路径只保证「位置」，不保证「还是那个控件」——书卡子节点会随数据增减
+    //（分组 / 作者 / 简介行、冲突徽标、章节命中行、修复按钮），同一个索引可能落到另一章的按钮
+    // 或不可聚焦的 div 上。所以先按身份（标签 + 类名 + data-*）核对，再在子树里按身份找回；
+    // 找不到原控件就退回聚焦新卡本身（tabIndex=0，键盘仍停在这本书上），绝不猜。
     const docRef = typeof document !== 'undefined' && document ? document : null;
     const active = docRef && docRef.activeElement ? docRef.activeElement : null;
     const focusPath = active && isInsideSubtree(oldCard, active) ? childIndexPath(oldCard, active) : null;
+    const focusIdentity = focusPath ? controlIdentity(active) : null;
     oldCard.replaceWith(fresh);
     if (focusPath) {
       const restored = nodeAtChildPath(fresh, focusPath);
-      if (restored && typeof restored.focus === 'function') restored.focus();
+      const target = restored && sameControlIdentity(focusIdentity, controlIdentity(restored))
+        ? restored
+        : findControlByIdentity(fresh, focusIdentity);
+      if (target && typeof target.focus === 'function') target.focus();
+      else if (typeof fresh.focus === 'function') fresh.focus();
     }
     grid.dataset.renderSignature = shelfRenderSignature(shelfQueryText(), rows, infoOf);
     // 继续写作卡 / 分组条 / 搜索命中数 / 窗口标题都跟这一本书有关，单卡路径也要刷新

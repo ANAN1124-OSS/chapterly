@@ -19,7 +19,12 @@
 // 归反斜杠。这里不再自留 pathLib / pathKey —— 判「是不是同一个路径」的实现在全仓只有一份。
 const { pathKey } = require('./path-utils');
 // 五-M28（CI-5）：bookDisplay 的条目数上限与 core/config.js 共用同一个常量（那里是唯一声明处）。
-const { BOOK_DISPLAY_MAX } = require('./config');
+const { BOOK_DISPLAY_MAX, WORDLIST_MAX } = require('./config');
+
+// A3-CONFIG-03（2026-11-30 第三轮审计）：patch 的键数上限。正常设置表单一次只带固定几十个键
+// （bookDisplay 是一整个键、bookGroups 的增量是数组），几百个键只可能来自被注入的渲染层；
+// 超限整份拒绝，避免 filterPathPatch 逐键构造结果、以及后续 sanitize / 深拷贝白做。
+const MAX_PATCH_KEYS = 200;
 
 // 需要来源校验的字段（审计结论本身：以后往 config 里加「路径」字段必须加到这里）
 // C1（审计 S1）：补上自定义字体路径。原来它不在白名单里，config:set / book:set-display 原样透传，
@@ -64,6 +69,9 @@ function pickedPaths(value) {
 // 伪造条目丢掉；只要丢过条目就回字段名（不放行整段死字段）；一条都不剩时整个字段不生效（保留旧值）。
 function filterWordlistPatch(value, currentValue, pickedValue) {
   if (!Array.isArray(value)) return { value: null, rejected: true };
+  // A3-CONFIG-03：先看长度再展开 —— 50 万项输入不该让主进程逐项 path.resolve。
+  // 正常 UI 最多 WORDLIST_MAX 条；超限整字段不生效（保留原值），与「坏条目全被拒」同口径。
+  if (value.length > WORDLIST_MAX) return { value: null, rejected: true };
   const current = Array.isArray(currentValue) ? currentValue : [];
   const picked = pickedPaths(pickedValue);
   const out = [];
@@ -96,9 +104,12 @@ function filterPathPatch(patch, options = {}) {
   const source = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
   const current = options.current && typeof options.current === 'object' ? options.current : {};
   const picked = options.picked && typeof options.picked === 'object' ? options.picked : {};
+  const keys = Object.keys(source);
+  // A3-CONFIG-03：键数体量闸 —— 几十万未知键的 patch 整份不生效（只回一条标记，不逐键记日志）。
+  if (keys.length > MAX_PATCH_KEYS) return { patch: {}, rejected: ['patch（键数超限）'] };
   const result = {};
   const rejected = [];
-  for (const key of Object.keys(source)) {
+  for (const key of keys) {
     if (!GUARDED_PATH_FIELDS.includes(key)) {
       result[key] = source[key];
       continue;
@@ -116,6 +127,13 @@ function filterPathPatch(patch, options = {}) {
     }
     const trimmed = value.trim();
     if (!trimmed) {
+      // A4U-09（待确认→确认）：booksRoot 是书库根，空串不是「合法的清空」——落进 sanitize 会被
+      // 回落成默认目录，界面表现为「书架突然空了」（数据还在旧目录，但作者会先以为丢了）。
+      // 其它路径字段仍允许清空（配置清洗决定最终值）。
+      if (key === 'booksRoot') {
+        rejected.push(key);
+        continue;
+      }
       result[key] = ''; // 清空：允许（配置清洗决定最终落什么）
       continue;
     }
@@ -166,8 +184,10 @@ function filterBookDisplayPatch(patch, options = {}) {
 // E1（审计 E1）：config:set 里的 patch.bookDisplay 是一整张按书显示设置 map，filterPathPatch 会把
 // 不认识的顶层键原样透传——其中每本书的 editorCustomFontPath 也会被 font:read 整份 base64 读回渲染层，
 // 等于绕过了 font:pick 的来源闸门（book:set-display 那条路已经逐书过滤，只有 config:set 漏了）。
-// 这里对 map 逐书套用同一个 filterBookDisplayPatch：放行的字段并回该书原条目（被拒的字体路径保留
-// 原值，绝不整条替换掉这本书的其它显示项），返回「只含放行条目」的 map 交给调用方合并。
+// 这里对 map 逐书套用同一个 filterBookDisplayPatch，返回「只含放行字段」的 map：被拒的字体路径
+// 不进 patch，由调用方（configStore.set）按书写队列内 current 逐字段合并时保留原值。
+// A3-CONFIG-01（2026-11-30 第三轮审计）：以前这里把快照里的完整条目回填进 patch，set() 又整条目
+// 覆盖 —— 快照之后别的窗口刚写进同一本书的字段会被静默回退。回填已删除（合并交给写队列）。
 // 形状不对（不是对象 / 条目不是对象 / 书 id 不合法）整项不生效：patch 回 null，调用方丢弃这个键、
 // 保留原配置，不能因为一次坏 patch 把整份 bookDisplay 抹掉。
 function filterBookDisplayMapPatch(raw, options = {}) {
@@ -199,7 +219,7 @@ function filterBookDisplayMapPatch(raw, options = {}) {
         : {};
     const gated = filterBookDisplayPatch(entry, { current: existing, global: current, picked });
     if (gated.rejected.length) rejected = true;
-    entries.push([key, { ...existing, ...gated.patch }]);
+    entries.push([key, gated.patch]);
   }
   // Object.fromEntries 用的是 CreateDataProperty：书 id 写成 __proto__ 也不会改原型链。
   return { patch: Object.fromEntries(entries), rejected: rejected ? ['bookDisplay'] : [] };

@@ -183,28 +183,24 @@ async function rebuildFromFiles(bookPath, io = {}) {
 
 // 从 书目.json.bak 恢复（.bak 是上一次成功写入前的版本）
 // A2-REPAIR-01 / V221-REPAIR-01（2026-11-26 审计）：修复出口的章节文件形态闸门。
-// 读侧 readBookMeta / bookStats 会用 storage.assertChapterFile 逐条拒绝（子目录路径、非 .txt、
-// 系统保留名如 CON.txt、空名）。而 validateRestorableMeta 只要求 file 是非空字符串、从目录重建
-// 直接拿 readdir 的名字 —— 这类条目能通过修复的前置校验、被写进 书目.json；书卡随即 corrupt、
+// 读侧 readBookMeta 只拦「章节条数超限 / 两条记录指向同一个文件 / 坏形状字段」，不逐条校验文件名
+// （那一条要等到打开这一章才 BAD_PATH）；而 validateRestorableMeta 只要求 file 是非空字符串、从
+// 目录重建直接拿 readdir 的名字 —— 这类条目能通过修复的前置校验、被写进 书目.json；书卡随即 corrupt、
 // 书依旧点不开，回执却报「已从备份恢复：N 章」/「已重建书目：N 章」，再点同结果，形成修复循环。
-// 所以两个出口在 swapMetaFile 之前统一过同一道形态闸：整次拒绝并指出第 N 条，绝不静默剔章
+// 所以两个写出口在 swapMetaFile 之前统一过同一道形态闸：整次拒绝并指出第 N 条，绝不静默剔章
 // （剔掉会让章节数悄悄变少、正文与书目错位）。
+// A3-STORAGE-03（第三轮审计·低）：判定本身下沉到 storage.chapterFileShapesProblem，与读侧的
+// 「中断恢复」第三出口共用一份 —— 三个出口各写一遍正是口径漂移的来路。
 function assertRepairChapterFiles(bookPath, chapters, mode) {
-  for (let i = 0; i < chapters.length; i += 1) {
-    const file = chapters[i] && chapters[i].file;
-    try {
-      storage.assertChapterFile(bookPath, file);
-    } catch (err) {
-      if (!(err instanceof storage.StorageError)) throw err;
-      const tail = mode === 'bak'
-        ? '备份里带着读侧会拒绝的章节文件名，没有恢复；请先修正后再修复（或从目录重建）'
-        : '目录里有读侧会拒绝的章节文件名，没有重建；请重命名该文件后再修复';
-      throw new storage.StorageError(
-        mode === 'bak' ? 'BAK_INVALID' : 'INVALID_META',
-        `第 ${i + 1} 条章节记录的文件名不能用作章节文件（${errorText.describeForUi(err).message}）：${tail}`
-      );
-    }
-  }
+  const problem = storage.chapterFileShapesProblem(bookPath, chapters);
+  if (!problem) return;
+  const tail = mode === 'bak'
+    ? '备份里带着读侧会拒绝的章节文件名，没有恢复；请先修正后再修复（或从目录重建）'
+    : '目录里有读侧会拒绝的章节文件名，没有重建；请重命名该文件后再修复';
+  throw new storage.StorageError(
+    mode === 'bak' ? 'BAK_INVALID' : 'INVALID_META',
+    `第 ${problem.index + 1} 条章节记录的文件名不能用作章节文件（${problem.message}）：${tail}`
+  );
 }
 
 // 从 书目.json.bak 恢复（.bak 是上一次成功写入前的版本）

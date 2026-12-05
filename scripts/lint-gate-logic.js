@@ -40,6 +40,9 @@ const REGEX_AFTER_WORDS = new Set([
   'yield', 'await', 'throw'
 ]);
 const REGEX_AFTER_CHARS = new Set(['(', '[', '{', ',', ';', ':', '=', '!', '&', '|', '?', '+', '-', '*', '%', '<', '>', '^', '~']);
+// A3U-11：`)` 之后可能是除号（`foo() / 2`）也可能是正则（`if (x) /'/.test(s)`）。只有控制语句头
+// 的右括号后面必然开始一条新语句，那里的 `/` 只能开始正则字面量。
+const STATEMENT_HEADER_WORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
 
 // 这些词之后出现的 async 调用算「已被接走」。
 const HANDLED_BEFORE_WORDS = new Set([
@@ -95,12 +98,35 @@ function blankQuoted(text, out, start, quote) {
   return i;
 }
 
+// A3U-11：`out[closeIndex]` 是 `)`，向前找配对的 `(`，再看 `(` 前面的词是不是控制语句头
+//（if / while / for / with / switch / catch）。是 → 这里的 `/` 只能是正则；否则按除号处理。
+function closesStatementHeader(out, closeIndex) {
+  let depth = 0;
+  for (let i = closeIndex; i >= 0; i -= 1) {
+    const ch = out[i];
+    if (ch === ')') {
+      depth += 1;
+    } else if (ch === '(') {
+      depth -= 1;
+      if (depth > 0) continue;
+      let j = i - 1;
+      while (j >= 0 && /\s/.test(out[j])) j -= 1;
+      if (j < 0 || !IDENTIFIER_PART_RE.test(out[j])) return false;
+      let start = j;
+      while (start >= 0 && IDENTIFIER_PART_RE.test(out[start])) start -= 1;
+      return STATEMENT_HEADER_WORDS.has(out.slice(start + 1, j + 1).join(''));
+    }
+  }
+  return false;
+}
+
 function regexAllowedBefore(out, index) {
   let i = index - 1;
   while (i >= 0 && /\s/.test(out[i])) i -= 1;
   if (i < 0) return true;
   const ch = out[i];
   if (REGEX_AFTER_CHARS.has(ch)) return true;
+  if (ch === ')') return closesStatementHeader(out, i);
   if (!IDENTIFIER_PART_RE.test(ch)) return false;
   let start = i;
   while (start >= 0 && IDENTIFIER_PART_RE.test(out[start])) start -= 1;

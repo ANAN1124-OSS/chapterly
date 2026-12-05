@@ -25,6 +25,8 @@
  */
 const { assertHost } = require('../core/assert-host');
 const { MUTATION, READ_ONLY } = require('./book-mutations');
+// A4-IPC-01：单章读盘 / 打开书都要有界（网络盘挂起时编辑区不能永久只读、租约不能常驻）。
+const readDeadline = require('./read-deadline');
 
 const REQUIRED_HOST = [
   'handle',
@@ -102,6 +104,15 @@ function registerBookIpc(host) {
     return created;
   });
 
+  // A4-IPC-01：单章读 / 打开书的截止（host.readDeadlineMs 只给单测注入小值，生产默认 30 秒）。
+  const READ_DEADLINE_MS = readDeadline.resolveReadDeadlineMs(host.readDeadlineMs);
+
+  // A4-SHELF-03（第四轮审计·低）：book:open 每次请求领一个自增号（按窗口）。只有「仍是这扇窗口
+  // 最新一次请求」的回包才 registerOpenBook —— 连点两本文档时，先点的 A 慢、后点的 B 快，旧回包
+  // 回来会把登记从 B 抢回 A（界面却显示 B）：别的窗口打开 A 被误拒、本窗口写 A 也被 CROSS_WINDOW_BUSY。
+  let openRequestSeq = 0;
+  const latestOpenRequest = new Map();
+
   handleBook('book:open', async (bookPath) => {
     // RACE-01：打开流程从「落盘上次章节 → 读书目 → 登记打开」走完之前，删除闸门（main.js 的
     // handleBook 包装 → storage.assertBookNotBusy(action='delete')）只看见「没被任何窗口打开」，
@@ -113,13 +124,17 @@ function registerBookIpc(host) {
     const releaseLease = beginReadLease(bookPath);
     try {
       const session = flowSession();
+      const openRequestId = (openRequestSeq += 1);
+      if (session) latestOpenRequest.set(String(session.id), openRequestId);
       // B3：读书目之前先把防抖中的「上次打开章节」落盘，保证重开书回到的是最后一次切到的章
       await flushLastOpenBeforeRead(bookPath);
       // IPC-02：查归属 → 读书目 → 登记 整段进书锁，与 book:delete 锁内的二次闸门串行：
       // 打开先拿到锁，登记就先落地，删除随后看见「别的窗口开着」→ 拒绝；
       // 删除先拿到锁，打开排在它后面，书已经不在 → 如实报 NO_BOOK。
       // 旧实现两边都不排队，交错时会打开一本刚被搬走的书，并在删除后留下登记。
-      const data = await storage.withBookLock(bookPath, async () => {
+      const data = await readDeadline.readWithinDeadline(
+        () =>
+          storage.withBookLock(bookPath, async () => {
         // 同一本书只允许一个窗口：已开在别处就聚焦那个窗口并拒绝
         const owner = storage.findOpenBookWindow(bookPath);
         if (owner && session && String(owner) !== String(session.id)) {
@@ -130,7 +145,9 @@ function registerBookIpc(host) {
           );
         }
         const opened = await storage.openBook(bookPath, { skipStats: true });
-        if (session) {
+        // A4-SHELF-03：过期回包（本窗口后来又点开过别的书）只回书目，不登记 —— 登记必须反映
+        // 作者最后一次点的书，否则旧回包会把 B 的登记抢回 A。
+        if (session && latestOpenRequest.get(String(session.id)) === openRequestId) {
           const registered = storage.registerOpenBook(session.id, bookPath);
           if (!registered.ok) {
             focusSession(sessionById(registered.ownerWindowId));
@@ -138,7 +155,13 @@ function registerBookIpc(host) {
           }
         }
         return opened;
-      });
+          }),
+        {
+          ms: READ_DEADLINE_MS,
+          code: 'BOOK_READ_TIMEOUT',
+          message: '打开书超时（书所在磁盘可能已断开或无响应），本次打开已中止；请检查目录后重试'
+        }
+      );
       // N-07：字数缓存回填挪到后台（同一本书单飞）—— 打开大书 / 老书时窗口先可用，
       // 不再先读完所有缺缓存章节的正文才返回；回填只补书目里的 chars，不顶 updatedAt。
       // 放在书锁外面：后台任务不该继承「已持锁」的异步上下文（否则以后的写入会绕过队列）。
@@ -212,7 +235,12 @@ function registerBookIpc(host) {
   handleBook('chapter:load', async (bookPath, file) =>
     // WP1（E-N2）：{ track: true } 让主进程记下「编辑器载入这一版」的内容指纹（只存内存）——
     // 保存前用它发现 rsync -t / robocopy /COPY:DAT 这类保留时间戳的外部改写。
-    storage.loadChapterText(bookPath, file, { track: true }), READ_ONLY
+    // A4-IPC-01：读盘有界 —— 网络盘挂起时旧实现永不返回，渲染层 waitForLoadingIdle 卡死、编辑区永久只读。
+    readDeadline.readWithinDeadline(() => storage.loadChapterText(bookPath, file, { track: true }), {
+      ms: READ_DEADLINE_MS,
+      code: 'CHAPTER_READ_TIMEOUT',
+      message: '读取章节超时（书所在磁盘可能已断开或无响应），本次载入已中止；请检查目录后重试'
+    }), READ_ONLY
   );
   handleBook('chapter:stat', async (bookPath, file) =>
     storage.statChapter(bookPath, file), READ_ONLY
@@ -246,7 +274,7 @@ function registerBookIpc(host) {
   // 撤销删除（1.4.0 P0-2）：只把本书 _trash 下的那一个 txt 放回书文件夹，并按原位置插回书目。
   // 入参形状由 core/storage.js 的 restoreDeletedChapterFromTrash 自己校验（不信任渲染层给的路径）。
   // 1.5.0 P0-3（审计 E3 / O-8）：先过 core/ipc-limits.js 的白名单 —— 只留
-  // trashName / index / chapter{id,file,name,createdAt,volumeId,status,note} / autoChapterFile，
+  // trashName / index / chapter{id,file,name,createdAt,volumeId,status,note}（autoChapterFile 已下线，
   // 必填字段不合法直接抛 BAD_RESTORE（fail() 统一文案），一个字节都不会写盘；
   // 交给 storage 的必须是清洗后的 payload，不是原始参数。
   // 1.5.0 P0-5（审计 V-1）：白名单之后还要验撤销凭证（存在 / 未过期 / 同一本书 / 同一个 trashName），

@@ -182,6 +182,9 @@ function makeHost(overrides = {}) {
     modal: [],
     rescue: [],
     closeReady: [],
+    // A4-CRASH-02：等作者选择 / 开始写盘两条通知（主进程据此停表 / 重新计时）
+    closeAsking: [],
+    closeSaving: [],
     editable: 0,
     mask: [],
     loadingIdle: 0,
@@ -232,6 +235,8 @@ function makeHost(overrides = {}) {
     },
     setLastOpenChapter: async () => ({ ok: true, data: {} }),
     closeReady: (value) => counts.closeReady.push(value),
+    closeAsking: () => counts.closeAsking.push(true),
+    closeSaving: () => counts.closeSaving.push(true),
     reportDirty: () => {}
   };
   class ApiError extends Error {
@@ -305,6 +310,8 @@ function makeHost(overrides = {}) {
     longOpLocked: () => false,
     askUnsaved: async () => {
       counts.askUnsaved += 1;
+      // A4-CRASH-02：可注入闸门 —— 用来模拟「作者在三选一里还没做决定」。
+      if (overrides.askUnsavedGate) await overrides.askUnsavedGate;
       return overrides.unsavedAction || 'cancel';
     },
     escLib: { cleanupActions: () => [] },
@@ -707,6 +714,35 @@ test('A3-A / B6：关窗三选——模态框打开先放行 false；保存失�
   assert.deepEqual(back.counts.closeReady, [false]);
 });
 
+// A3-REPLACE-02（低）：整本替换在途时主进程正在逐章写盘，撤销条还没登记（要等回执）。这时直接关窗
+// 等于把半替换的书留在磁盘上、作者还不知道有替换备份可用。关窗流程要先问一句；选「继续等待」
+// 不放行（窗口留着看进度），选「仍要退出」才放行。
+test('A3-REPLACE-02：整本替换在途时关窗先确认，「继续等待」不放行 / 「仍要退出」才放行', async () => {
+  const waiting = makeHost({ modalAction: 'wait' });
+  waiting.state.dirty = false;
+  waiting.state.replaceBookRunning = true;
+  await waiting.ui.handleCloseRequest();
+  assert.equal(waiting.counts.modal.length, 1, '在途关窗必须问一句');
+  assert.match(waiting.counts.modal[0].title, /整本替换/);
+  assert.match(waiting.counts.modal[0].message, /替换备份|还没完成/);
+  assert.deepEqual(waiting.counts.closeReady, [false], '选继续等待 → 拒绝关窗');
+
+  const quit = makeHost({ modalAction: 'quit' });
+  quit.state.dirty = false;
+  quit.state.replaceBookRunning = true;
+  await quit.ui.handleCloseRequest();
+  assert.equal(quit.counts.modal.length, 1);
+  assert.deepEqual(quit.counts.closeReady, [true], '作者明确要退出才放行');
+
+  // 不在替换中时行为不变：干净书直接放行，不多问
+  const clean = makeHost();
+  clean.state.dirty = false;
+  clean.state.replaceBookRunning = false;
+  await clean.ui.handleCloseRequest();
+  assert.equal(clean.counts.modal.length, 0, '没有长操作时不许弹这个确认');
+  assert.deepEqual(clean.counts.closeReady, [true]);
+});
+
 test('A3-A / B7：只读态 / 遮罩——开书在途与载章在途都锁编辑区，遮罩解除恢复原文案', () => {
   const rt = makeHost({ openingBook: true });
   rt.ui.applyEditorEditable();
@@ -830,6 +866,33 @@ test('A2-SAVE-01：EXTERNAL_CHANGE 选「放弃并重载」成功后，saveForTr
   assert.equal(wired.state.dirty, false, '重载成功后脏标记必须清掉');
 });
 
+test('A3-SAVE-01：Ctrl+S 后在途保存未落地时，过渡先等回执，不弹询问也不撞 BUSY', async () => {
+  // 真实键盘序列：Ctrl+S 发起保存 → 作者几百毫秒内按 Ctrl+N / 点删章 / 整理本书，
+  // 入口走 saveForTransition。旧实现只看 state.dirty（回执没落地前仍为 true），于是弹
+  // 「当前章节有未保存的修改」→ 作者选保存 → saveCurrent 回 BUSY，动作被中止。
+  const rt = makeHost({ unsavedAction: 'save' }); // 没等的话这里会真的弹框并走 save
+  rt.state.dirty = true;
+  rt.editorEl.value = '刚敲完就按下 Ctrl+S 的正文';
+  const gate = deferred();
+  rt.host.api.saveChapter = (...args) => {
+    rt.counts.saveCalls.push(args);
+    return gate.promise;
+  };
+  const pendingSave = rt.ui.saveCurrent(); // Ctrl+S：调用方不 await
+  await flush();
+  assert.equal(rt.state.saving, true, '保存 IPC 在途');
+
+  const transition = rt.ui.saveForTransition({ title: '新建章节前保存', message: '当前章节有未保存的修改。' });
+  await flush();
+  assert.equal(rt.counts.askUnsaved, 0, '保存在途时不许弹「有未保存修改」——回执还没落地，脏标记不代表没存');
+
+  gate.release({ ok: true, data: { chars: 8, mtimeMs: 555, snapshot: { taken: true } } });
+  await pendingSave;
+  assert.deepEqual(await transition, { ok: true }, '回执落地且已干净 → 过渡直接继续');
+  assert.equal(rt.counts.saveCalls.length, 1, '只该有 Ctrl+S 那一笔保存，不许再起第二笔撞 BUSY');
+  assert.equal(rt.counts.askUnsaved, 0, '全程不该出现误导性的未保存询问');
+});
+
 test('五-M9（ES-2）：关窗撞上保存在途 → 先等它落定再判定，不把 BUSY 当「保存失败」弹误导框', async () => {
   const rt = makeHost({ unsavedAction: 'save' }); // 没等的话会走 save → BUSY → 弹「保存失败」
   rt.state.dirty = true;
@@ -851,4 +914,126 @@ test('五-M9（ES-2）：关窗撞上保存在途 → 先等它落定再判定�
   assert.equal(rt.counts.modal.length, 0, '不许把 BUSY 弹成「保存失败」');
   assert.equal(rt.counts.askUnsaved, 0, '保存已落定且干净 → 不用再问三选一');
   assert.equal(rt.counts.saveCalls.length, 1, '在途那笔保存只写一次');
+});
+
+// A3-SAVE-02（2026-11-30 第三轮审计）：成功回包缺 mtimeMs（旧主进程 / 注入 / 坏回包）时，旧实现
+// 直接把 loadedMtimeMs 写成 undefined —— 下一次 expectedMtimeMs 不再是正数，主进程按覆盖保存
+// 哨兵跳过比对，该章外部改动不再被拦。现在与失败路径同口径（saveLogic.retryMtimeMs）：坏回包
+// 保留原基线，宁可误报一次 EXTERNAL_CHANGE 也不静默关掉外部改动检查。
+test('A3-SAVE-02：成功回包缺 mtimeMs 时保留原基线，下次保存仍按正数 mtime 比对', async () => {
+  const seen = [];
+  const rt = makeHost({
+    testSaveChapter: async (fn, bookPath, chapterId, text, expectedMtimeMs) => {
+      seen.push(expectedMtimeMs);
+      return { ok: true, data: { chars: 7 } };
+    }
+  });
+  rt.state.dirty = true;
+  rt.editorEl.value = '第一版正文';
+  const first = await rt.ui.saveCurrent();
+  assert.equal(first.ok, true);
+  assert.equal(rt.state.loadedMtimeMs, 111, '坏回包不许把基线改成 undefined / 0');
+  rt.state.dirty = true;
+  rt.editorEl.value = '第二版正文';
+  await rt.ui.saveCurrent();
+  assert.deepEqual(seen, [111, 111], '下一次保存仍用正数 mtime 比对（不落到覆盖保存哨兵）');
+});
+
+
+// A4-CRASH-02（第四轮审计·中）：主进程的 8 秒关窗看门狗只该量「写盘卡住」，不该量「作者在读
+// 未保存三选一」。渲染层在弹三选一之前发 app:close-asking（主进程停表），真正开始保存时发
+// app:close-saving（重新计时）—— 没这两条通知，正常犹豫 8 秒就会被原生对话框误报成保存卡住。
+test('A4-CRASH-02：弹三选一前发 close-asking 停表，开始保存时发 close-saving 重新计时', async () => {
+  let releaseChoice = null;
+  const gate = new Promise((resolve) => {
+    releaseChoice = resolve;
+  });
+  const rt = makeHost({ unsavedAction: 'save', askUnsavedGate: gate });
+  const pending = rt.ui.handleCloseRequest();
+  await flush();
+  assert.deepEqual(rt.counts.closeAsking, [true], '弹三选一之前必须先发 close-asking（主进程停表）');
+  assert.deepEqual(rt.counts.closeSaving, [], '还没开始写盘：不许提前重新计时');
+
+  releaseChoice();
+  await pending;
+  assert.deepEqual(rt.counts.closeSaving, [true], '真正开始保存前要发 close-saving（主进程重新计时）');
+  assert.deepEqual(rt.counts.closeReady, [true], '保存成功且干净 → 照常放行关窗');
+});
+
+// A4-SAVEUI-01（第四轮审计·低）：一次保存失败后走任一过渡入口（切章 / 建章 / 删章 / 整本操作），
+// 作者明确选「不保存，丢弃修改」—— 丢弃的是那版的修改，失败本身也该跟着作废。旧实现在丢弃分支
+// 只清 dirty / baseText，state.saveError 还在：状态栏优先级「失败 > 保存中 > 未保存 > 已保存」，
+// 于是编辑区已经干净却仍显示「保存失败：…」+ 重试；点重试还会回「当前章节没有改动」。
+test('A4-SAVEUI-01：过渡里选「不保存，丢弃修改」后 saveError 一起复位', async () => {
+  const rt = makeHost({ unsavedAction: 'discard' });
+  rt.state.dirty = true;
+  rt.state.saveError = 'EPERM: 写盘被拒';
+  const result = await rt.ui.saveForTransition({
+    title: '切换前先处理未保存的修改',
+    message: '还有没保存的字',
+    saveLabel: '保存并继续',
+    discardLabel: '不保存，直接继续'
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.discarded, true);
+  assert.equal(rt.state.dirty, false, '脏标记清掉');
+  assert.equal(rt.state.saveError, null, '失败的保存态也要作废（状态栏不许在干净状态还显示「保存失败」）');
+});
+
+test('A4-SAVEUI-01：关窗「不保存退出」同样清掉 saveError', async () => {
+  const rt = makeHost({ unsavedAction: 'discard' });
+  rt.state.dirty = true;
+  rt.state.saveError = 'EPERM: 写盘被拒';
+  const pending = rt.ui.handleCloseRequest();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(rt.counts.closeReady, [true], '不保存退出照常放行');
+  assert.equal(rt.state.saveError, null, '关窗丢弃后状态栏不许再显示保存失败');
+  await pending;
+});
+
+// A4-PANEL-03 接线闸门：切章统一出口 resetChapterScopedUi 必须调用校对 / 敏感词的「本章」作废钩子。
+test('A4-PANEL-03 接线闸门：resetChapterScopedUi 调 invalidateChapterScopedPanels', () => {
+  const source = require('node:fs')
+    .readFileSync(require('node:path').join(__dirname, '..', 'renderer', 'save-chain-ui.js'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  const start = source.indexOf('function resetChapterScopedUi()');
+  assert.ok(start > 0, '找不到 resetChapterScopedUi');
+  const body = source.slice(start, source.indexOf('\n    }', start));
+  assert.match(body, /host\.invalidateChapterScopedPanels\(\)/, '切章出口要作废旧章的校对 / 敏感词明细');
+  const mainSrc = require('node:fs')
+    .readFileSync(require('node:path').join(__dirname, '..', 'renderer', 'renderer.js'), 'utf8')
+    .replace(/\r\n/g, '\n');
+  assert.match(
+    mainSrc,
+    /invalidateChapterScopedPanels: \(\) => \{[\s\S]{0,300}?invalidateChapterScopedProofread\(\)[\s\S]{0,200}?invalidateChapterScopedSensitive\(\)/,
+    'renderer.js 要把两个面板的作废出口都接上'
+  );
+});
+
+// A4U-13（待确认→确认）：CHAPTER_MISMATCH 分支以前直接 loadChapterAt —— 编辑区里不属于当前章的
+// 未保存正文会被磁盘版本静默顶掉。现在只在「没有未保存修改（或内容就是基线）」时自动重载。
+test('A4U-13：章节身份不符时，有未保存正文就保留不重载；干净时才自动重载', async () => {
+  const dirtyCase = makeHost();
+  dirtyCase.state.loadedChapterId = 'c-other';
+  dirtyCase.state.dirty = true;
+  dirtyCase.editorEl.value = '不属于当前章的未保存正文';
+  const dirtyResult = await dirtyCase.ui.saveCurrent();
+  assert.equal(dirtyResult.code, 'CHAPTER_MISMATCH');
+  assert.deepEqual(dirtyCase.counts.loadCalls, [], '有未保存正文时不许自动重载（否则这一版被顶掉）');
+  assert.equal(dirtyCase.editorEl.value, '不属于当前章的未保存正文', '正文原样保留');
+  assert.equal(dirtyCase.state.dirty, true, '脏标记也保留，关窗仍会提醒');
+  assert.ok(
+    dirtyCase.counts.toast.some(([message]) => /复制留存|切回/.test(String(message))),
+    '要告诉作者怎么处理这一版正文'
+  );
+
+  // 内容就是基线（没有真正未保存的改动）→ 照旧自动重载到当前章
+  const cleanCase = makeHost();
+  cleanCase.state.loadedChapterId = 'c-other';
+  cleanCase.state.dirty = true;
+  cleanCase.state.baseText = '第一章正文快照';
+  cleanCase.editorEl.value = '第一章正文快照';
+  const cleanResult = await cleanCase.ui.saveCurrent();
+  assert.equal(cleanResult.code, 'CHAPTER_MISMATCH');
+  assert.deepEqual(cleanCase.counts.loadCalls, ['001.txt'], '内容就是基线时照旧自动重载');
 });

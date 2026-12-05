@@ -596,7 +596,21 @@
   // 1.4.0 P0-2（撤销优先）：删除改为「直接执行 + 10 秒撤销」——不再弹「确定删除？」确认框。
   // 只有「删的是当前章且还有没保存的字」仍走未保存拦截（两处保留确认之一）：撤销找得回磁盘上
   // 那一版，但找不回编辑区里还没写盘的字，所以这一步不能省。skipConfirm 只给自动化钩子用。
+  // A4-SHELF-02（第四轮审计·中）：删章是一次「旧下标 + 旧书身份」的破坏性往返。回包前一拍内连按
+  // 两次 Delete 会用同一个旧下标再发一次 IPC —— 第二次删掉的是第一次删空后顶上来的那章。入口加
+  // 一次性在途闸：在途时直接返回 false（挡掉重复触发，不是失败，不弹任何失败提示）。
+  let deleteInFlight = false;
   async function deleteChapterAt(index, skipConfirm = false) {
+    if (deleteInFlight) return false;
+    deleteInFlight = true;
+    try {
+      return await deleteChapterAtInner(index, skipConfirm);
+    } finally {
+      deleteInFlight = false;
+    }
+  }
+
+  async function deleteChapterAtInner(index, skipConfirm = false) {
     const chapter = state.chapters[index];
     if (!chapter) return false;
     const bookPath = state.bookPath;
@@ -622,9 +636,12 @@
     }
     try {
       const data = await call(api.deleteChapter, bookPath, chapter.id);
-      const at = applyMetaAndRelocate(data, currentId);
       // V221-RENDER-01：换书后旧书的删除回执不许落地到新书界面（旧书那边已经删掉了，不必重试）。
+      // A4-SHELF-01（第四轮审计·中）：身份守卫必须在 applyMetaAndRelocate **之前** —— 以前先落地
+      // state.meta / chapters / index，同一次往返里换了书就把旧书章节表写进新书界面（点条目会按旧
+      // 文件名读新书目录，甚至把正文存进错章）。与同文件另外 10 个入口同一顺序：先判身份，再落地。
       if (bookChangedSince(bookPath)) return false;
+      const at = applyMetaAndRelocate(data, currentId);
       // 主进程回传的是绝对路径：只取文件名（撤销只传 basename，绝不把本机路径再递回去）。
       const trashName = String(data.trashPath || '').split(/[\\/]/).pop();
       // 1.5.0 P0-5（审计 V-1）：主进程给这次删除发了一张一次性凭证，撤销时必须原样交回。
@@ -1081,6 +1098,12 @@
   // 当前章有未保存内容时用编辑区文本（与导出 / 复制整本同一口径）；空选择不写。
   async function copySelectedChapters() {
     if (!state.bookPath) return null;
+    // A3-EXPORT-04（2026-11-30 第三轮审计）：与复制整本共用 state.copying 一把在途闸 ——
+    // 大书复制未完成时连点会并发两趟全书读（内存翻倍、剪贴板后写覆盖先写）。
+    if (state.copying) {
+      toast('正在复制，请稍候（完成前请勿重复复制）', 'warn');
+      return null;
+    }
     const indexes = selectedChapterIndexes();
     if (!indexes.length) {
       toast('先选章节再复制', 'warn');
@@ -1091,6 +1114,7 @@
       state.dirty && indexes.includes(state.index) && current
         ? { chapterId: current.id, text: editorEl.value }
         : null;
+    state.copying = true;
     try {
       const data = await call(api.copyBook, state.bookPath, override, indexes);
       const parts = [`${data.chapterCount} 章`, `${formatCount(Number(data.chars) || 0)} 字`];
@@ -1100,6 +1124,8 @@
     } catch (err) {
       toast(`复制失败：${err.message}`, 'error');
       return null;
+    } finally {
+      state.copying = false;
     }
   }
 

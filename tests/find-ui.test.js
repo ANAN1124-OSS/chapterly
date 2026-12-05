@@ -73,7 +73,9 @@ function makeDocument() {
 const BASE_IDS = [
   'editor-find-marks', 'find-backdrop', 'find-query', 'find-case', 'find-scope', 'find-replace',
   'find-nav-count', 'status-find', 'find-summary', 'find-results', 'proofread-backdrop',
-  'btn-find', 'btn-find-run', 'btn-find-prev', 'btn-find-next', 'btn-find-replace-one', 'btn-find-replace', 'btn-find-close'
+  'btn-find', 'btn-find-run', 'btn-find-prev', 'btn-find-next', 'btn-find-replace-one', 'btn-find-replace', 'btn-find-close',
+  // A3-REPLACE-02：整本替换的进度条挂在右下角提示位（与 toast 同一个区域）
+  'toast-area'
 ];
 
 function collectText(node) {
@@ -128,6 +130,7 @@ function build(options = {}) {
     hideHeaderMenus: 0, closeProofreadPanel: 0, renderFindBookmarks: 0, refreshFindBookmarks: 0, refreshReplaceBackups: 0,
     switchChapter: [], loadChapterAt: [], openModal: [], askUnsaved: [], saveCurrent: 0, refreshShelf: 0,
     renderChapterList: 0, reloadAfterPartialFailure: 0, registerUndo: [],
+    replaceProgressCbs: [],
     // 审计残留修复 #39（V402）：兜底整串赋值后由渲染层统一记账
     fallbackWrites: []
   };
@@ -163,6 +166,10 @@ function build(options = {}) {
     async restoreReplaceBackup(...args) {
       calls.api.push(['restoreReplaceBackup', ...args]);
       return { restored: 1, skipped: 0, restoreBackupDir: '/书库/书甲/_trash/还原前备份-1' };
+    },
+    // A3-REPLACE-02：主进程逐章回报整本替换进度
+    onReplaceProgress(cb) {
+      calls.replaceProgressCbs.push(cb);
     }
   };
   const host = {
@@ -178,6 +185,8 @@ function build(options = {}) {
     staleGuard,
     // RPAN-A-02：可选 —— 弹层遮挡检查走同一份 backdrop-registry（旧宿主不传时退回旧口径）
     backdropRegistry: options.backdropRegistry || null,
+    // A3-REPLACE-02：可选 —— 整本替换的长操作锁 + 进度条（旧宿主 / 单测不传时不锁不显示）
+    longOp: options.longOp || null,
     find: {
       findLogic,
       editorEl,
@@ -1052,6 +1061,71 @@ test('runReplaceAll 防重入：失败 / 成功后 busy 都复位，下一轮还
   assert.equal(ok.calls.api.filter((c) => c[0] === 'replaceBook').length, 2, '成功后 busy 必须复位');
 });
 
+// A3-REPLACE-02（低）：整本替换千章书要几十秒到几分钟，以前没有进度、不锁编辑区、结果 toast 之外
+// 界面毫无「进行中」提示 —— 作者可以直接在编辑区继续打字，也可以随手强关（留下半替换、撤销入口
+// 还没登记）。与 book:format 对称：在途期间锁编辑区 + 逐章进度 + 回执后才报结果。
+test('A3-REPLACE-02：整本替换在途锁编辑区并显示逐章进度，完成前不报完成', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let locked = false;
+  const lock = { count: 0 };
+  const longOp = {
+    begin: () => { lock.count += 1; },
+    end: () => { lock.count -= 1; },
+    locked: () => locked
+  };
+  const ctx = build({ query: '张三', replace: '李四', scope: 'book', replaceBookGate: gate, longOp });
+  const toastArea = () => ctx.dom.map.get('toast-area');
+  const progressText = () => {
+    const area = toastArea();
+    return area && area.children.length ? String(area.children[area.children.length - 1].textContent) : '';
+  };
+  const running = ctx.ui.runReplaceAll();
+  await flush();
+  assert.equal(ctx.calls.api.some((c) => c[0] === 'replaceBook'), true, '前提：整本替换已发出');
+  assert.equal(ctx.state.replaceBookRunning, true, '在途标记置位（关窗确认 / 防重入都要读它）');
+  assert.equal(lock.count, 1, '在途期间编辑区锁着（beginLongOpLock）');
+  assert.match(progressText(), /正在整本替换整本书/, '在途期间先给一条「正在整本替换」');
+  const progressCb = ctx.calls.replaceProgressCbs[0];
+  assert.equal(typeof progressCb, 'function', '整本替换前要注册 replace:progress 监听');
+  progressCb({ done: 5, total: 10, index: 4, name: '第五章' });
+  assert.match(progressText(), /5\/10/, '逐章进度要显示 x/总章数');
+  progressCb({ done: 12, total: 10 });
+  assert.match(progressText(), /10\/10/, '越界回包夹到 total，不出现 12/10');
+  assert.equal(
+    ctx.calls.toast.some(([message]) => String(message).startsWith('整本替换完成')),
+    false,
+    '完成前不许先报完成'
+  );
+  // A4U-03：进度带书身份 —— 别的书的 done/total 不许画到当前书的进度位。
+  progressCb({ done: 6, total: 10, index: 5, name: '第六章', bookPath: '/另一本书' });
+  assert.match(progressText(), /10\/10/, '别的书的进度不改当前显示');
+  progressCb({ done: 7, total: 10, index: 6, name: '第七章', bookPath: ctx.state.bookPath });
+  assert.match(progressText(), /7\/10/, '同一本书的进度照常显示');
+  release();
+  await running;
+  assert.equal(lock.count, 0, '回执后解锁编辑区');
+  assert.equal(toastArea().children.length, 0, '回执后收起进度条');
+  assert.equal(ctx.state.replaceBookRunning, false, '在途标记复位');
+  assert.equal(
+    ctx.calls.toast.filter(([message]) => String(message).startsWith('整本替换完成')).length,
+    1,
+    '完成后才报结果'
+  );
+
+  // 另一个长操作（整本整理 / 还原备份）在途：编辑区已经锁着，整本替换直接拒绝，不发 IPC。
+  locked = true;
+  const busy = build({ query: '张三', replace: '李四', scope: 'book', longOp });
+  await busy.ui.runReplaceAll();
+  assert.equal(busy.calls.api.some((c) => c[0] === 'replaceBook'), false, '长操作在途时不许并发整本替换');
+  assert.equal(
+    busy.calls.toast.some(([, kind]) => kind === 'warn'),
+    true,
+    '要明确告诉作者「另一个长操作正在进行」'
+  );
+  assert.equal(lock.count, 0, '拒绝路径不碰长操作锁计数');
+});
+
 test('runReplaceAll（C2）：替换在途换了书 → 原书回执照常提示，但不刷新另一本的界面', async () => {
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
@@ -1516,4 +1590,36 @@ test('V221-FIND-01：整本结果清单只占一个 Tab 停靠点（roving tabin
   assert.deepEqual(rows.map((row) => row.tabIndex), [-1, -1, 0]);
   list._fire('keydown', { key: 'Home', preventDefault: () => {} });
   assert.deepEqual(rows.map((row) => row.tabIndex), [0, -1, -1]);
+});
+
+// A4-PANEL-02（第四轮审计·低）：查找范围在「整本」查找在途时被切成「当前章」（或反过来）——
+// 回执照旧按发起时的范围画回：下拉写当前章、摘要却是整本（或反过来），作者据此误判命中数。
+// 与校对 / 敏感词的 SE-02 同型：落地前比对发起时的范围，不一致就清结果并提示重新查找。
+test('A4-PANEL-02：整本查找在途时切换范围 → 旧回执作废，摘要提示范围已切换', async () => {
+  let release = null;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const ctx = build({ query: '张三', scope: 'book', searchBookGate: gate });
+  const pending = ctx.ui.runFind();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ctx.calls.api[0][0], 'searchBook', '前置：整本查找已在途');
+
+  // 在途期间把范围切成「当前章」
+  const scopeEl = ctx.dom.map.get('find-scope');
+  scopeEl.value = 'current';
+  scopeEl._fire('change');
+  release();
+  await pending;
+
+  assert.equal(
+    ctx.dom.map.get('find-results').children.length,
+    0,
+    '旧范围的回执不许把整本结果清单画回来'
+  );
+  assert.match(
+    String(ctx.dom.map.get('find-summary').textContent),
+    /范围|重新查找/,
+    '摘要要说明「范围已经切换，请重新查找」'
+  );
 });

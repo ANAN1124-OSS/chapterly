@@ -110,3 +110,57 @@ test('A7：纯图标「×」按钮都有可访问名；菜单不挂 role=menu �
   assert.match(LIMITS, /菜单\*\*没有挂 `role="menu"`/, '已知限制要保留「菜单没挂 role=menu」的现状声明');
   assert.match(LIMITS, /三审 A7 复核后维持这一取舍/, '已知限制要写明这一取舍在 A7 复核后维持');
 });
+
+// A4-RENDER-02（第四轮审计·低）：以前只钉五处「只靠 placeholder」的框。导出范围这类
+// <label> 里包着 radio + select + 两个 input 的结构，浏览器只把 label 关联到第一个控件 ——
+// #export-volume / #export-from / #export-to 实际没有可访问名；#fragment-text 与
+// #settings-chapter-template 也只靠 placeholder。这里扩成枚举 index.html 里全部
+// input/select/textarea：每个控件要么有 aria-label(ledby) / label[for]，要么是所在 label
+// 里的第一个控件（后续控件必须自带名字）。
+test('A4-RENDER-02：所有表单控件都有可访问名（label 包多控件时后续控件要自带）', () => {
+  const labels = [...HTML.matchAll(/<label\b[^>]*>[\s\S]*?<\/label>/g)].map((m) => [m.index, m.index + m[0].length]);
+  const forIds = new Set([...HTML.matchAll(/<label[^>]*\bfor="([^"]+)"/g)].map((m) => m[1]));
+  const controls = [];
+  for (const m of HTML.matchAll(/<(input|select|textarea)\b[^>]*>/g)) {
+    const tag = m[0];
+    const id = (/id="([^"]+)"/.exec(tag) || [])[1] || '';
+    const hasName = /aria-label="[^"]+"/.test(tag) || /aria-labelledby="[^"]+"/.test(tag) || (id && forIds.has(id));
+    const span = labels.find(([a, b]) => m.index > a && m.index < b);
+    controls.push({ id: id || tag.slice(0, 60), tag, hasName, span });
+  }
+  // 每个 label 里第一个控件可以被 label 命名；第 2+ 个必须自带名字
+  const firstInLabel = new Map();
+  for (const item of controls) {
+    if (!item.span) continue;
+    const key = item.span[0];
+    const current = firstInLabel.get(key);
+    if (current === undefined) firstInLabel.set(key, item);
+    else item.needsOwnName = true;
+  }
+  const unnamed = controls.filter((item) => !item.hasName && (item.needsOwnName || !item.span));
+  assert.deepEqual(unnamed.map((item) => item.id), [], '这些控件既不在 label 首位、也没有可访问名');
+  // 点名报告里的 5 处必须各自带名字
+  for (const id of ['export-volume', 'export-from', 'export-to', 'fragment-text', 'settings-chapter-template']) {
+    const tag = openTagOf(id);
+    assert.match(tag, /aria-label="[^"]+"/, '#' + id + ' 必须自带 aria-label');
+  }
+});
+
+// A4-RENDER-04（第四轮审计·低）：写作页 / 阅读页各有 main，书架页内容区却是 div.shelf-body ——
+// 读屏在主页面按地标跳转找不到「主区域」，renderer.js 的 focusBookCard 兜底
+// （document.querySelector('main, .shelf-main')）也一直 no-op。三个视图各一个 main，各带 aria-label。
+test('A4-RENDER-04：三个视图各有一个带名字的 main 地标（书架页不再缺席）', () => {
+  const viewBlocks = {
+    shelf: HTML.slice(HTML.indexOf('<section id="shelf-view"'), HTML.indexOf('<section id="editor-view"')),
+    editor: HTML.slice(HTML.indexOf('<section id="editor-view"'), HTML.indexOf('<section id="reading-view"')),
+    reading: HTML.slice(HTML.indexOf('<section id="reading-view"'), HTML.indexOf('</section>', HTML.indexOf('<section id="reading-view"')))
+  };
+  for (const [name, block] of Object.entries(viewBlocks)) {
+    assert.ok(block.length > 0, '找不到视图：' + name);
+    const mains = [...block.matchAll(/<main\b[^>]*>/g)].map((m) => m[0]);
+    assert.equal(mains.length, 1, name + ' 视图必须有且只有一个 main');
+    assert.match(mains[0], /aria-label="[^"]+"/, name + ' 的 main 要带可访问名');
+  }
+  // 书架内容区本身必须就是那个 main（不是外层 section 再补一个空的）
+  assert.match(HTML, /<main class="shelf-body" aria-label="[^"]+">/);
+});
