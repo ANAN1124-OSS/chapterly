@@ -55,7 +55,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}/.electron-cache
-          key: electron-45.1.0-win32-x64
+          key: electron-45.6.0-win32-x64
 
       - name: 安装依赖（含 Electron 二进制：E2E 要真实窗口）
         run: pnpm install --frozen-lockfile

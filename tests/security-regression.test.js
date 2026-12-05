@@ -377,5 +377,5 @@ test('防回退清单：C-1–C-8 的单测与 E2E 组都还在、并且真的�
   const pkg = require('../package.json');
   assert.equal('dependencies' in pkg, false, '项目不许有运行时依赖');
   assert.equal('optionalDependencies' in pkg, false, '项目不许有可选运行时依赖');
-  assert.equal(pkg.devDependencies && pkg.devDependencies.electron, '45.1.0');
+  assert.equal(pkg.devDependencies && pkg.devDependencies.electron, '45.6.0');
 });
