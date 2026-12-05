@@ -266,6 +266,11 @@ async function run(host) {
             bookPath: storage.openBookRegistry.getBook(session.id),
             dirty: session.dirty,
             closePending: session.closePending,
+            // P1-3（CRASH-02 可测化）：关窗看门狗是否还「臂着」。渲染层在需要人决策的框（未保存
+            // 三选一 / 保存失败）弹出前发 app:close-asking 停表，session.closeTimer 会被清成 null；
+            // 8 秒到了没停表 → 定时器已触发 / 仍在等，这里读到的就是非空。E2E 组 10 用它断言
+            // 「作者读 10 秒不许有原生看门狗」——只看窗口没被销毁不够，看门狗触发时窗口也还在。
+            closeTimerArmed: Boolean(session.closeTimer),
             destroyed: session.win.isDestroyed(),
             focused: !session.win.isDestroyed() && session.win.isFocused()
           })),

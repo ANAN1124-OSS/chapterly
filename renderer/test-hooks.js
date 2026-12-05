@@ -232,6 +232,10 @@
       crashRecoveryStatus: () => crashRecoveryUi.snapshotState(),
       // CRASH-03：重跑一次恢复检查（E2E 83 验证「先留着」之后草稿仍在、下次启动还会再问）。
       crashRecoveryCheck: () => crashRecoveryUi.checkRecovery(),
+      // P1-1（A4U-15 可测化）：E2E-only 崩溃注入 —— 让主进程用 forcefullyCrashRenderer() 崩掉
+      // 本窗口渲染进程。以前用例只能在场景脚本（主进程侧）挑时机；这个钩子让「编辑区状态刚
+      // 就位 / 恢复提示刚弹出」这类渲染层时刻也能精确崩溃。生产环境拿不到这个键（见 preload）。
+      crashRenderer: () => api.e2eCrashRenderer(),
       setCrashDraftEnabled: async (enabled) => {
         state.globalConfig = await call(api.setConfig, { crashDraftEnabled: enabled === true });
         state.config = effectiveConfig();

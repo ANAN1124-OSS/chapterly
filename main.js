@@ -1926,6 +1926,17 @@ function registerIpc() {
       void pollClipboardWatch();
       return true;
     });
+    // P1-1（A4U-15 可测化）：E2E-only 崩溃注入 —— 渲染层请求崩掉自己的渲染进程。
+    // 崩溃必须走 WebContents.forcefullyCrashRenderer()（主进程 API）：渲染层既没有这个能力，
+    // 生产里也不该能「自杀」。以前只有 E2E 场景脚本（主进程侧）能调，没法在渲染层某个精确
+    // 时刻触发；这条频道让用例在编辑区状态就位后立刻崩溃（A4U-15 的「磁盘比草稿新」取证要用）。
+    // 暴露面：频道只在 automation 下注册（打包版被 packagedApp 短路，见文件头），preload 只在
+    // TEST_HOOKS_SWITCH 时挂 e2eCrashRenderer，渲染层只有 ?test=1 才加载 test-hooks.js。
+    ipcMain.on('e2e:crash-renderer', (event) => {
+      const session = sessionOfSender(event);
+      if (!session || session.win.isDestroyed()) return;
+      session.win.webContents.forcefullyCrashRenderer();
+    });
   }
 
   // 每日字数统计摘要：今天多少字 + 近 30 天（含今天）+ 当月码字日历 + 连续写作天数。

@@ -276,6 +276,12 @@ if (testHooksEnabled) {
   api.setUpdateMock = (mock) => invoke('update:test-mock', mock);
   // 仅自检：工作站锁屏时真实剪贴板读不到，E2E 用注入文本代替。
   api.setClipboardWatchTestText = (text) => invoke('clipboard:test-set', text);
+  // P1-1（A4U-15 可测化）：让主进程崩掉本窗口的渲染进程（真实 WebContents.forcefullyCrashRenderer）。
+  // 用 send 而不是 invoke：渲染进程在回执前就没了，invoke 的 Promise 只会以「frame disposed」失败。
+  api.e2eCrashRenderer = () => {
+    ipcRenderer.send('e2e:crash-renderer');
+    return true;
+  };
 }
 
 contextBridge.exposeInMainWorld('api', api);

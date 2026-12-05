@@ -208,7 +208,7 @@ test('preload：invoke 频道与 main.js 注册的 handle 频道一一对应（�
   assert.equal(new Set(handlers).size, handlers.length, 'main.js 里有重复注册的频道');
 });
 
-test('preload：单向通知 / 上报频道与 main.js 一一对应（15 条通知 + 2 条上报）', () => {
+test('preload：单向通知 / 上报频道与 main.js 一一对应（16 条通知 + 5 条上报）', () => {
   const { exposed, calls } = loadPreload();
   for (const fn of Object.values(exposed.api)) fn(() => {});
   const { sent, received } = mainChannels();
@@ -224,8 +224,9 @@ test('preload：单向通知 / 上报频道与 main.js 一一对应（15 条通�
   // 三审 R4 新增 app:window-minimized（窗口最小化 → 停朗读；只发给发起窗口）
   // A3-REPLACE-02 新增 replace:progress（整本替换逐章进度 → 编辑区长操作锁 + 进度条）
   // A4-CRASH-02 新增 app:close-asking / app:close-saving（渲染层上报：等作者选择停表 / 开始写盘重臂）
+  // P1-1（A4U-15）新增 e2e:crash-renderer（渲染层上报：让主进程 forcefullyCrashRenderer，仅 automation）
   assert.equal(calls.subscribed.length, 16);
-  assert.equal(calls.sent.length, 4);
+  assert.equal(calls.sent.length, 5);
 });
 
 test('R4（三审）：app:window-minimized 三头到位（最小化时发 → preload 订阅 → tts-ui 停朗读）', () => {
@@ -248,12 +249,20 @@ test('R4（三审）：app:window-minimized 三头到位（最小化时发 → p
   assert.match(TTS, /！?[\s\S]{0,80}stopTts\(\{ keepOpen: true \}\)/, '最小化只停朗读：条子保持打开（keepOpen）');
 });
 
-test('preload：4 个自检 API 只在自动化模式暴露（E5 / WP-11）', () => {
-  const TEST_APIS = ['testPickConfigPath', 'testPickFont', 'setUpdateMock', 'setClipboardWatchTestText'];
-  // 普通启动 / 打包版：process.argv 里没有 automation 开关 → window.api 上这 4 个键根本不存在
+test('preload：5 个自检 API 只在自动化模式暴露（E5 / WP-11；P1-1 加 e2eCrashRenderer）', () => {
+  const TEST_APIS = [
+    'testPickConfigPath',
+    'testPickFont',
+    'setUpdateMock',
+    'setClipboardWatchTestText',
+    // P1-1（A4U-15 可测化）：E2E-only 崩溃注入。生产窗口拿不到这个键 → 页面也无法请求主进程
+    // 崩掉自己的渲染进程（主进程那条 ipcMain.on 同样只在 automation 分支注册）。
+    'e2eCrashRenderer'
+  ];
+  // 普通启动 / 打包版：process.argv 里没有 automation 开关 → window.api 上这 5 个键根本不存在
   const prod = loadPreload({ testHooks: false }).exposed.api;
   for (const name of TEST_APIS) assert.equal(typeof prod[name], 'undefined', `无开关时不该暴露 ${name}`);
-  // 自动化启动（--e2e / --bench / --contrast / --screenshot）：4 个键都在
+  // 自动化启动（--e2e / --bench / --contrast / --screenshot）：5 个键都在
   const auto = loadPreload().exposed.api;
   for (const name of TEST_APIS) assert.equal(typeof auto[name], 'function', `自动化模式必须暴露 ${name}`);
   // preload 在 sandbox 下不能 require 产品模块，开关字面量只能抄一份：两边必须一致（改一边忘另一边会红）

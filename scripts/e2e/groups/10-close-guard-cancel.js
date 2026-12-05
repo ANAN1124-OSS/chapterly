@@ -104,4 +104,40 @@ module.exports = async function group10CloseGuardCancel(t) {
     // 还原组 11 依赖的未保存态（正文仍是「关窗测试：这段不该丢」）
     await exec("window.__cwTest.setText('关窗测试：这段不该丢')");
   }
+
+  // ---------- CRASH-02（P1-3，A4-CRASH-02 的可测化）：读 10 秒，不许有原生看门狗 ----------
+  // 语义：8 秒关窗看门狗只该量「写盘没有回执」，不该量「作者在读未保存三选一 / 保存失败框」。
+  // 渲染层弹这类需要人决策的框之前发 app:close-asking 停表；修复前这里会到点弹原生
+  // 「编辑器无响应」，点「强制退出」就把编辑区里还没落盘的正文丢掉。
+  // 这里真等 10 秒（> core/close-guard 的 CLOSE_TIMEOUT_MS 8 秒），断言：看门狗始终没臂上
+  // （windowsInfo().closeTimerArmed === false）、主进程没放行关窗（getCloseReady() 仍 undefined）、
+  // 弹窗 / 窗口 / 正文 / 脏状态都还在。只看「窗口还在」不够 —— 看门狗触发时窗口也还在，
+  // 必须看 session.closeTimer 是否被 close-asking 停掉。
+  resetCloseReady();
+  win.webContents.send('app:close-requested');
+  await waitFor('window.__cwTest.modalOpen()');
+  const armedRightAfterModal = windowsInfo()[0] && windowsInfo()[0].closeTimerArmed;
+  await sleep(10000);
+  const after10s = await exec(`(() => ({
+    modalOpen: window.__cwTest.modalOpen(),
+    dialog: window.__cwTest.dialog(),
+    text: window.__cwTest.text(),
+    dirty: window.__cwTest.dirty()
+  }))()`);
+  const windowsAfter10s = windowsInfo();
+  const armedAfter10s = windowsAfter10s[0] && windowsAfter10s[0].closeTimerArmed;
+  check(
+    'CRASH-02：未保存关窗弹窗里不答 10 秒（> 8 秒看门狗），主进程看门狗保持停表、没有放行关窗，弹窗 / 窗口 / 正文都在',
+    armedAfter10s === false &&
+      after10s &&
+      after10s.modalOpen === true &&
+      after10s.dialog === '退出前保存' &&
+      after10s.dirty === true &&
+      after10s.text === '关窗测试：这段不该丢' &&
+      getCloseReady() === undefined &&
+      windowsAfter10s.filter((window) => !window.destroyed).length === 1,
+    { armedRightAfterModal, armedAfter10s, after10s, closeReady: getCloseReady(), windowsAfter10s }
+  );
+  await exec("window.__cwTest.answerModal('cancel')");
+  await waitFor('window.__cwTest.modalOpen() === false');
 };

@@ -232,8 +232,10 @@ test('IPC 清单：所有注册点都经 handle / handleBook，没有裸 ipcMain
   // 两个 handle 包装函数内部各一次；多出来的就是有人绕过包装直接注册
   assert.equal((MAIN_SOURCE.match(/ipcMain\.handle\(/g) || []).length, 2);
   // app:close-ready / app:dirty 两个单向上报（不读盘、不带路径）；
-  // A4-CRASH-02 再加 app:close-asking / app:close-saving 两条关窗计时上报（同样不读盘、不带路径）。
-  assert.equal((MAIN_SOURCE.match(/ipcMain\.on\(/g) || []).length, 4);
+  // A4-CRASH-02 再加 app:close-asking / app:close-saving 两条关窗计时上报（同样不读盘、不带路径）；
+  // P1-1（A4U-15）再加 e2e:crash-renderer 一条 E2E-only 崩溃注入（不读盘、不带路径，只在
+  // automation 分支注册，见 main.js 里紧挨着 clipboard:test-set 的那段）。
+  assert.equal((MAIN_SOURCE.match(/ipcMain\.on\(/g) || []).length, 5);
   assert.ok(REGISTRATIONS.length >= 80, `注册点应有 80+，实际 ${REGISTRATIONS.length}`);
 });
 
