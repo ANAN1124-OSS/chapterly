@@ -210,10 +210,10 @@ test('REPO-01：三个工作流都缓存 pnpm store，E2E 两个再按版本缓�
   for (const [name, text] of [['e2e-weekly.yml', readE2e()], ['e2e-pr.yml', readE2ePr()]]) {
     assert.match(text, /cache: 'pnpm'/, name + ' 要缓存 pnpm store');
     assert.match(text, /uses: actions\/cache@[0-9a-f]{40} # v4\.3\.0/, name + ' 要按 SHA pin actions/cache');
-    assert.match(text, /key: electron-45\.1\.0-win32-x64/, name + ' 的 Electron 缓存 key 要按版本固定');
+    assert.match(text, /key: electron-45\.6\.0-win32-x64/, name + ' 的 Electron 缓存 key 要按版本固定');
   }
   // verify 跳过 Electron 二进制下载：不引入用不上的 Electron 缓存。
-  assert.equal(verify.includes('electron-45.1.0-win32-x64'), false);
+  assert.equal(verify.includes('electron-45.6.0-win32-x64'), false);
 });
 
 // CI-F3（2026-11-24 复核补审）：Electron zip 缓存必须与「确保二进制就位」看同一个目录。

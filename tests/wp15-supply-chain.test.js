@@ -53,7 +53,7 @@ function collectIo() {
   };
 }
 
-test('R1 官方 v45.1.0 清单入库：无坏行 / 无冲突 / 与本地版本对齐 / provenance 哈希可复核（政策类）', () => {
+test('R1 官方 v45.6.0 清单入库：无坏行 / 无冲突 / 与本地版本对齐 / provenance 哈希可复核（政策类）', () => {
   const manifestRel = 'build/electron/SHASUMS256.txt';
   assert.ok(
     fss.existsSync(path.join(ROOT, manifestRel)),
@@ -76,8 +76,8 @@ test('R1 官方 v45.1.0 清单入库：无坏行 / 无冲突 / 与本地版本�
   const artifact = logic.artifactNameFor(installed);
   assert.equal(
     parsed.entries.get(artifact),
-    '55eaba17abff7b5bba6c3bbc85068967379024fe742fe9c7fdba9118922ccbe2',
-    '入库清单必须是官方 v45.1.0 的 win32-x64 二进制哈希（升级 Electron 时同步换清单 / provenance / 本锚点）'
+    'db3d574a51ccedc5b113002b364a9f5d89def2764dc42f9c3bbcf4fb49759ce9',
+    '入库清单必须是官方 v45.6.0 的 win32-x64 二进制哈希（升级 Electron 时同步换清单 / provenance / 本锚点）'
   );
 
   const provenanceRel = 'build/electron/SHASUMS256.provenance.json';
