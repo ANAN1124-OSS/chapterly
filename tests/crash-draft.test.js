@@ -219,6 +219,62 @@ test('CRASH-03：「先留着」的草稿带保留标记，干净退出不删、
   await next.endSession();
 });
 
+// A4-CRASH-01（续 · 第四轮）：prune 的返回值只该是「真的删掉了」的 draftId。锁内复核
+//（unlinkDraftUnlessKept）发现刚写上 keep 时不会删，但旧实现仍把这份 id 回报给 beginSession ——
+// 那一侧用 gone 过滤草稿列表，于是一份「作者刚说先留着」的草稿从恢复提示里消失（文件还在，
+// 却没人看得到）。基线与断言：只有真删的那份进 gone。
+test('A4-CRASH-01 续：prune 只返回真正删掉的 draftId —— 锁内复核发现 keep 的那份不被列表过滤', async () => {
+  const root = await newRoot();
+  const writer = storeAt(root, { now: () => new Date('2026-11-10T20:00:05.000Z') });
+  const newer = await writer.writeDraft(
+    draft({ chapterId: 'ch_a', chapterName: '甲', at: '2026-11-10T20:00:00.000Z', text: '过期甲' })
+  );
+  const older = await writer.writeDraft(
+    draft({ chapterId: 'ch_b', chapterName: '乙', at: '2026-11-09T20:00:00.000Z', text: '过期乙' })
+  );
+  assert.equal(newer.ok, true);
+  assert.equal(older.ok, true);
+
+  // 时序：prune 先按 scan 快照算清「甲、乙都过期」，再逐份进锁删除；删甲途中另一扇窗口（同一实例）
+  // 把乙标记为「先留着」—— markKeep 与本实例共用 metaCache，锁内复核就会看到 keep=true 而不删。
+  let store = null;
+  let hooked = false;
+  let markResult = null;
+  const fsHook = {
+    ...failingFs(),
+    unlink: async (file) => {
+      if (!hooked && String(file).endsWith(`draft-${newer.draftId}.json`)) {
+        hooked = true;
+        markResult = await store.markKeep(older.draftId);
+      }
+      return fsp.unlink(file);
+    }
+  };
+  store = storeAt(root, { fs: fsHook, now: () => new Date('2026-11-18T20:00:00.000Z') });
+  const began = await store.beginSession();
+  assert.equal(hooked, true, '夹具前提：保留标记确实插在 prune 删除途中');
+  assert.equal(markResult && markResult.ok, true, '夹具前提：保留标记写成功');
+
+  const ids = began.drafts.map((item) => item.draftId);
+  assert.equal(
+    ids.includes(older.draftId),
+    true,
+    '锁内复核发现 keep、没有真删的草稿不许被 remove 列表过滤掉（作者要还能在恢复提示里看到它）'
+  );
+  assert.equal(ids.includes(newer.draftId), false, '真被删掉的过期草稿照旧不出现在列表里');
+  assert.equal(
+    fsSync.existsSync(path.join(store.dir, `draft-${older.draftId}.json`)),
+    true,
+    '保留标记的那份元数据还在'
+  );
+  assert.equal(
+    fsSync.existsSync(path.join(store.dir, `draft-${newer.draftId}.json`)),
+    false,
+    '过期那份元数据已清'
+  );
+  assert.equal((await store.readDraft(older.draftId)).ok, true, '保留的那份仍可读出（不是只留在列表里的空壳）');
+});
+
 test('CGRD-02：pid 复用的残留标记仍判异常退出（主判据 = 标记还在）', async () => {
   const root = await newRoot();
   // 第一次启动后不 endSession = 模拟崩溃，标记留在盘上

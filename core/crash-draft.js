@@ -644,10 +644,17 @@ function createCrashDraftStore(baseDir, options = {}) {
     // 提前挤掉（同样是唯一副本）。
     const rotatable = list.filter((entry) => !remove.includes(entry.draftId) && !keptIds.has(entry.draftId));
     for (let index = maxDrafts; index < rotatable.length; index += 1) remove.push(rotatable[index].draftId);
-    for (const draftId of remove) await unlinkDraftUnlessKept(draftId);
+    // A4-CRASH-01（续 · 第四轮）：返回值只收「真的删掉了」的 draftId。unlinkDraftUnlessKept 在锁内
+    // 复核发现刚写的 keep 时返回 false（文件还在），旧实现照样把它回报给调用方；beginSession 用
+    // gone 过滤草稿列表，于是「作者刚说先留着」的那份从恢复提示里消失（文件还在，却没人看得到）。
+    // 删不掉（EPERM / 正被占用）同理：没删就不许回报，列表里照旧列出来，下一次再试。
+    const removedIds = [];
+    for (const draftId of remove) {
+      if (await unlinkDraftUnlessKept(draftId)) removedIds.push(draftId);
+    }
     // P2：顺带回收「元数据已没、正文还在」的孤儿 .txt（写入中途崩 / 删除半途失败留下的）。
     await sweepOrphanBodies();
-    return remove;
+    return removedIds;
   }
 
   // A3-CRASH-04（第三轮审计·低）：32MB 元数据闸以前只罩 scan / metaEntries；按 id 的出口
