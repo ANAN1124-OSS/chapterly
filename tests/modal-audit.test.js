@@ -32,13 +32,17 @@ const ALLOWED = [
   ['renderer.js', 'title: `修复「${book.title || \'这本书\'}」`,', '修复方式：从目录重建 / 从备份恢复（选择型）'],
   // WP17 A3 第二刀：关窗拦截整段迁到 save-chain-ui.js（同一个选择型弹窗，换文件）。
   ['save-chain-ui.js', "title: '保存失败'", '保存失败仍要退出：未保存拦截的延伸（保留 ①）'],
+  // A3-REPLACE-02：整本替换在途时关窗 = 长操作收尾提示（继续等待 / 仍要退出），不是新的确认型
+  // 动作：替换照旧直接执行 + 10 秒撤销，这里只提示「还在写盘、半截退出有替换备份可还原」。
+  ['save-chain-ui.js', "title: '整本替换还没完成'", '整本替换在途关窗（长操作提示：继续等待 / 仍要退出）'],
   ['import-ui.js', "title: '导入小说'", '导入模式：按原文章节 / 整本一章（选择型）'],
   ['import-ui.js', "title: '删除这本书'", '删除整本书（保留 ②）'],
   ['statusbar-ui.js', "title: '检测到外部修改'", '外部修改：重新加载 / 保留当前（选择型）'],
   // 审计修复 #5（V301）/ #6（V302）：两个「保存被拦下」的选择型弹窗（不是确认），
   // 全都只给出口、不做破坏性动作；标题常量在 save-rescue-ui.js 顶部。
   // WP1（E-N1）：V302 的标题按错误码分支（META_CHANGED 用 META_CHANGED_TITLE），仍是同一处调用点。
-  ['save-rescue-ui.js', 'title: metaChanged ? META_CHANGED_TITLE : RESCUE_TITLE', '保存被阻断（V302）：另存 / 复制正文 / 留在这里（选择型）'],
+  // A3-STORAGE-05：书目被删（META_MISSING）单独一个标题 —— 正文已落盘、指引指向修复入口。
+  ['save-rescue-ui.js', 'title: metaMissing ? META_MISSING_TITLE : metaChanged ? META_CHANGED_TITLE : RESCUE_TITLE', '保存被阻断（V302）：另存 / 复制正文 / 留在这里（选择型）'],
   ['save-rescue-ui.js', 'title: CONFLICT_TITLE', '外部改动（V301）：覆盖 / 先另存一份 / 放弃我的修改并重载（选择型）'],
   // WP6（N2）：别的窗口换了书架根 → 本窗口的孤岛书收到一次性提示。同样只是「给出口」：
   // 留在这里 / 复制正文 / 另存这一章为 txt… / 回书架，不直接改书、不直接清脏。

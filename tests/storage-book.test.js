@@ -1540,3 +1540,92 @@ test('createBook({createFirstChapter:false})：0 章新书可读，第一次建�
   assert.equal(meta.fileSeq, 1);
   assert.equal(meta.lastOpenChapterId, chapter.chapter.id, '0 章书的第一章直接落成「上次打开的章」');
 });
+// A4-STORAGE-03（第四轮审计·低）：书内写盘 / 建目录前必须确认书文件夹还在 —— 书被同步盘 /
+// 资源管理器移走时，ensureDir 的默认递归 mkdir 会把整条书目录重建回来，留下没有书目、书架不列、
+// 应用内删不掉的影子目录（同名再建书会变「书名-2」）。这里让 stat 在快照前把书删掉：
+// 修复前建目录 + 复制失败后 rmdir，书目录与 _trash 会残留；修复后直接 BOOK_MISSING、一个目录都不建。
+test('A4-STORAGE-03：快照写盘中途书文件夹被外部删掉 → BOOK_MISSING 且不重建影子目录', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await storage.createBook(root, '影子测试书');
+  const meta = await storage.readBookMeta(bookPath);
+  const chapterFile = meta.chapters[0].file;
+  await storage.saveChapterText(bookPath, chapterFile, '快照源正文');
+
+  let removed = false;
+  const error = await withFsPatch(
+    fs,
+    'stat',
+    (realStat) => async (target, ...rest) => {
+      const out = await realStat.call(fs, target, ...rest);
+      if (!removed && String(target).endsWith(chapterFile)) {
+        removed = true;
+        // 模拟同步盘 / 资源管理器在 stat 之后、建快照目录之前把整本书移走
+        await fs.rm(bookPath, { recursive: true, force: true });
+      }
+      return out;
+    },
+    async () => {
+      try {
+        await storage.takeDailySnapshot(bookPath, chapterFile);
+        return null;
+      } catch (err) {
+        return err;
+      }
+    }
+  );
+  assert.ok(error, '书已经不在了：快照必须失败（不许假装成功）');
+  assert.equal(error.code, 'BOOK_MISSING', '要如实报「书文件夹不在了」');
+  assert.equal(await storage.exists(bookPath), false, '决不许重建影子书目录');
+});
+
+test('A4-STORAGE-03 静态闸门：书内 mkdir 走 ensureBookTrashDir、写盘带 ensureDir:false', () => {
+  assert.equal(
+    /await ensureDir\((?:snapshotDir|restoreDir)\)/.test(STORAGE_SOURCE),
+    false,
+    '书内目录不许裸 ensureDir（书被移走时会重建影子目录）'
+  );
+  assert.match(STORAGE_SOURCE, /await ensureBookTrashDir\(bookPath, snapshotDir\)/, '快照目录要先确认书还在');
+  assert.ok(
+    (STORAGE_SOURCE.match(/ensureBookTrashDir\(bookPath, restoreDir\)/g) || []).length >= 2,
+    '两处还原前备份目录都要先确认书还在'
+  );
+  const bookWrites = STORAGE_SOURCE.match(/atomicWriteFile\(target, buffer[^)]*\)/g) || [];
+  assert.ok(bookWrites.length >= 3, '三处还原写盘都要走同一口径');
+  for (const call of bookWrites) {
+    assert.match(call, /ensureDir: false/, '书内写盘不许自建目录：' + call);
+  }
+  assert.match(
+    STORAGE_SOURCE,
+    /atomicWriteFile\(metaPath,[^;]*ensureDir: false[^;]*\)/,
+    '中断恢复写回书目也不许重建书目录'
+  );
+});
+
+
+// A4U-14（待确认→确认）：还原回执的 restoreBackupDir 以前可能指向一个根本没建出来的目录 ——
+// 书里那一章已经不在时，还原过程没有「当前内容」可备份，界面却照样显示「撤销」，点下去落空。
+test('A4U-14：还原时书里没有原章 → 不建空的还原前备份目录、restoreBackupDir 回 null', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await storage.createBook(root, '还原前备份缺失');
+  const meta = await storage.readBookMeta(bookPath);
+  const chapter = meta.chapters[0];
+  await storage.saveChapterText(bookPath, chapter.file, '被删掉的正文');
+  await storage.deleteChapter(bookPath, chapter.id);
+  const history = await storage.listBookHistory(bookPath);
+  const group = history.groups.find((item) => item.source === 'delete');
+  assert.ok(group, '删除的章要能在历史里看到');
+  const restored = await storage.restoreHistoryFile(bookPath, group.id, chapter.file);
+  assert.equal(restored.restored, 1);
+  assert.equal(
+    restored.restoreBackupDir,
+    null,
+    '书里没有原章可备份：不许回一个不存在的目录（界面点「撤销」会落空）'
+  );
+  const trashNames = await fs.readdir(path.join(bookPath, '_trash')).catch(() => []);
+  assert.equal(
+    trashNames.filter((name) => String(name).includes('还原前备份-')).length,
+    0,
+    '不许留下空的「还原前备份」目录'
+  );
+  assert.equal((await storage.loadChapterText(bookPath, chapter.file)).text, '被删掉的正文');
+});

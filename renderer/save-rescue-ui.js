@@ -51,11 +51,14 @@
   // P1（三审）：TEXT_TOO_LARGE（单章超过 500 万字保存上限）也进救稿出口——老版本 raw 导入的书
   // 「能打开、Ctrl+S 永远被拒」，没有这一条就没有任何应用内出口（只能手抄）。救稿走
   // chapter:rescue，上限与「能打开」同口径，不受保存上限约束；正文留在编辑区，本函数不动它。
-  const RESCUE_CODES = ['BOOK_MISSING', 'CHAPTER_MISSING', 'META_CHANGED', 'BAD_PATH', 'TEXT_TOO_LARGE'];
+  // A3-STORAGE-05（第三轮审计·低）：META_MISSING（书目在保存途中被删 / 移走）也进这里 —— 正文已落盘，
+  // 但书目没了，恢复要走书架的修复入口（.bak / 按目录重建），不能再说「重开就不会丢」。
+  const RESCUE_CODES = ['BOOK_MISSING', 'CHAPTER_MISSING', 'META_CHANGED', 'META_MISSING', 'BAD_PATH', 'TEXT_TOO_LARGE'];
   const EXTERNAL_CHANGE = 'EXTERNAL_CHANGE';
   const CONFLICT_TITLE = '这一章在应用外被改过';
   const RESCUE_TITLE = '保存被阻止：这些字还没落盘';
   const META_CHANGED_TITLE = '保存被阻止：书目在应用外被改过';
+  const META_MISSING_TITLE = '保存被阻止：书目.json 不见了';
   const BAD_PATH_HINT = '书架目录可能已被更换（这本书在旧目录里），或这个章节路径被主进程拒绝。';
 
   // 纯判定（单测直接钉）：哪个错误码需要哪个出口；其余返回空串，不进救稿链路。
@@ -99,15 +102,19 @@
     // 本函数永远只在「非静默」路径被调用（以前带着一个恒真的 `if (!silent)`）。
     async function rescueBlockedSave({ message, code }) {
       const metaChanged = code === 'META_CHANGED';
+      const metaMissing = code === 'META_MISSING';
       const badPath = code === 'BAD_PATH';
       // P1（三审）：超长章的说明与「文件没了」不同 —— 正文和书都还在，只是这一章写不进书库。
       const tooLarge = code === 'TEXT_TOO_LARGE';
       const res = await openModal({
-        title: metaChanged ? META_CHANGED_TITLE : RESCUE_TITLE,
-        message: metaChanged
-          ? `${message}\n\n正文已写入磁盘，但这一章的字数 / 章序等书目信息没有同步（书目保持外部那一版）。` +
-            '先另存成 txt 或复制正文，再从书架重开这本书就不会丢。'
-          : badPath
+        title: metaMissing ? META_MISSING_TITLE : metaChanged ? META_CHANGED_TITLE : RESCUE_TITLE,
+        message: metaMissing
+          ? `${message}\n\n正文已写入磁盘，但 书目.json 已经不在书文件夹里，这次没有重建它（重建只会生成影子书目）。` +
+            '请先用书架上的「修复」入口从 .bak 恢复或按目录重建书目，再回来继续保存；也可以先另存成 txt 或复制正文留一份。'
+          : metaChanged
+            ? `${message}\n\n正文已写入磁盘，但这一章的字数 / 章序等书目信息没有同步（书目保持外部那一版）。` +
+              '先另存成 txt 或复制正文，再从书架重开这本书就不会丢。'
+            : badPath
             ? `${message}\n\n${BAD_PATH_HINT}\n\n正文还在编辑区里（未保存）。先另存成 txt 或复制正文，` +
               '再从书架重新打开这本书就不会丢。'
             : tooLarge
@@ -183,10 +190,16 @@
         const result = await loadChapterAt(targetIndex);
         if (result && result.ok) {
           state.dirty = false;
-        } else {
-          state.dirty = true;
-          toast('重载失败，正文仍未保存；可先另存一份或重试', 'warn');
+          // A2-SAVE-01（2026-11-26 审计）：作者已经明确「放弃我的修改并重载」，磁盘那一版也真的
+          // 进了编辑区 —— 这次保存已经被处理完（不是失败）。以前这里 return null，上游
+          // handleSaveFailure 把它包成 ok:false，saveForTransition 见 ok:false 直接中止，
+          // 作者刚选完重载，原本要做的动作（删章 / 切章 / 关窗…）却静默不执行。
+          // 回一个 ok:true 的「已按作者选择处理」回执：上游继续过渡，但带 discarded/reloaded
+          // 让调用方能区分「写盘成功」与「本地修改已丢弃、磁盘版已重载」。
+          return { ok: true, discarded: true, reloaded: true };
         }
+        state.dirty = true;
+        toast('重载失败，正文仍未保存；可先另存一份或重试', 'warn');
         return null;
       }
       return null;

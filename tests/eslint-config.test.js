@@ -36,6 +36,8 @@ const CONTRACT_FILES = [
   'ipc/**/*.js',
   'main.js',
   'preload.js',
+  // A4-GATE-02：根目录 .js 也是封闭清单，eslint.config.js 自己必须被覆盖。
+  'eslint.config.js',
   'scripts/**/*.js',
   'tests/**/*.js',
 ];

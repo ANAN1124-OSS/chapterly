@@ -952,3 +952,25 @@ test('静态闸门：Shift 扩选 / Ctrl+A 全选接在纯模型上，批量条�
   // 列表只在有 onExtend 时接管 Shift+方向键，书架不受影响
   assert.ok(read('renderer/list-keyboard.js').includes('onExtend'), 'list-keyboard 要有 onExtend 钩子');
 });
+
+
+// A4-SHELF-02（第四轮审计·中）：长按 Delete 会产生一串 repeat keydown。列表每删一章就整表重建、
+// 焦点回到同一位置 —— 这一位置此时已经是下一章，后续 repeat 会接着删没选中的相邻章。
+// 破坏性键与 H-9「长按不重复」同口径：repeat 一律不产生删除动作（方向键长按的移动照旧）。
+test('A4-SHELF-02：长按 Delete 的 repeat 不再产生删除动作（方向键长按照旧）', () => {
+  assert.equal(
+    listKeyboard.keyAction(key('Delete', { repeat: true }), 1, 3, { allowDelete: true }),
+    null,
+    'repeat 的 Delete 不许再给出删除计划'
+  );
+  assert.deepEqual(
+    listKeyboard.keyAction(key('Delete'), 1, 3, { allowDelete: true }),
+    { type: 'delete', index: 1 },
+    '单次 Delete 照旧'
+  );
+  assert.deepEqual(
+    listKeyboard.keyAction(key('ArrowDown', { repeat: true }), 1, 3),
+    { type: 'move', index: 2 },
+    '方向键长按的连续移动不受影响'
+  );
+});

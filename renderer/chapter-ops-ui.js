@@ -127,6 +127,26 @@
   // H1（三审 / 一轮·高）：统一「过渡前保存」原语（可选 host 成员，与捕获 / 回书架 / 切章同口径）。
   // 宿主没给（旧宿主 / 单测）时退回「一问一存」，行为不更差。
   const saveForTransition = typeof host.saveForTransition === 'function' ? host.saveForTransition : null;
+  // V221-RENDER-02（2026-11-26 复核）：删空 = 一次换章。旧实现只清 state + 遮罩 + 三次渲染，
+  // 朗读 / 查找高亮 / 一次性撤销快照 / 编辑区标记层都还挂在已不存在的那一章上。统一清理清单
+  // 由渲染层注入（与 loadChapterAt 成功路径同一组副作用），旧宿主没有就只做空态。
+  const onBookEmptied = typeof host.onBookEmptied === 'function' ? host.onBookEmptied : null;
+
+  // A2-CHAPTER-01（中）：批量动作的「书身份」判定。批量删除 / 移卷 / 改状态是逐条 await 的秒级窗口，
+  // 期间 Ctrl+K 换书很常见；旧实现每条回执都 applyMetaAndRelocate，循环后的收尾还读活 state.chapters，
+  // 于是新书界面被旧书目录接管，收尾再拿新书路径读旧书下标（同名 txt 时正文与 id 错配）。
+  // 路径口径全仓只有一份（renderer/long-op-logic.js），由渲染层注入；旧宿主 / 单测没给时退回同样的
+  // 三步归一（去首尾空白 + 正斜杠归反斜杠 + 小写），判不出「同一本书」只会更保守地停手。
+  const sameBookPath = typeof host.sameBookPath === 'function'
+    ? host.sameBookPath
+    : (a, b) => String(a == null ? '' : a).trim().replace(/\//g, '\\').toLowerCase()
+      === String(b == null ? '' : b).trim().replace(/\//g, '\\').toLowerCase();
+
+  // V221-RENDER-01（2026-11-26 复核）：单章 / 分卷动作的 IPC 往返里作者可能已经换书。回包只说明
+  // 「旧书上那个动作成功了」——绝不能把旧书 meta 写进新书 state、也不能把结果 toast 到新书界面。
+  function bookChangedSince(bookPath) {
+    return !sameBookPath(state.bookPath, bookPath);
+  }
 
   // H1（三审）：建章 / 删章 / 批量删都是「保存成功后立刻重载编辑区」的过渡入口。
   // 旧实现只看 saveCurrent 的 saved.ok 就继续——保存 IPC 往返（fsync / 书目 / 统计写盘，
@@ -139,9 +159,19 @@
   // 改 readOnly 会吞字。拦的是动作（先保存 / 问清是否丢弃），不是文本框；真正的只读只由
   // save-chain-ui 的 applyEditorEditable 在「内容即将被换掉」时打开（见那处注释）。
   async function guardUnsavedForTransition(options) {
-    if (saveForTransition) return saveForTransition(options);
-    // 旧宿主兜底：silentFirst 保持 createChapterAt 原来的「脏章先静默保存、不弹窗」体验；
-    // 其余入口照旧先问。两种情况都用「保存回执后复核 dirty」收口。
+    const result = saveForTransition ? await saveForTransition(options) : await legacyGuardUnsaved(options);
+    // KNOWN-CHAPTER（2026-11-26 复核）：保存 IPC 正在跑时 saveCurrent 回 BUSY —— 这是「稍后再试」的
+    // 状态提示，不是按钮坏了。各入口拿到 ok:false 会静默 return，作者点建章 / 删章像没反应；
+    // 统一在这里补一句弱提示（与回书架的五-M9 同一口径）。
+    if (result && result.ok === false && result.saved && result.saved.code === 'BUSY') {
+      toast('正在保存中，请稍候再试', 'warn');
+    }
+    return result;
+  }
+
+  // 旧宿主 / 单测没有 saveForTransition 时的兜底：silentFirst 保持原来的「脏章先静默保存」体验，
+  // 其余入口照旧先问；两种情况都用「保存回执后复核 dirty」收口。
+  async function legacyGuardUnsaved(options) {
     if (options && options.silentFirst === true) {
       const saved = await saveCurrent();
       if (!saved || saved.ok === false) return { ok: false, saved };
@@ -228,6 +258,7 @@
       });
       if (!guard.ok) return guard.saved ? guard.saved : guard;
     }
+    const bookPath = state.bookPath;
     const appending = insertIndex >= state.chapters.length;
     // 新章默认落在「当前章所在的卷」；从卷菜单进来时用指定的卷
     const currentChapter = state.chapters[state.index];
@@ -245,7 +276,8 @@
       if (name === null) return { ok: false, canceled: true };
     }
     try {
-      const data = await call(api.createChapter, state.bookPath, insertIndex, name, volumeId || null);
+      const data = await call(api.createChapter, bookPath, insertIndex, name, volumeId || null);
+      if (bookChangedSince(bookPath)) return { ok: true, stale: true };
       applyMetaAndRelocate(data);
       // 新章名不一定命中当前筛选：清掉筛选，保证刚建好的章在目录里看得见（输入框同步清空）
       if (state.chapterFilter) {
@@ -279,6 +311,7 @@
   // ---------- 分卷操作 ----------
   async function createVolumeFlow(nameOverride) {
     if (!state.bookPath) return { ok: false };
+    const bookPath = state.bookPath;
     let name = nameOverride;
     if (name === undefined) {
       name = await promptText({
@@ -289,7 +322,8 @@
       if (name === null) return { ok: false, canceled: true };
     }
     try {
-      const data = await call(api.createVolume, state.bookPath, name);
+      const data = await call(api.createVolume, bookPath, name);
+      if (bookChangedSince(bookPath)) return { ok: true, stale: true };
       // 分卷操作不改变章节顺序，当前章还是同一张卡片；按 id 找回来即可（找不到就不动下标）
       const currentId = (state.chapters[state.index] || {}).id;
       applyMetaAndRelocate(data, currentId);
@@ -305,6 +339,7 @@
 
   async function renameVolumeFlow(volumeId, nameOverride) {
     if (!state.bookPath || !volumeId) return { ok: false };
+    const bookPath = state.bookPath;
     let name = nameOverride;
     if (name === undefined) {
       name = await promptText({
@@ -316,7 +351,8 @@
       if (name === null) return { ok: false, canceled: true };
     }
     try {
-      const data = await call(api.renameVolume, state.bookPath, volumeId, name);
+      const data = await call(api.renameVolume, bookPath, volumeId, name);
+      if (bookChangedSince(bookPath)) return { ok: true, stale: true };
       applyMetaAndRelocate(data);
       // B17：卷改名只改卷头文字；找不到卷头 / 筛选生效时退回整表重建
       if (!syncVolumeHeaderName(volumeId)) renderChapterList();
@@ -331,12 +367,14 @@
   // 卷上下移动（只改卷序，章节跟着卷走）
   async function moveVolumeFlow(volumeId, delta) {
     if (!state.bookPath || !volumeId) return { ok: false };
+    const bookPath = state.bookPath;
     const volumes = volumeList();
     const from = volumes.findIndex((v) => v.id === volumeId);
     const to = from + delta;
     if (from < 0 || to < 0 || to >= volumes.length) return { ok: false };
     try {
-      const data = await call(api.moveVolume, state.bookPath, volumeId, to);
+      const data = await call(api.moveVolume, bookPath, volumeId, to);
+      if (bookChangedSince(bookPath)) return { ok: true, stale: true };
       // 卷序变了但章节数组顺序没变：当前章按 id 找回原卡片
       const currentId = (state.chapters[state.index] || {}).id;
       applyMetaAndRelocate(data, currentId);
@@ -363,7 +401,8 @@
     // skipConfirm 只给自动化钩子用（1.4.0 P0-2 起不再有确认框，保留参数是为了钩子签名不变）
     void skipConfirm;
     try {
-      const data = await call(api.deleteVolume, state.bookPath, volumeId);
+      const data = await call(api.deleteVolume, bookPath, volumeId);
+      if (bookChangedSince(bookPath)) return { ok: true, stale: true };
       // 卷里的章回到「未分卷」，顺序不变：当前章按 id 找回；万一找不到（书目被外部改坏）回第 1 章
       const currentId = (state.chapters[state.index] || {}).id;
       const at = applyMetaAndRelocate(data, currentId);
@@ -470,7 +509,8 @@
     const beforeId = state.chapters[index + 1] ? state.chapters[index + 1].id : null;
     const currentId = (state.chapters[state.index] || {}).id;
     try {
-      const data = await call(api.moveChapterToVolume, state.bookPath, chapter.id, volumeId || null);
+      const data = await call(api.moveChapterToVolume, bookPath, chapter.id, volumeId || null);
+      if (bookChangedSince(bookPath)) return { ok: true, stale: true };
       applyMetaAndRelocate(data, currentId);
       renderChapterList();
       renderEditorHeader();
@@ -497,6 +537,7 @@
   async function renameChapterAt(index, nameOverride) {
     const chapter = state.chapters[index];
     if (!chapter) return;
+    const bookPath = state.bookPath;
     if (state.dirty && index === state.index) {
       toast('当前章节还有未保存的修改，先保存再改名（或切换前选择保存）', 'warn');
       return;
@@ -512,7 +553,8 @@
       if (name === null) return;
     }
     try {
-      const data = await call(api.renameChapter, state.bookPath, chapter.id, name);
+      const data = await call(api.renameChapter, bookPath, chapter.id, name);
+      if (bookChangedSince(bookPath)) return;
       applyMetaAndRelocate(data);
       // B17：只改这一条的章名 / tooltip；筛选 / 条目对不上时退回整表重建
       if (!syncChapterItemInfo(index)) renderChapterList();
@@ -524,11 +566,51 @@
     }
   }
 
+  // RNDC-01（第 5 轮）：删空收尾只留这一份 —— 单章删除与批量删除删到 0 章时必须走同一条路。
+  // 旧实现里批量删除仍按「回落下标 + loadChapterAt(0)」收尾：真 loadChapterAt 在 0 章直接回
+  // NO_BOOK（不碰编辑区、不改 state），调用方只 toast 一句「载入失败」—— 下标停在 0（指向不存在
+  // 的章）、编辑区留着刚删掉那一章的正文、也没切只读空态，之后的保存 / 新建都落在一个空处。
+  function enterEmptyBookState() {
+    // V221-RENDER-02：先把挂在旧章上的副作用收干净，再进入 0 章空态。
+    if (onBookEmptied) {
+      try {
+        onBookEmptied();
+      } catch {
+        /* 清理失败不挡空态：这些副作用最坏只是残留在看不见的图层上 */
+      }
+    }
+    state.index = -1;
+    state.loadedChapterId = null;
+    state.loadedMtimeMs = 0;
+    state.baseText = '';
+    state.dirty = false;
+    state.saveError = null;
+    editorEl.value = '';
+    setChapterMask(true, '这本书还没有章节。点左下「＋ 新建章节」或按 Ctrl+N 开始写第一章。');
+    renderChapterList();
+    renderEditorHeader();
+    updateStatus();
+  }
+
   // 返回 true = 真的删了（写盘成功）；false = 没删（取消未保存拦截 / 保存失败 / 出错）。
   // 1.4.0 P0-2（撤销优先）：删除改为「直接执行 + 10 秒撤销」——不再弹「确定删除？」确认框。
   // 只有「删的是当前章且还有没保存的字」仍走未保存拦截（两处保留确认之一）：撤销找得回磁盘上
   // 那一版，但找不回编辑区里还没写盘的字，所以这一步不能省。skipConfirm 只给自动化钩子用。
+  // A4-SHELF-02（第四轮审计·中）：删章是一次「旧下标 + 旧书身份」的破坏性往返。回包前一拍内连按
+  // 两次 Delete 会用同一个旧下标再发一次 IPC —— 第二次删掉的是第一次删空后顶上来的那章。入口加
+  // 一次性在途闸：在途时直接返回 false（挡掉重复触发，不是失败，不弹任何失败提示）。
+  let deleteInFlight = false;
   async function deleteChapterAt(index, skipConfirm = false) {
+    if (deleteInFlight) return false;
+    deleteInFlight = true;
+    try {
+      return await deleteChapterAtInner(index, skipConfirm);
+    } finally {
+      deleteInFlight = false;
+    }
+  }
+
+  async function deleteChapterAtInner(index, skipConfirm = false) {
     const chapter = state.chapters[index];
     if (!chapter) return false;
     const bookPath = state.bookPath;
@@ -554,6 +636,11 @@
     }
     try {
       const data = await call(api.deleteChapter, bookPath, chapter.id);
+      // V221-RENDER-01：换书后旧书的删除回执不许落地到新书界面（旧书那边已经删掉了，不必重试）。
+      // A4-SHELF-01（第四轮审计·中）：身份守卫必须在 applyMetaAndRelocate **之前** —— 以前先落地
+      // state.meta / chapters / index，同一次往返里换了书就把旧书章节表写进新书界面（点条目会按旧
+      // 文件名读新书目录，甚至把正文存进错章）。与同文件另外 10 个入口同一顺序：先判身份，再落地。
+      if (bookChangedSince(bookPath)) return false;
       const at = applyMetaAndRelocate(data, currentId);
       // 主进程回传的是绝对路径：只取文件名（撤销只传 basename，绝不把本机路径再递回去）。
       const trashName = String(data.trashPath || '').split(/[\\/]/).pop();
@@ -593,24 +680,13 @@
           trashName,
           undoToken,
           wasCurrent,
-          newChapter: data.newChapter,
           neighborBeforeId,
           neighborAfterId
         });
       }
       if (!state.chapters.length) {
-        // 空章节收尾：清掉上一章的编辑区状态，编辑区只读 + 可读提示，章节栏显示「还没有章节」。
-        state.index = -1;
-        state.loadedChapterId = null;
-        state.loadedMtimeMs = 0;
-        state.baseText = '';
-        state.dirty = false;
-        state.saveError = null;
-        editorEl.value = '';
-        setChapterMask(true, '这本书还没有章节。点左下「＋ 新建章节」或按 Ctrl+N 开始写第一章。');
-        renderChapterList();
-        renderEditorHeader();
-        updateStatus();
+        // 空章节收尾（RNDC-01）：与批量删除共用同一份空态收尾，编辑区只读 + 可读提示。
+        enterEmptyBookState();
         toast('已删除最后一章；这本书现在没有章节，点「＋ 新建章节」再写');
       }
       return true;
@@ -629,10 +705,9 @@
       await flushWriteTimer();
       const dirtyNow = Boolean(state.dirty);
       const current = state.chapters[state.index];
-      const autoFile = info.newChapter && info.newChapter.file ? info.newChapter.file : '';
-      // 删空自动补的空章：只在「它仍空着、编辑区也没动过它」时一并撤掉。
-      // 作者在这 10 秒里已经往补章里写了字，就保留它（宁可多一章，也不静默丢字）。
-      const canRemoveAuto = Boolean(autoFile) && !(dirtyNow && current && current.file === autoFile);
+      // V221-RENDER-03（2026-11-26 复核）：2026-11-25 起删空不再自动补章（storage.deleteChapter
+      // 固定回 newChapter=null），这里原来「自动补的空章若仍空着就一并收走」的 autoFile / canRemoveAuto
+      // 分支已是死代码，删除；撤销只按下面的邻居 / 原下标把这一章放回去。
       // 1.5.0 P0-4（审计 H-2）：撤销时按 id 重查书目，优先用「现在」的字段与落点；
       // 这一章已经不在列表里（正常情况）就用删除时的左右邻居重算落点，最后才退回删除那一刻的下标。
       // 目标：10 秒内改名 / 调序 / 又删了别的章，撤销仍落回原来的上下文，而不是把旧下标硬塞进去。
@@ -666,8 +741,7 @@
           volumeId: source.volumeId,
           status: source.status,
           note: source.note
-        },
-        autoChapterFile: canRemoveAuto ? autoFile : null
+        }
       });
       // 有未保存的字就不切章（切章会把它丢掉），只把书目换回来；
       // 其它情况按「当前章 id」重定位，免得撤销把一章插到当前章前面后下标错位。
@@ -679,8 +753,7 @@
       renderEditorHeader();
       if (willLoad) await loadChapterAt(data.index);
       else updateStatus();
-      const note = autoFile && !data.autoChapterRemoved ? '（自动补的空章里已经有内容，保留）' : '';
-      toast(`已撤销删除：${chapterTitle(data.index, data.chapter.name)}${note}`);
+      toast(`已撤销删除：${chapterTitle(data.index, data.chapter.name)}`);
     });
   }
 
@@ -688,8 +761,10 @@
   async function updateChapterInfo(index, patch) {
     const chapter = state.chapters[index];
     if (!chapter || !state.bookPath) return { ok: false, message: '没有打开的章节' };
+    const bookPath = state.bookPath;
     try {
-      const data = await call(api.updateChapterMeta, state.bookPath, chapter.id, patch);
+      const data = await call(api.updateChapterMeta, bookPath, chapter.id, patch);
+      if (bookChangedSince(bookPath)) return { ok: true, changed: false, stale: true };
       applyMetaAndRelocate(data);
       // B17：状态 / 备注只改这一条（备注标记要增删时 syncChapterItemInfo 返回 false → 整表重建）
       if (!syncChapterItemInfo(index)) renderChapterList();
@@ -746,6 +821,7 @@
     // 撤销时反过来从前往后按原下标插回，章序才和删除前一致。
     const deleted = [];
     let failed = null;
+    let bookSwitched = false;
     for (let n = indexes.length - 1; n >= 0; n -= 1) {
       const index = indexes[n];
       const chapter = state.chapters[index];
@@ -754,25 +830,44 @@
       const neighborAfterId = state.chapters[index + 1] ? state.chapters[index + 1].id : '';
       try {
         const data = await call(api.deleteChapter, bookPath, chapter.id);
+        // A2-CHAPTER-01：回执只属于发起时那本书。换了书就立刻停手 —— 不许把旧书书目写进新书界面，
+        // 也不许继续拿旧下标去删（新书的同下标章）。
+        if (!sameBookPath(state.bookPath, bookPath)) {
+          bookSwitched = true;
+          break;
+        }
         deleted.push({
           chapter,
           index,
           trashName: String(data.trashPath || '').split(/[\\/]/).pop(),
           undoToken: typeof data.undoToken === 'string' ? data.undoToken : '',
           neighborBeforeId,
-          neighborAfterId,
-          newChapter: data.newChapter || null
+          neighborAfterId
         });
         applyMetaAndRelocate(data, currentSelected ? null : keepCurrentId);
       } catch (err) {
+        // 失败回执同样先核书：换了书时这不是「删除失败」，而是这次动作已经不属于当前界面。
+        if (!sameBookPath(state.bookPath, bookPath)) {
+          bookSwitched = true;
+          break;
+        }
         failed = err;
         break;
       }
     }
+    // 换了书：这次动作的回执与剩余章都属于旧书，当前界面（新书的多选 / 目录 / 编辑区）一个字都不许动。
+    if (bookSwitched) {
+      toast('批量删除期间换了书，本次结果没有套到当前书上', 'warn');
+      return deleted.length > 0;
+    }
     // 选中集合是一次性动作的上下文：执行完就收起（失败也收起，避免重试时重复删已删的章）
     state.selectedIds = new Set();
     state.selectAnchorId = null;
-    if (currentSelected) {
+    if (!state.chapters.length) {
+      // RNDC-01：删空要走与单章删除同一份空态收尾 —— 不能再拿 0 号章去 loadChapterAt
+      // （真实现回 NO_BOOK，只 toast「载入失败」，编辑区留着旧正文、下标指向不存在的章）。
+      enterEmptyBookState();
+    } else if (currentSelected) {
       state.index = Math.min(firstIndex, Math.max(0, state.chapters.length - 1));
       // 旧M2（一轮·中）：与单章删除同一口径 —— 载章成功才清脏（loadChapterAt 成功分支自己清），
       // 失败保持脏并提示，不进「正文在、状态栏已保存」的矛盾态。
@@ -813,10 +908,7 @@
       const keepId = currentChapterId();
       let lastData = null;
       for (const entry of ordered) {
-        const autoFile = entry.newChapter && entry.newChapter.file ? entry.newChapter.file : '';
-        const current = state.chapters[state.index];
-        // 删空自动补的空章：只在它还空着、编辑区也没动过它时一起收走（与单章撤销同一口径）
-        const canRemoveAuto = Boolean(autoFile) && !(state.dirty && current && current.file === autoFile);
+        // V221-RENDER-03：删空不再自动补章，批量撤销不再有「收走自动补的空章」这一支。
         lastData = await call(api.restoreDeletedChapter, bookPath, {
           trashName: entry.trashName,
           undoToken: entry.undoToken || '',
@@ -829,8 +921,7 @@
             volumeId: entry.chapter.volumeId,
             status: entry.chapter.status,
             note: entry.chapter.note
-          },
-          autoChapterFile: canRemoveAuto ? autoFile : null
+          }
         });
         applyMetaAndRelocate(lastData, keepId || undefined);
       }
@@ -841,7 +932,7 @@
         state.index = at;
         updateStatus();
       } else {
-        // 当前停在「删除整本后自动补的空章」上，它已经被收走：回第一处原下标重新读一章
+        // 当前章 id 找不到了（可能被别的窗口删了 / 换过书）：按第一处原下标重新读一章
         state.index = Math.min(ordered[0] ? ordered[0].index : 0, Math.max(0, state.chapters.length - 1));
         await loadChapterAt(state.index);
       }
@@ -878,15 +969,28 @@
     }
     const done = [];
     let failed = null;
+    let bookSwitched = false;
     for (const move of moves) {
       try {
         const data = await call(api.moveChapterToVolume, bookPath, move.chapter.id, volumeId || null);
+        if (!sameBookPath(state.bookPath, bookPath)) {
+          bookSwitched = true;
+          break;
+        }
         applyMetaAndRelocate(data, keepCurrentId);
         done.push(move);
       } catch (err) {
+        if (!sameBookPath(state.bookPath, bookPath)) {
+          bookSwitched = true;
+          break;
+        }
         failed = err;
         break;
       }
+    }
+    if (bookSwitched) {
+      toast('批量移动期间换了书，本次结果没有套到当前书上', 'warn');
+      return { ok: done.length > 0, code: 'BOOK_CHANGED' };
     }
     state.selectedIds = new Set();
     state.selectAnchorId = null;
@@ -934,16 +1038,29 @@
     const bookPath = state.bookPath;
     let changed = 0;
     let failed = 0;
+    let bookSwitched = false;
     for (const index of indexes) {
       const chapter = state.chapters[index];
       if (!chapter) continue;
       try {
         const data = await call(api.updateChapterMeta, bookPath, chapter.id, { status });
+        if (!sameBookPath(state.bookPath, bookPath)) {
+          bookSwitched = true;
+          break;
+        }
         applyMetaAndRelocate(data);
         if (data.changed) changed += 1;
       } catch {
+        if (!sameBookPath(state.bookPath, bookPath)) {
+          bookSwitched = true;
+          break;
+        }
         failed += 1;
       }
+    }
+    if (bookSwitched) {
+      toast('批量改状态期间换了书，本次结果没有套到当前书上', 'warn');
+      return { ok: changed > 0, changed, failed, code: 'BOOK_CHANGED' };
     }
     state.selectedIds = new Set();
     state.selectAnchorId = null;
@@ -981,6 +1098,12 @@
   // 当前章有未保存内容时用编辑区文本（与导出 / 复制整本同一口径）；空选择不写。
   async function copySelectedChapters() {
     if (!state.bookPath) return null;
+    // A3-EXPORT-04（2026-11-30 第三轮审计）：与复制整本共用 state.copying 一把在途闸 ——
+    // 大书复制未完成时连点会并发两趟全书读（内存翻倍、剪贴板后写覆盖先写）。
+    if (state.copying) {
+      toast('正在复制，请稍候（完成前请勿重复复制）', 'warn');
+      return null;
+    }
     const indexes = selectedChapterIndexes();
     if (!indexes.length) {
       toast('先选章节再复制', 'warn');
@@ -991,6 +1114,7 @@
       state.dirty && indexes.includes(state.index) && current
         ? { chapterId: current.id, text: editorEl.value }
         : null;
+    state.copying = true;
     try {
       const data = await call(api.copyBook, state.bookPath, override, indexes);
       const parts = [`${data.chapterCount} 章`, `${formatCount(Number(data.chars) || 0)} 字`];
@@ -1000,6 +1124,8 @@
     } catch (err) {
       toast(`复制失败：${err.message}`, 'error');
       return null;
+    } finally {
+      state.copying = false;
     }
   }
 

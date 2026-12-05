@@ -14,6 +14,15 @@ const path = require('node:path');
 const logic = require('./e2e-runner-logic');
 // CI-F4/F5：杀进程树与 electron-run 共用 scripts/kill-tree.js（taskkill 失败后的 child.kill 兜底可达）。
 const { killProcessTree: killTreeShared } = require('./kill-tree');
+// A2-GATE-02：把本轮实测 E2E 条数落进临时计数文件，`version-sync --check` 默认与文档比对。
+const gateCounts = require('./gate-counts');
+// A2-GATE-04：E2E 现场在失败 / 超时后会保留；启动时清一次超龄（>24h）的 cw-* 残留，
+// 只删系统临时目录的直接子目录，绝不递归找、不跟随符号链接。
+try {
+  require('../tests/tmp-cleanup').sweepStale();
+} catch {
+  /* 清理失败不影响自检 */
+}
 
 const root = path.join(__dirname, '..');
 const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
@@ -23,10 +32,14 @@ const books = path.join(base, 'books');
 fs.mkdirSync(userData, { recursive: true });
 fs.mkdirSync(books, { recursive: true });
 // 码字日历 / 连续天数需要跨天数据：只往临时 userData 的 stats.json 写种子（不碰书库与真实配置）。
+// A2-GATE-06：种子的「今天 / 昨天 / 种子月」都按这一只时钟算；时间戳记下来经环境变量传给应用进程，
+// 组内断言用同一个时刻重建种子 —— 跨本地午夜 / 跨月时不再两边各取一次「现在」而假红。
+const statsSeedNow = new Date();
 const { buildSeed } = require('./e2e-stats-seed');
-fs.writeFileSync(path.join(userData, 'stats.json'), JSON.stringify(buildSeed().stats), 'utf8');
+fs.writeFileSync(path.join(userData, 'stats.json'), JSON.stringify(buildSeed(statsSeedNow).stats), 'utf8');
 
 const env = { ...process.env };
+env.CW_E2E_STATS_SEED_TS = String(statsSeedNow.getTime());
 delete env.ELECTRON_RUN_AS_NODE;
 delete env.ELECTRON_NO_ATTACH_CONSOLE;
 
@@ -136,13 +149,13 @@ child.on('close', (code) => {
     );
   }
   // REPO-03：把实测 E2E 项数与文档锚点对一次（以前只剩「README 与验收清单互相对得上」，
-  // 没有任何东西证明这个数字是实测值）。只告警、不改文件：同步仍由维护者跑 version-sync --write。
-  // 计数口径（T-25 ③）：README / 验收清单里的项数是**机器实测锚点**，只由维护者在完整跑完后用
-  // `node scripts/version-sync.js --write --unit <单测实测> --e2e <本处实测>` 同步；这里刻意不自动改
-  // 文档、也不在 E2E 里判红——E2E 的职责是跑功能，文档计数失真由每批门禁的 `version-sync --check
-  // --unit … --e2e …`（显式传期望值）阻塞。告警保留是为了让「改了断言数量但忘了同步」当场可见。
+  // 没有任何东西证明这个数字是实测值）。A2-GATE-02 起：实测值先落临时计数文件（gate-counts），
+  // `version-sync --check` 默认读它逐项核对；这里仍不改文档 —— 同步只能由维护者跑 --write。
   const measured = Number(result.checks) || details.length;
   if (measured > 0) {
+    // A3-GATE-02：--skip-visual 会少跑视觉检查，条数不是全量实测 —— 只留诊断，不覆盖全量锚。
+    // A4-GATE-03：失败 / 半截运行同样不是全量证据（旧实现只看 skipVisual，失败运行也写 full:true）。
+    gateCounts.record('e2e', measured, logic.countRecordDecision({ skipVisual, ok: result.ok === true }));
     try {
       const readme = fs.readFileSync(path.join(root, 'README.md'), 'utf8');
       const anchor = /真实启动 Electron 走 (\d+) 项主流程/.exec(readme);

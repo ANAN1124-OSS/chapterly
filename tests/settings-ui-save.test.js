@@ -366,6 +366,44 @@ test('M15（SS-04）：什么都没写进去时保持原提示；显示设置已
   assert.deepEqual(numberFail.calls.toast, [['保存设置失败：书已被删除', 'error']]);
 });
 
+// A3U-06（第三轮审计·待确认）：按书作用域在打开设置时定下，保存时却不复核 bookId —— bookId
+// 丢了（书被关掉 / 状态被清）就静默落进全局写盘分支，把按书表单当全局默认写进 config.json。
+test('A3U-06：按书作用域下 bookId 丢失时中止保存，不许静默改走全局写盘', async () => {
+  const ctx = build({ scope: 'book', bookId: 'id-1' });
+  await ctx.ui.openSettings();
+  assert.equal(ctx.state.settingsScope, 'book');
+  ctx.state.bookId = null; // 打开后书被关掉 / 渲染层状态被清
+  await ctx.ui.saveSettings();
+  assert.deepEqual(ctx.calls.setConfig, [], '按书表单绝不许当全局默认写进 config');
+  assert.deepEqual(ctx.calls.setBookDisplay, [], '没有书 id 就没法写按书覆盖');
+  assert.equal(ctx.calls.toast.length, 1);
+  assert.equal(ctx.calls.toast[0][1], 'error');
+  assert.match(ctx.calls.toast[0][0], /这本书已经关闭/);
+  assert.equal(ctx.dom.map.get('settings-backdrop').classList.contains('hidden'), false, '没保存就不关弹层');
+  // 书回来后还能正常保存（savingSettings 已复位，不是永久卡死）
+  ctx.state.bookId = 'id-1';
+  await ctx.ui.saveSettings();
+  assert.equal(ctx.calls.setBookDisplay.length, 1);
+  assert.deepEqual(ctx.calls.setBookDisplay[0][0], 'id-1');
+});
+
+// A3U-05（第三轮审计·待确认）：全局保存里 setConfig 回执落地之后的重绘 / 关层仍在主 try 里 ——
+// 重绘同步抛错会走「保存设置失败」catch（弹层不关），作者再点取消就把旧值写回 state，与磁盘相反。
+test('A3U-05：全局配置已落盘后的重绘失败，不许误报「保存设置失败」', async () => {
+  const ctx = build({ applyEditorStyleThrows: true });
+  await ctx.ui.openSettings({ scope: 'global' });
+  await ctx.ui.saveSettings();
+  const texts = ctx.calls.toast.map(([message]) => String(message));
+  assert.equal(ctx.calls.setConfig.length, 1, '配置确实已经写进磁盘');
+  assert.equal(texts.some((message) => message.startsWith('保存设置失败')), false, '已落盘就不许说保存失败');
+  assert.equal(
+    texts.filter((message) => message.includes('设置已保存，但界面刷新失败：重绘失败')).length,
+    1,
+    '如实说「已保存，但界面刷新失败」'
+  );
+  assert.equal(ctx.dom.map.get('settings-backdrop').classList.contains('hidden'), true, '已落盘就把弹层关掉（取消不许再还原旧值）');
+});
+
 test('saveSettings（全局）：关闭写作时长前 flush、setConfig payload 逐字段、刷新书架与两个词表', async () => {
   const ctx = build({ writeDurationEnabled: true });
   ctx.state.settingsScope = 'global';
@@ -528,4 +566,107 @@ test('SS-13（五-L18）：设置写操作在途时取消/重置/重复保存被
     '作废的回执也不许 toast 成功'
   );
   assert.equal(ctx2.dom.map.get('btn-settings-save').disabled, false, '收尾后按钮恢复可点');
+});
+
+
+// A4-SETTINGS-01（第四轮审计·中）：换根广播按 except 跳过发起窗口（E4 的归属修正），但发起窗口
+// 自己没补自查 —— 写作页里从设置改书架目录，当前书静默变成孤岛（下一次 Ctrl+S 才 BAD_PATH 走救稿）。
+// 保存成功后要按「同一个 strandedBook 判据」比对新根，变了就交给 config-change-ui 的孤岛出口。
+test('A4-SETTINGS-01：本窗口把书架目录换到当前书之外 → 保存后触发孤岛自查（带新旧根）', async () => {
+  const ctx = build({ view: 'editor', bookPath: '/书库/书甲', config: { booksRoot: '/书库' } });
+  await ctx.ui.openSettings({ scope: 'global' });
+  ctx.dom.map.get('settings-root').value = '/新书库';
+  await ctx.ui.saveSettings();
+  assert.equal(ctx.calls.setConfig.length, 1);
+  assert.deepEqual(
+    ctx.calls.ownRootChanges,
+    [{ previousRoot: '/书库', booksRoot: '/新书库' }],
+    '换根后必须把「旧根 → 新根」交给孤岛自查（判定与别的窗口那条通知同源）'
+  );
+});
+
+test('A4-SETTINGS-01：根没变 / 当前书仍在新根下 → 不触发孤岛自查', async () => {
+  // ① 根没变：保存别的设置不该惊动孤岛检查
+  const same = build({ view: 'editor', bookPath: '/书库/书甲', config: { booksRoot: '/书库' } });
+  await same.ui.openSettings({ scope: 'global' });
+  same.dom.map.get('settings-root').value = '/书库';
+  await same.ui.saveSettings();
+  assert.deepEqual(same.calls.ownRootChanges, [], '没换根：不调用孤岛自查');
+
+  // ② 换了根：把新旧根交给自查（「书在不在新根下」由 config-change-ui 的同一份 strandedBook 判据决定，
+  // 单测边界只到「设置链有没有把这件事交出去」—— 不在这里重复实现一遍路径包含判定）
+  const inside = build({ view: 'editor', bookPath: '/新书库/书甲', config: { booksRoot: '/书库' } });
+  await inside.ui.openSettings({ scope: 'global' });
+  inside.dom.map.get('settings-root').value = '/新书库';
+  await inside.ui.saveSettings();
+  assert.deepEqual(
+    inside.calls.ownRootChanges,
+    [{ previousRoot: '/书库', booksRoot: '/新书库' }],
+    '换了根就要交给自查（真正是否孤岛由 config-change-ui 的同源判据决定）'
+  );
+});
+
+// A4-SETTINGS-02（第四轮审计·低）：选字体预览时 loadCustomFont 会 clear 旧 face 并注册新 face；
+// 取消 / × / Esc 只回写配置与 CSS 变量，不回滚 face —— 配置仍说 A，编辑区实际回落宋体，直到重开书。
+// 预览失败分支同样把旧 face 清了。两处都按恢复后的配置重载一次。
+test('A4-SETTINGS-02：取消字体预览后按恢复后的配置重载原自定义字体', async () => {
+  const ctx = build({
+    config: { booksRoot: '/书库', editorFont: 'custom', editorCustomFontPath: '/字体/A.ttf' },
+    fontPick: { canceled: false, path: '/字体/B.ttf', name: 'B 字体' }
+  });
+  await ctx.ui.openSettings({ scope: 'global' });
+  ctx.ui.setupSettingsUi();
+  ctx.dom.map.get('btn-pick-font')._fire('click', { type: 'click' });
+  await flush();
+  await flush();
+  assert.equal(ctx.calls.loadCustomFont.at(-1)[0], '/字体/B.ttf', '前置：预览加载的是 B');
+
+  ctx.dom.map.get('btn-settings-close')._fire('click', { type: 'click' });
+  await flush();
+  await flush();
+  assert.equal(ctx.calls.loadCustomFont.at(-1)[0], '/字体/A.ttf', '取消后要重载配置里的 A（编辑区别回落宋体）');
+});
+
+test('A4-SETTINGS-02：预览字体加载失败时回退重载当前配置的字体', async () => {
+  const ctx = build({
+    config: { booksRoot: '/书库', editorFont: 'custom', editorCustomFontPath: '/字体/A.ttf' },
+    fontPick: { canceled: false, path: '/字体/坏.ttf', name: '坏字体' },
+    fontLoadFails: '/字体/坏.ttf'
+  });
+  await ctx.ui.openSettings({ scope: 'global' });
+  ctx.ui.setupSettingsUi();
+  ctx.dom.map.get('btn-pick-font')._fire('click', { type: 'click' });
+  await flush();
+  await flush();
+  assert.equal(ctx.calls.loadCustomFont.at(-1)[0], '/字体/A.ttf', '预览失败后要恢复到配置里的 A');
+});
+
+// A4U-08（待确认→确认）：词表 / 日志的三趟回执以前在 openSettings 末尾 A3U-07 守卫之前就渲染 ——
+// 回执迟到到弹层关闭（或关掉又重开新世代）后，旧链照样往隐藏 DOM / 新一层里写状态。
+test('A4U-08：词表 / 日志回执迟到到弹层关闭后不再渲染', async () => {
+  let releaseInfo = () => {};
+  const gate = { promise: new Promise((resolve) => {
+    releaseInfo = resolve;
+  }) };
+  const ctx = build({
+    infoGate: gate.promise,
+    sensitiveWordsDraft: 'D:/词表/敏感词.txt',
+    proofreadWordsDraft: 'D:/词表/校对.txt',
+    sensitiveInfo: { ok: true, name: '敏感词.txt', count: 3 },
+    proofreadInfo: { ok: true, name: '校对.txt', count: 4 },
+    logResult: { files: [{ bytes: 2048 }] }
+  });
+  const opening = ctx.ui.openSettings({ scope: 'global' });
+  await flush();
+  ctx.ui.closeSettings({ restore: false });
+  const before = ctx.dom.map.get('settings-sensitive-status').textContent;
+  releaseInfo();
+  await opening;
+  await flush();
+  assert.equal(
+    ctx.dom.map.get('settings-sensitive-status').textContent,
+    before,
+    '关层后的旧回执不许再写词表状态'
+  );
+  assert.doesNotMatch(String(ctx.dom.map.get('settings-sensitive-status').textContent), /敏感词\.txt/);
 });

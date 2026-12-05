@@ -133,6 +133,11 @@ test('灵感箱：文件名校验拒绝路径穿越 / 隐藏文件 / 非 txt', (
   for (const bad of ['', '   ', '../x.txt', 'sub/x.txt', '..\\x.txt', '.secret.txt', 'x.md', 'a:b.txt']) {
     assert.throws(() => frag.assertFragmentName(bad), /不合法/, bad);
   }
+  // A2U-03（2026-11-26 复核）：Windows 设备名不能当碎片文件名。
+  for (const reserved of ['CON.txt', 'nul.txt', 'COM1.txt', 'LPT9.txt', ' CON .txt']) {
+    assert.throws(() => frag.assertFragmentName(reserved), /保留名/, reserved);
+  }
+  assert.equal(frag.assertFragmentName('CON 笔记.txt'), 'CON 笔记.txt', '主干不是纯保留名就放行');
 });
 
 test('灵感箱：目录不存在时列表为空，而且列表动作不会创建文件夹', async () => {
@@ -143,6 +148,29 @@ test('灵感箱：目录不存在时列表为空，而且列表动作不会创�
   assert.deepEqual(data.fragments, []);
   assert.equal(data.dir, path.join(root, '_碎片'));
   assert.deepEqual(await readRoot(root), []);
+});
+
+// A2-FRAG-01（低）：碎片写走 atomicWriteFile，临时文件（`.名.tmp-pid-ts-rand`）落在 _碎片 里；
+// 断电 / 强杀会在 rename 前留下隐藏半成品，而 X8 的孤儿回收只覆盖 userData / 导出目录 / 书架根
+// .import-* / 书目录 —— _碎片 一个回收点都没有。现在首次 list() 顺手按同一口径回收一次。
+test('A2-FRAG-01：_碎片 里的原子写孤儿在 list() 时回收（本进程 / 新鲜的不动）', async () => {
+  const root = await mkTmp();
+  const store = frag.createFragmentStore(root);
+  const dir = path.join(root, '_碎片');
+  await fs.mkdir(dir, { recursive: true });
+  const old = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  const orphan = path.join(dir, '.旧碎片.txt.tmp-999999-1700000000000-abcd12');
+  const freshOrphan = path.join(dir, '.新碎片.txt.tmp-999999-1700000000000-abcd12');
+  const ownPid = path.join(dir, `.本进程.txt.tmp-${process.pid}-1700000000000-abcd12`);
+  for (const target of [orphan, freshOrphan, ownPid]) await fs.writeFile(target, '半成品', 'utf8');
+  // 只把「旧」的 mtime 拨老：另两个要么 pid 是本进程，要么在 1 小时阈值内（都该保留）
+  await fs.utimes(orphan, old, old);
+  await fs.utimes(ownPid, old, old);
+  await store.list();
+  const names = await fs.readdir(dir);
+  assert.equal(names.includes(path.basename(orphan)), false, '异 pid + 超过 1 小时的孤儿要删掉');
+  assert.equal(names.includes(path.basename(freshOrphan)), true, '新鲜临时文件可能是别的进程正在写，保留');
+  assert.equal(names.includes(path.basename(ownPid)), true, '本进程 pid 的临时文件可能正在写，保留');
 });
 
 test('灵感箱：新建碎片写进 _碎片、UTF-8 无 BOM + CRLF、内容与字数正确', async () => {
@@ -479,4 +507,57 @@ test('碎片列表（B7/WP-28）：stat 并发（峰值受并发度限制）、�
   const brokenListed = await broken.list();
   assert.equal(brokenListed.total, 7);
   assert.equal(brokenListed.fragments.some((item) => item.name === '某天-3.txt'), false);
+});
+
+// V221-MAIN-01（2026-11-26 复核）：碎片 IPC 只用 500 万字通用闸门 —— 10 万–500 万字的输入会先进
+// 主进程做一遍去 BOM / 换行归一的 O(n) 清洗，再被碎片自己的 10 万字上限拒绝。入口先按碎片上限挡。
+test('V221-MAIN-01：fragments:create 入口先按碎片 10 万字上限挡，不把超大输入送进 O(n) 清洗', () => {
+  const main = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'main.js'), 'utf8');
+  const start = main.indexOf("handle('fragments:create'");
+  assert.ok(start > 0, '找不到 fragments:create 处理器');
+  const block = main.slice(start, start + 500);
+  assert.match(
+    block,
+    /assertText\(text, \{ max: fragmentsLib\.MAX_TEXT_CHARS, label: '碎片' \}\)/,
+    '入口要用碎片自己的上限先挡一次'
+  );
+  const createAt = block.indexOf('getFragmentStore(');
+  assert.ok(block.indexOf('assertText(') < createAt, '上限校验必须排在 store.create 之前');
+  // 行为：同一口径的 assertText 在 10 万字 + 1 时按 TEXT_TOO_LARGE 拒绝（文案指明是碎片）。
+  const ipcLimits = require('../core/ipc-limits');
+  assert.throws(
+    () => ipcLimits.assertText('字'.repeat(frag.MAX_TEXT_CHARS + 1), { max: frag.MAX_TEXT_CHARS, label: '碎片' }),
+    (err) => err.code === 'TEXT_TOO_LARGE' && /碎片太长/.test(err.message)
+  );
+  assert.doesNotThrow(() => ipcLimits.assertText('字'.repeat(frag.MAX_TEXT_CHARS), { max: frag.MAX_TEXT_CHARS }));
+});
+
+// V221-FRAG-01（2026-11-26 复核）：超过 4×MAX_READ_CHARS 字节的文件必然超 20 万字上限，
+// 在整份读进内存 / 解码之前就拒绝 —— 4MB 只是资源上限，不该先分配大字符串再报错。
+test('V221-FRAG-01：超大碎片在读盘/解码前按字节先拒绝', async () => {
+  const root = await mkTmp();
+  const booksRoot = path.join(root, '书架');
+  const dir = path.join(booksRoot, '_碎片');
+  await fs.mkdir(dir, { recursive: true });
+  const name = '2026-11-26-1.txt';
+  await fs.writeFile(path.join(dir, name), 'a'.repeat(frag.MAX_READ_CHARS * 4 + 1000), 'utf8');
+  const store = frag.createFragmentStore(booksRoot);
+  const fsMod = require('node:fs/promises');
+  const realReadFile = fsMod.readFile;
+  let reads = 0;
+  fsMod.readFile = async (...args) => {
+    reads += 1;
+    return realReadFile(...args);
+  };
+  let error = null;
+  try {
+    await store.read(name);
+  } catch (err) {
+    error = err;
+  } finally {
+    fsMod.readFile = realReadFile;
+  }
+  assert.equal(error && error.code, 'TOO_LARGE');
+  assert.match(String(error && error.message), /太长|太大/);
+  assert.equal(reads, 0, '超限文件不许先整份读进内存');
 });

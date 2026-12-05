@@ -14,6 +14,8 @@
 //   node scripts/version-sync.js --write                             # 只同步版本锚点
 //   node scripts/version-sync.js --write --unit 2495 --e2e 1881      # 版本 + 计数一起同步
 //   node scripts/version-sync.js --write --date 2026-11-20           # 顺带同步 README 的发布日期
+//   node scripts/version-sync.js --check --check-tag                 # 发版门禁：HEAD 的 git tag 必须 = package.json
+//                                                                    # （npm run release:verify）
 //
 // 审计修复 #26（M1、M5、▲V309）起，`--check` 还会核对两类「结构描述」而不是只比版本号 / 计数：
 //   · README「防丢稿设计（当前保证）」的每条保证都要在锚点表里有一个可检查的实现落点，
@@ -25,6 +27,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 // 零填充只有 core/common.js 一份实现（仓库静态闸门禁止内联 padStart(2,'0')）。
 const { pad2 } = require('../core/common');
+// A2-GATE-02：单测 / E2E 实测条数由门禁命令写进临时计数文件（scripts/gate-counts.js）。
+const gateCounts = require('./gate-counts');
 
 const ROOT = path.join(__dirname, '..');
 const PACKAGE_JSON = path.join(ROOT, 'package.json');
@@ -76,6 +80,14 @@ const README_COUNT_RULES = {
     build: (n) => `真实启动 Electron 走 ${n} 项主流程`
   }
 };
+
+// DOC-01（低）：README 只允许一处 E2E 总数表述 —— 总数是实测锚点，--write 只同步上面那一条
+// 句式；其它写法（旧 README 的「跑全量 1933 项」）不会被同步，留着必然与验收清单漂移。
+// 这里把「全量 + 数字 + 项」这类第二句式统一收口成 0 处（唯一锚点句式不含这段临近关系）。
+const README_E2E_TOTAL_RE = /全量[^\r\n\d]{0,6}\d+\s*项/g;
+function extraE2eTotals(text) {
+  return text.match(README_E2E_TOTAL_RE) || [];
+}
 
 const README_DATE_RULE = {
   id: '发布日期',
@@ -196,6 +208,15 @@ function syncReadme(text, options = {}) {
     touched = true;
   }
   if (!touched) throw new Error('README.md：没有要同步的内容（至少给 version / 计数 / date 之一）');
+  // DOC-01（低）：写盘前先确认没有第二个 E2E 总数说法 —— 否则这次 --write 成功、下一次 --check 红，
+  // 数字还停在旧实测值。
+  const extras = extraE2eTotals(out);
+  if (extras.length) {
+    throw new Error(
+      `README.md 只允许一处 E2E 总数表述（「真实启动 Electron 走 N 项主流程」），还找到 ${extras.length} 处：` +
+        `${extras.join('、')}；请删掉其它总数说法（DOC-01）`
+    );
+  }
   return out;
 }
 
@@ -391,6 +412,44 @@ function checkFuseDocs(readme, pkg) {
   return problems;
 }
 
+// A3-GATE-04（2026-11-30 第三轮审计）：版本锚点族以前只校验文件互相对得上，从不看 git tag ——
+// 发布时打了 v2.2.4 而 package.json 仍 2.2.3（或忘打 tag）也全绿。发版前跑
+// `npm run release:verify`（= --check --check-tag）：HEAD 必须正好有一个 exact tag，且 tag 去掉
+// v 前缀后等于 package.json version。日常 --check 不查 tag（开发中的 HEAD 本来就不在 tag 上）。
+function gitExactTag(root) {
+  try {
+    // 懒加载：日常 --check 不碰 git。
+    const { execFileSync } = require('node:child_process');
+    const out = execFileSync('git', ['describe', '--tags', '--exact-match', 'HEAD'], {
+      cwd: root || ROOT,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000
+    });
+    const tag = String(out || '').trim();
+    return tag || null;
+  } catch {
+    return null; // 没有 exact tag / 不在 git 仓库：由 checkReleaseTag 统一报
+  }
+}
+
+function checkReleaseTag(options) {
+  const problems = [];
+  const version = normalizeVersion(options && options.version);
+  const tag = options && options.tag;
+  if (!tag) {
+    problems.push(
+      `当前 HEAD 没有 exact git tag：发版前先打 v${version} 标签（git tag v${version}），再跑 npm run release:verify`
+    );
+    return problems;
+  }
+  const tagged = String(tag).startsWith('v') ? String(tag).slice(1) : String(tag);
+  if (tagged !== version) {
+    problems.push(`git tag 是 ${tag}，package.json 是 ${version}：发版 tag 与安装包版本必须一致`);
+  }
+  return problems;
+}
+
 // 校验：版本锚点全部等于 package.json 的 version；README / 验收清单的计数互相一致；
 // 给了期望计数时也逐项核对；界面 0 处静态版本串。返回问题清单（空数组 = 通过）。
 function checkDocs(options) {
@@ -406,8 +465,15 @@ function checkDocs(options) {
     problems.push(`README.md 标题版本是 ${readmeTitle[1]}，package.json 是 ${version}`);
   }
 
-  const readmeExes = collectVersions(readme, /chapterly-(\d+\.\d+\.\d+)-win-x64-setup\.exe/g);
-  if (readmeExes.length !== 2) {
+  const readmeCurrent = readme.match(/· 当前 v(\d+\.\d+\.\d+)/);
+  if (!readmeCurrent) {
+    // V221-DOC-03（2026-11-26 复核）：平台行的「当前 vX.Y.Z」是第四条版本锚点，旧 --check 只同步不校验。
+    problems.push('README.md 找不到平台行的「· 当前 vX.Y.Z」版本锚点');
+  } else if (readmeCurrent[1] !== version) {
+    problems.push(`README.md 平台行的当前版本是 ${readmeCurrent[1]}，package.json 是 ${version}`);
+  }
+
+  const readmeExes = collectVersions(readme, /chapterly-(\d+\.\d+\.\d+)-win-x64-setup\.exe/g);  if (readmeExes.length !== 2) {
     problems.push(`README.md 的安装包名应有 2 处（下载 + 本机产物），实际 ${readmeExes.length} 处`);
   }
   for (const found of readmeExes) {
@@ -437,12 +503,12 @@ function checkDocs(options) {
     if (found !== version) problems.push(`验收清单.md 安装包名是 ${found}，package.json 是 ${version}`);
   }
 
-  // 计数口径（T-25 ③，写明而不是硬阻塞）：README / 验收清单里的「单测 N 项 / E2E N 项」是**机器实测
-  // 锚点**，只能由维护者在跑完 `npm test` / `pnpm run e2e` 后 `node scripts/version-sync.js --write
-  // --unit <实测> --e2e <实测>` 同步。--check 不带 --unit/--e2e 时只核对两处文档**互相对得上**
-  // （防止只改一处漂移）；带期望值时逐项核对实测值。本地日常改测试 / 加断言后计数必然变化，
-  // 若让默认 --check 直接红，每次正常开发都会被假红卡住——所以「实测 vs 文档」的强核对放在
-  // 显式传期望值的门禁调用里（每批门禁命令都带 --unit/--e2e），默认路径只做文档一致性告警/红灯。
+  // 计数口径（T-25 ③，写明而不是硬阻塞）：README / 验收清单里的「单测 N 项 / E2E N 项」
+  // 是**机器实测锚点**，由维护者在跑完 `npm test` / `pnpm run e2e` 后
+  // `node scripts/version-sync.js --write --unit <实测> --e2e <实测>` 同步。
+  // A2-GATE-02 起默认 --check 也会读门禁命令落下的实测记录（scripts/gate-counts.js）并逐项核对；
+  // 没有记录文件时退回「只核对两处文档互相对得上」。显式传 --unit / --e2e 仍以显式值为准。
+  // 本地日常改测试 / 加断言后计数必然变化 —— 那正是要跑 --write 同步的时刻，不再静默放过。
   const readmeCounts = {
     unitCount: firstCount(readme, /node:test，(\d+) 项/),
     e2eCount: firstCount(readme, /真实启动 Electron 走 (\d+) 项主流程/)
@@ -451,10 +517,48 @@ function checkDocs(options) {
     unitCount: firstCount(checklist, /`pnpm test`（(\d+) 项）/),
     e2eCount: firstCount(checklist, /`pnpm run e2e`（(\d+) 项）/)
   };
+  // A2-GATE-02（2026-11-26 审计）：机器真值来源。npm test / npm run e2e 跑完会把实测条数写进
+  // 临时计数文件（scripts/gate-counts.js）；默认 --check 与它比对 —— 不再只靠人记得传 --unit /
+  // --e2e。显式传值时以显式值为准；没有记录文件（例如 CI 还没在本地跑过）时跳过，不能因为
+  // 「没跑过」判红。
+  // A3-GATE-02（2026-11-30 第三轮审计）：记录带 provenance —— 部分运行不再覆盖全量锚（写
+  // *-partial 文件），这里默认读完整记录并逐项判定：
+  //   · full === false（历史遗留的部分运行记录）→ 报红，不能当计数锚；
+  //   · 超过 24 小时 → 只告警、本次不拿它比对（切分支 / 隔天后旧数字不能误红或误绿）；
+  //   · commit 与当前 HEAD 不同 → 告警（仍比对；本地「跑完测试再提交」是常态）。
+  const warnings = options.warnings || null;
+  const recordedEntries =
+    options.recordedEntries !== undefined
+      ? options.recordedEntries
+      : options.recordedCounts === undefined
+        ? gateCounts.readAllEntries()
+        : null;
+  const recordedCounts = options.recordedCounts;
+  // A4-GATE-03（第四轮审计·低）：--check 以前只表达「没发现问题」，记录缺失 / 过期时静默跳过 ——
+  // 计数核对可以在 CI 全绿的前提下彻底失效。--require-counts 明确要求「本次必须核对过」：
+  // unit / e2e / all 三种粒度，缺失或过期都算问题（CI verify 只跑单测，传 unit）。
+  const requireCounts =
+    options.requireCounts === 'all' || options.requireCounts === true
+      ? ['unitCount', 'e2eCount']
+      : options.requireCounts === 'unit'
+        ? ['unitCount']
+        : options.requireCounts === 'e2e'
+          ? ['e2eCount']
+          : [];
+  const headCommit = options.headCommit || null;
   for (const key of Object.keys(COUNT_LABELS)) {
     const label = COUNT_LABELS[key];
     const inReadme = readmeCounts[key];
     const inChecklist = checklistCounts[key];
+    const compareRecorded = (recorded) => {
+      const hint = `（实测值来自 npm test / npm run e2e 的计数文件，用 --write 同步）`;
+      if (inReadme != null && inReadme !== recorded) {
+        problems.push(`README.md 的${label}是 ${inReadme}，本次实测 ${recorded}${hint}`);
+      }
+      if (inChecklist != null && inChecklist !== recorded) {
+        problems.push(`验收清单.md 的${label}是 ${inChecklist}，本次实测 ${recorded}${hint}`);
+      }
+    };
     if (inReadme == null) problems.push(`README.md 找不到${label}`);
     if (inChecklist == null) problems.push(`验收清单.md 找不到${label}`);
     if (inReadme != null && inChecklist != null && inReadme !== inChecklist) {
@@ -468,9 +572,55 @@ function checkDocs(options) {
       if (inChecklist != null && inChecklist !== expected) {
         problems.push(`验收清单.md 的${label}是 ${inChecklist}，本次期望 ${expected}`);
       }
+      continue;
+    }
+    const entry = recordedEntries ? recordedEntries[key] : null;
+    if (entry && entry.full === false) {
+      problems.push(
+        `${label}的实测记录没有「全量运行」标记（只跑了部分测试文件），不能作为计数锚；请重跑 npm test / npm run e2e 后再核对`
+      );
+      continue;
+    }
+    if (entry && Number.isFinite(Math.round(Number(entry.value)))) {
+      const recorded = Math.round(Number(entry.value));
+      const recordedAt = entry.at ? Date.parse(entry.at) : NaN;
+      const ageMs = Number.isFinite(recordedAt) ? Date.now() - recordedAt : 0;
+      if (ageMs > 24 * 60 * 60 * 1000) {
+        const staleText = `${label}的实测记录已超过 24 小时（${entry.at}），本次不拿它比对；请重跑门禁刷新后再核对`;
+        if (requireCounts.includes(key)) {
+          problems.push(staleText);
+          continue;
+        }
+        if (warnings) warnings.push(staleText);
+        continue;
+      }
+      if (warnings && headCommit && entry.commit && entry.commit !== headCommit) {
+        warnings.push(
+          `${label}的实测记录来自 commit ${String(entry.commit).slice(0, 12)}，当前 HEAD 是 ${String(headCommit).slice(0, 12)}；请确认是同一份代码`
+        );
+      }
+      compareRecorded(recorded);
+      continue;
+    }
+    if (recordedCounts && recordedCounts[key] != null) {
+      const recorded = Math.round(Number(recordedCounts[key]));
+      if (Number.isFinite(recorded)) compareRecorded(recorded);
+      continue;
+    }
+    if (requireCounts.includes(key)) {
+      problems.push(
+        `${label}没有本次实测记录（--require-counts）：请先跑 ${key === 'unitCount' ? 'npm test' : 'npm run e2e'} 再核对`
+      );
     }
   }
 
+  // DOC-01（低）：README 只允许一处 E2E 总数表述（第二句式不会被 --write 同步，必然漂移）。
+  const extraTotals = extraE2eTotals(readme);
+  if (extraTotals.length) {
+    problems.push(
+      `README.md 只允许一处 E2E 总数表述（「真实启动 Electron 走 N 项主流程」），还找到：${extraTotals.join('、')}`
+    );
+  }
   for (const problem of checkIndexHtml(indexHtml)) problems.push(problem);
   // 审计修复 #26（M1 / M5 / ▲V309）：结构描述也进门禁 —— 保证清单代码锚点 + E2E 组数 + fuse 说明。
   const root = options.root || ROOT;
@@ -495,9 +645,17 @@ function main(argv) {
   const version = normalizeVersion(pkg.version);
   const unitCount = countArg(argv, '--unit');
   const e2eCount = countArg(argv, '--e2e');
+  // A4-GATE-03：--require-counts [unit|e2e|all]，不带值 = all（本地全量核对口径）。
+  const requireAt = argv.indexOf('--require-counts');
+  const requireValue = requireAt < 0 ? '' : argv[requireAt + 1];
+  const requireCounts =
+    requireAt < 0 ? undefined : ['unit', 'e2e', 'all'].includes(requireValue) ? requireValue : 'all';
   const dateAt = argv.indexOf('--date');
   const date = dateAt < 0 ? undefined : normalizeDate(argv[dateAt + 1]);
   const counts = unitCount != null || e2eCount != null ? { unitCount, e2eCount } : {};
+  // A3-GATE-02：--write 只同步显式 --unit / --e2e（维护者全量跑完手工传入），从不读计数记录，
+  // 部分运行的诊断记录永远进不了文档。
+  const warnings = [];
 
   if (wantWrite) {
     const beforeReadme = fs.readFileSync(README, 'utf8');
@@ -528,8 +686,17 @@ function main(argv) {
     version,
     unitCount,
     e2eCount,
-    packageJson: pkg
+    packageJson: pkg,
+    // A3-GATE-02：记录 provenance 由 main 补齐（纯函数不自己起子进程，单测可注入）。
+    headCommit: gateCounts.gitHead(),
+    requireCounts,
+    warnings
   });
+  for (const warning of warnings) console.warn(`⚠ ${warning}`);
+  // A3-GATE-04：发版门禁（npm run release:verify）额外要求 HEAD 的 exact tag 与版本一致。
+  if (argv.includes('--check-tag')) {
+    for (const problem of checkReleaseTag({ version, tag: gitExactTag(ROOT) })) problems.push(problem);
+  }
   if (problems.length) {
     for (const problem of problems) console.error(`- ${problem}`);
     console.error('版本单一事实来源校验失败：改完跑 node scripts/version-sync.js --write');
@@ -555,6 +722,11 @@ module.exports = {
   syncChecklist,
   checkDocs,
   checkIndexHtml,
+  // A3-GATE-01 / NF-01：计数键与「实测记录读回形状」的契约由单测钉住，避免两边再各改一份。
+  COUNT_LABELS,
+  // A3-GATE-04：发版前的 git tag 校验（纯判定 + git 读 tag 两步分开，单测可分别钉）。
+  checkReleaseTag,
+  gitExactTag,
   // 审计修复 #26（M1 / M5 / ▲V309）：结构描述门禁（单测可对合成 README / 临时目录单独驱动）
   checkGuaranteeAnchors,
   checkE2eGroupDocs,

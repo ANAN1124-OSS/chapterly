@@ -12,6 +12,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const search = require('../core/search-index');
+const storage = require('../core/storage');
 const { mkTmp, makeBook, readMeta, writeMeta, makeStore, makeWorld, exists } = require('./search-index-fixtures');
 
 // E4（审计修复 #8）：旧指纹只有 mtime / size，robocopy /COPY:DAT、rsync -t、部分同步盘
@@ -329,6 +330,52 @@ test('正文索引：整本建位图按批累积，跨批边界结果与整本�
   assert.equal(body.includes('missingText'), true);
 });
 
+// A3-SEARCH-01（第三轮审计·低）：某章永久读不出正文（> 128 MB / > 3000 万字符 / 长期被独占）时，
+// buildBookEntry 返回空位图，但 bloomOmitted / bloomDropped 都是 false —— 下一趟深度校验的复用门槛
+// 只认这三种「没有位图」的状态，于是每次都整本重读到同一坏章，永不收敛（坏章越靠后每次重读越多；
+// 这本书每次搜索还都要逐章读盘核对）。这条结论必须粘住：与「双字太多主动放弃」同一口径，只降速
+// 不漏报；坏章修好（信封变化）时会自然重建。
+test('A3-SEARCH-01：坏章让位图作废的结论要复用，下一趟校验不再整本重读', async () => {
+  const base = await mkTmp();
+  const { booksRoot } = await makeWorld(base);
+  const { bookPath } = await makeBook(booksRoot, '坏章书', '坏章书', [
+    { name: '一', text: '第一段正文。' },
+    { name: '二', text: '第二段正文（永远读不出来）。' },
+    { name: '三', text: '第三段正文。' }
+  ]);
+  const meta = await readMeta(bookPath);
+  const badFile = meta.chapters[1].file;
+  const originalLoad = storage.loadChapterText;
+  let reads = 0;
+  storage.loadChapterText = async (target, file) => {
+    reads += 1;
+    if (file === badFile) throw new Error('模拟永久读不出来');
+    return originalLoad(target, file);
+  };
+  try {
+    const first = await search.buildBookEntry(bookPath, '坏章书', null, {});
+    assert.equal(first.entry.bloom, '', '读不了正文 → 不给位图');
+    assert.equal(first.entry.bloomOmitted, true, '「读正文失败 → 不用位图」必须落成可复用的粘性结论');
+    assert.equal(first.rebuilt, true);
+
+    // 第二趟 = 深度校验的常态：书目 / 章节信封全没变、本趟不复核指纹
+    reads = 0;
+    const second = await search.buildBookEntry(bookPath, '坏章书', first.entry, { recheckHashes: false });
+    assert.equal(second.rebuilt, false, '没有变化 → 复用上一版结论');
+    assert.equal(second.entry.bloomOmitted, true, '复用后仍是「这本书当候选、逐章核对」');
+    assert.equal(reads, 0, `第二趟不许再整本重读（实际读了 ${reads} 章）`);
+
+    // 坏章修好（信封变化：mtime / size 都变）→ 必须重建出真位图，不会被粘性结论永久锁死
+    storage.loadChapterText = originalLoad;
+    await fs.appendFile(path.join(bookPath, badFile), '补写的一段正文。', 'utf8');
+    const fixed = await search.buildBookEntry(bookPath, '坏章书', second.entry, {});
+    assert.notEqual(fixed.entry.bloom, '', '坏章恢复且信封变化 → 重新建位图');
+    assert.equal(fixed.entry.bloomOmitted, false);
+  } finally {
+    storage.loadChapterText = originalLoad;
+  }
+});
+
 // V107（v1.8.0 WP-21）：lastModified 以前写 `Math.max(metaMtimeMs, ...chapters.map(...), 0)` ——
 // 把整个章节数组展开成函数实参，10 万+ 章时抛 RangeError，又被 buildBookEntry 外层吞成
 // 「这本书不建索引」（书还在书架上却搜不到）。现在改循环累加：这里用 20 万条假章节钉住
@@ -423,6 +470,45 @@ test('正文索引：章节文件被删 / 章被删，索引跟着剔除，不�
   const afterMissing = await store.ensure({ booksRoot });
   assert.equal(afterMissing.chapters, 0);
   assert.equal((await store.search({ booksRoot, query: '青柠色' })).results.length, 0);
+});
+
+// A2-SEARCH-01：缺章书（外部删掉某章的 txt）在第一趟把该章剔出去之后，索引与书目就稳定了；
+// 之后每趟深度校验都必须复用位图。旧实现把「文件不存在」一律当内容变化，textChanged 永远为真，
+// 每趟都把剩下的章整本重读重组一遍，永不收敛。
+test('A2-SEARCH-01：缺章书第二趟起深度校验复用位图，不再整本重读正文', async () => {
+  const base = await mkTmp();
+  const { userData, booksRoot } = await makeWorld(base);
+  const { bookPath, meta } = await makeBook(booksRoot, '缺章书', '缺章书', [
+    { name: '一', text: '青柠色的雨伞。' },
+    { name: '二', text: '灰蓝色的雨伞。' },
+    { name: '三', text: '米白色的雨伞。' }
+  ]);
+  const store = makeStore(userData);
+  await store.ensure({ booksRoot });
+  await fs.unlink(path.join(bookPath, meta.chapters[1].file));
+
+  const originalLoad = storage.loadChapterText;
+  const loads = [];
+  storage.loadChapterText = async (book, file) => {
+    loads.push(file);
+    return originalLoad(book, file);
+  };
+  try {
+    // 第一趟：文件没了 = 真变化，允许重建一次（读剩下 2 章）
+    await store.ensure({ booksRoot });
+    assert.ok(loads.length > 0, '缺失是第一趟的真变化，允许重建一次');
+    loads.length = 0;
+    // 第二趟、第三趟：缺章集合没再变 → 复用位图，正文一次都不读
+    await store.ensure({ booksRoot });
+    assert.equal(loads.length, 0, `缺章书第二趟起不许再整本重读正文：实际 ${loads.length} 次`);
+    await store.ensure({ booksRoot });
+    assert.equal(loads.length, 0, '持续深度校验也不许再重读（要收敛）');
+  } finally {
+    storage.loadChapterText = originalLoad;
+  }
+  // 只降速不漏报：剩下的章照常能搜到
+  assert.equal((await store.search({ booksRoot, query: '青柠色' })).results.length, 1);
+  assert.equal((await store.search({ booksRoot, query: '灰蓝色' })).results.length, 0, '缺章不参与搜索');
 });
 
 test('正文索引：整本书被删掉后从索引消失', async () => {
@@ -797,5 +883,90 @@ test('正文索引（T-12）：读书目瞬时失败保留旧 entry（无位图�
   assert.ok(healedIndex.books.find((book) => book.folder === '瞬时失败书').bloom, '位图重建回来');
   const hit = await store.search({ booksRoot, query: '青柠' });
   assert.equal(hit.results.length, 1, '恢复后新内容立刻可搜（不漏报）');
+});
+
+// SEARCH-03①（2026-11-25 审计·低）：T-12 降级分支无条件 run.changed = true。书目持续读失败
+// （网络盘 / 同步盘 EBUSY）时，这本书一直挂在脏集里 → lastEnsureAt 永远是 0 → 之后每一次搜索都
+// 重跑一整趟校验（整架 书目.json stat）并整份重写索引文件。降级只在「和旧 entry 真的不同」时
+// 才计 changed；连续失败的书按退避时间不再把复用窗口钉死（重试交给既有的全量校验节流）。
+// 降级后的书没有位图，搜索照样逐章核对 —— 只降速不漏报。
+test('SEARCH-03（降级）：书目持续读失败时，第二次搜索不再整架 stat + 整份写盘（仍不漏报）', async () => {
+  const base = await mkTmp();
+  // TESTC-06：双目录统一走 makeWorld
+  const { userData, booksRoot } = await makeWorld(base);
+  // 一本健康的书（每趟校验只需一次 书目.json stat 就能复用）+ 一本书目读不了的书
+  await makeBook(booksRoot, '健康书', '健康书', [{ name: '章一', text: '窗外的雨下了一夜。' }]);
+  const { bookPath: sickPath } = await makeBook(booksRoot, '病书', '病书', [
+    { name: '章一', text: '旧车站的雨伞是青柠色的。' }
+  ]);
+  const statCalls = [];
+  const store = makeStore(userData, {
+    // 非 0 的校验间隔 = 生产口径：搜索侧 60 秒复用窗口生效（0 时每次搜索本来就要自己校验一趟）
+    validateIntervalMs: 60000,
+    // 失败退避期压到 500ms：用例里等得起，能验证「退避到点后会重试」
+    buildRetryBackoffMs: 500,
+    stat: (target) => {
+      statCalls.push(String(target));
+      return fs.stat(target);
+    }
+  });
+  await store.ensure({ booksRoot }); // 首建：两本书都有位图
+  statCalls.length = 0;
+  const storage = require('../core/storage');
+  const originalReadMeta = storage.readBookMeta;
+  const realRename = fs.rename;
+  let indexWrites = 0;
+  storage.readBookMeta = async (target) => {
+    if (String(target) === String(sickPath)) {
+      throw Object.assign(new Error('EBUSY: resource busy'), { code: 'EBUSY' });
+    }
+    return originalReadMeta(target);
+  };
+  // 数「整份写盘」：索引落盘走 core/atomic 的 rename（同一个 fs/promises 模块对象）
+  fs.rename = async (from, to) => {
+    if (path.basename(String(to)) === search.INDEX_FILE_NAME) indexWrites += 1;
+    return realRename(from, to);
+  };
+  let first;
+  let second;
+  let retried;
+  let statsAfterFirst = 0;
+  let writesAfterFirst = 0;
+  let statsAfterSecond = 0;
+  let writesAfterSecond = 0;
+  try {
+    store.markDirty(sickPath); // 这本书刚保存过一章：正常情况下这一趟要重建位图
+    first = await store.search({ booksRoot, query: '青柠' });
+    statsAfterFirst = statCalls.length;
+    writesAfterFirst = indexWrites;
+    second = await store.search({ booksRoot, query: '青柠' });
+    statsAfterSecond = statCalls.length;
+    writesAfterSecond = indexWrites;
+    // 退避到点后必须重试（不能因为「退避」就永远不再重建这本书）：仍是同一次失败 → 不再写盘
+    await new Promise((resolve) => setTimeout(resolve, 550)); // > buildRetryBackoffMs
+    retried = await store.search({ booksRoot, query: '青柠' });
+  } finally {
+    fs.rename = realRename;
+    storage.readBookMeta = originalReadMeta;
+  }
+  assert.equal(writesAfterFirst, 1, '降级与旧 entry（有位图）真的不同 → 第一趟必须落盘一次');
+  assert.equal(
+    statsAfterSecond - statsAfterFirst,
+    0,
+    '第二次搜索不许再整架 stat：失败退避把复用窗口重新打开（旧实现每趟都重跑一次校验）'
+  );
+  assert.equal(writesAfterSecond - writesAfterFirst, 0, '第二次搜索不许整份重写索引文件（旧实现每趟都写）');
+  assert.equal(first.results.length, 1, '降级后的书没有位图 → 永远当候选逐章核对，第一趟就能搜到');
+  assert.equal(second.results.length, 1, '只降速不漏报：第二次搜索仍要能搜到');
+  assert.ok(
+    statCalls.length - statsAfterSecond > 0,
+    '退避到点后要重新尝试校验（不能因为避开失败就永远不重建）'
+  );
+  assert.equal(indexWrites - writesAfterSecond, 0, '重试仍失败 → 降级与旧 entry 相同，不再整份写盘');
+  assert.equal(retried.results.length, 1, '重试那一趟仍不漏报');
+  const onDisk = JSON.parse(await fs.readFile(path.join(userData, search.INDEX_FILE_NAME), 'utf8'));
+  const sickEntry = onDisk.books.find((book) => book.folder === '病书');
+  assert.ok(sickEntry, '盘面索引里这本书仍在（不许静默掉出索引）');
+  assert.equal(sickEntry.bloom, '', '降级成无位图候选要落盘（否则重启后旧位图会把新正文滤掉）');
 });
 

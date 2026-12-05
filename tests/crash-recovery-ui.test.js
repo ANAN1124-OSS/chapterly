@@ -33,7 +33,7 @@ function draftMeta(overrides = {}) {
 }
 
 function makeHost(options = {}) {
-  const calls = { save: [], recovery: 0, read: [], discard: [], open: [], load: [], toasts: [], modals: [] };
+  const calls = { save: [], recovery: 0, read: [], discard: [], keep: [], open: [], load: [], toasts: [], modals: [] };
   const answers = (options.answers || []).slice();
   const state = {
     view: options.view || 'editor',
@@ -76,6 +76,12 @@ function makeHost(options = {}) {
           data: { draft: { ...draftMeta(), text: options.recoveredText == null ? '上次崩溃前的正文' : options.recoveredText } }
         }
       );
+    },
+    // CRASH-03：作者点「先留着，下次再恢复」→ 主进程把这份草稿标成「保留」。
+    // 回包与真实 IPC 同形（{ ok:true, data }；软错误在 data 里）。
+    async keepCrashDraft(draftId) {
+      calls.keep.push(draftId);
+      return options.keepResult || { ok: true, data: { ok: true, kept: 1 } };
     },
     async discardCrashDraft(target) {
       calls.discard.push(target);
@@ -232,6 +238,37 @@ test('RPAN-B01：换了一章但正文恰好相同 → 必须写新草稿（身�
   assert.equal(calls.save[1].chapterId, 'ch_002');
 });
 
+// A3-CRASH-01：主进程拒绝覆盖作者选过「先留着」的草稿位（DRAFT_KEPT）——这一章的崩溃兜底暂时
+// 不生效。这是唯一一条「写不进草稿」但必须让作者知道的失败（周期写入会一直重试）；同一书 + 章
+// 只提示一次，不许每 30 秒弹一遍。回包用真实 IPC 形状：软错误包在 { ok:true, data } 里。
+test('A3-CRASH-01：保留草稿挡住草稿位时快照回 DRAFT_KEPT 并只提示一次', async () => {
+  const { host, calls } = makeHost({
+    enabled: true,
+    text: '关掉恢复提示后继续写的新正文',
+    saveResult: {
+      ok: true,
+      data: { ok: false, code: 'DRAFT_KEPT', message: '这一章有一份「先留着」的草稿', saved: false }
+    }
+  });
+  const ui = crashRecoveryUi.create(host);
+  const first = await ui.snapshotNow();
+  assert.deepEqual(first, { ok: false, code: 'DRAFT_KEPT' });
+  const warns = calls.toasts.filter((toast) => toast.kind === 'warn');
+  assert.equal(warns.length, 1, '保留草稿挡住草稿位必须提示作者（否则崩溃丢新正文也不知情）');
+  assert.match(warns[0].message, /先留着/);
+  assert.match(warns[0].message, /Ctrl\+S/, '要给出「先保存」这个能立刻做的动作');
+  host.editorEl.value = '又写了一句';
+  const second = await ui.snapshotNow();
+  assert.equal(second.code, 'DRAFT_KEPT');
+  assert.equal(calls.toasts.filter((toast) => toast.kind === 'warn').length, 1, '同一书 + 章只提示一次');
+  assert.equal(calls.save.length, 2, '被拒的写入不更新「内容没变」快照，下一次周期仍会重试');
+
+  // 普通写入失败照旧静默重试（不为 DRAFT_KEPT 之外的失败弹提示）。
+  const quiet = makeHost({ enabled: true, text: '正文', saveResult: { ok: true, data: { saved: false, code: 'ENOSPC' } } });
+  assert.deepEqual(await crashRecoveryUi.create(quiet.host).snapshotNow(), { ok: false, code: 'ENOSPC' });
+  assert.equal(quiet.calls.toasts.length, 0, '其它写失败不打扰作者');
+});
+
 test('U3 恢复提示：读全文 → 载章 → 正文只进编辑区 → 只标记已恢复（旧M4：不删草稿）', async () => {
   // 同书同章：不重开书，直接载章
   const same = makeHost({ enabled: true, dirty: false, drafts: [draftMeta()], answers: ['restore'] });
@@ -301,6 +338,33 @@ test('U4 丢弃 / 先留着：只删草稿或什么都不删，绝不碰编辑�
   assert.deepEqual(later.calls.discard, [], '先留着 = 不删');
   assert.equal(later.calls.modals.length, 1, '作者选择先留着后不再连着弹下一条');
   assert.deepEqual(later.calls.read, []);
+});
+
+// CRASH-03（中）：「先留着，下次再恢复」是作者明确要求这份草稿跨干净退出保留。
+// 本次运行（渲染进程崩溃重载后）写进草稿位的那份带的是本进程 ownerToken，主进程干净退出时
+// 默认清本进程草稿 —— 不写保留标记就等于「作者选了先留着，退出即丢」。标记写失败要如实提示：
+// 不许让作者以为已经留好了，下次启动却再也看不到。
+test('CRASH-03：先留着要写保留标记；标记失败要如实提示', async () => {
+  const kept = makeHost({ enabled: true, dirty: false, drafts: [draftMeta()], answers: ['later'] });
+  const ui = crashRecoveryUi.create(kept.host);
+  await ui.checkRecovery();
+  assert.deepEqual(kept.calls.keep, ['d1'], '先留着 = 给这份草稿写保留标记');
+  assert.deepEqual(kept.calls.discard, [], '先留着不许删草稿');
+  assert.deepEqual(kept.calls.read, [], '先留着不读正文');
+  assert.equal(kept.calls.toasts.filter((toast) => toast.kind === 'warn').length, 0, '标记成功不打扰作者');
+
+  const failed = makeHost({
+    enabled: true,
+    dirty: false,
+    drafts: [draftMeta()],
+    answers: ['later'],
+    keepResult: { ok: true, data: { ok: false, code: 'EPERM', message: '草稿被占用' } }
+  });
+  const uiFailed = crashRecoveryUi.create(failed.host);
+  await uiFailed.checkRecovery();
+  const warn = failed.calls.toasts.find((toast) => toast.kind === 'warn');
+  assert.ok(warn, '标记失败必须有一条 warn（不能静默按「已经留好了」退出）');
+  assert.match(warn.message, /保留/);
 });
 
 test('REDT-A-04：写入闸拒绝（开书在途 / 载章中）时保留草稿并提示稍后再试', async () => {
@@ -446,18 +510,27 @@ test('接线：renderer.js / index.html / 装配清单 / preload / main / E2E �
   assert.equal(entry[2], 'crashRecoveryUiModule');
 
   const preload = read('preload.js');
-  for (const channel of ['crash:draft', 'crash:recovery', 'crash:read-draft', 'crash:discard-draft']) {
+  for (const channel of ['crash:draft', 'crash:recovery', 'crash:read-draft', 'crash:discard-draft', 'crash:keep-draft']) {
     assert.ok(preload.includes(`invoke('${channel}'`), `preload 要暴露 ${channel}`);
   }
+  // CRASH-03：「先留着」要能把保留标记写到盘上（独立频道；一个频道对应一个 preload 方法）。
+  assert.match(
+    preload,
+    /keepCrashDraft: \(draftId\) => invoke\('crash:keep-draft', draftId\)/,
+    'preload 要暴露 keepCrashDraft → crash:keep-draft'
+  );
 
   const main = read('main.js');
-  for (const channel of ['crash:draft', 'crash:recovery', 'crash:read-draft', 'crash:discard-draft']) {
+  for (const channel of ['crash:draft', 'crash:recovery', 'crash:read-draft', 'crash:discard-draft', 'crash:keep-draft']) {
     assert.ok(main.includes(`handle('${channel}'`), `main.js 要注册 ${channel}`);
   }
   assert.match(main, /render-process-gone/, '崩溃处置入口还在');
   assert.match(main, /crashRecovery\.decideRenderCrash\(/, 'render-process-gone 要走纯决策');
   assert.match(main, /crashRecovery\.unresponsivePlan\(/, 'unresponsive 要给出口');
   assert.match(main, /reloadFailureDialog\(/, 'reload 失败要有对话框出口');
+  // A3U-03：reload 的异步失败（did-fail-load）也要接上同一个出口；判定走纯函数，主框架 / -3 由单测钉住
+  assert.match(main, /on\('did-fail-load'/, 'A3U-03：reload 的异步失败要接 did-fail-load');
+  assert.match(main, /crashRecovery\.shouldReportReloadFailure\(/, 'A3U-03：异步失败要走纯判定');
   assert.match(main, /endSession\(\)/, '退出要结束崩溃草稿会话');
 
   const groupFile = path.join(ROOT, 'scripts', 'e2e', 'groups', '83-crash-recovery.js');
@@ -612,11 +685,37 @@ test('S2 / T6 接线闸门：归属由主进程注入、crash:* 只对本窗口�
     /handle\('crash:discard-draft'[\s\S]{0,1600}?if \(target\.consumed === true\) \{\s*\n\s*crashConsumed\.set\(target\.draftId, windowId\);/,
     'consumed = 只标记「已交给某窗口的编辑区」，不删文件（旧M4）'
   );
+  // A3-CRASH-01：恢复（consumed）后要清掉保留标记，否则恢复后同章的周期草稿永远写不进
+  // （writeDraft 尊重 keep），作者继续写作就没有崩溃兜底了。
+  assert.match(
+    mainSrc,
+    /if \(target\.consumed === true\) \{\s*\n\s*crashConsumed\.set\(target\.draftId, windowId\);[\s\S]{0,500}?store\.releaseKeep\(target\.draftId\)/,
+    '恢复（consumed）后清掉保留标记，让同章周期草稿重新可写'
+  );
+  // A3-CRASH-02：render-process-gone 之后要标记「本次会话不干净」，否则从崩溃对话框关窗
+  // （destroy → app.quit → will-quit → endSession）会把崩溃现场草稿当干净退出删掉。
+  assert.match(
+    mainSrc,
+    /render-process-gone'[\s\S]{0,1200}?store\.markUnclean\(\)/,
+    '渲染进程崩溃后给草稿仓库打「本次会话不干净」标记'
+  );
+  // 关开关走 forceClear：默认关 = 不留数据，即使本次会话崩溃过也要清干净。
+  assert.match(
+    mainSrc,
+    /await store\.endSession\(\{ forceClear: true \}\)/,
+    '关掉崩溃草稿开关时 forceClear 清干净草稿与运行标记'
+  );
   // #5（待修清单）：按「书 + 章」删除的分支也要校验归属 —— 以前任何窗口都能删掉别的窗口写的草稿位。
   assert.match(
     mainSrc,
     /if \(typeof target\.bookPath === 'string' && typeof target\.chapterId === 'string'\)[\s\S]{0,600}?store\.ownerFor\(target\)[\s\S]{0,400}?DRAFT_FOREIGN_WINDOW/,
     '{bookPath, chapterId} 分支删除前校验归属，非 owner 回 DRAFT_FOREIGN_WINDOW'
+  );
+  // CRASH-03：「先留着」写保留标记同样只看本窗口的草稿（跨窗口不许把别人的未保存正文标成保留）。
+  assert.match(
+    mainSrc,
+    /handle\('crash:keep-draft'[\s\S]{0,900}?crashDraftVisibleTo\(owner, windowId\)/,
+    'keep-draft 写标记前校验归属'
   );
 
   // ③ 关窗：这扇窗口的「已恢复」标记一起清（草稿文件保留，别的窗口还能看到）。
@@ -627,3 +726,31 @@ test('S2 / T6 接线闸门：归属由主进程注入、crash:* 只对本窗口�
   );
 });
 
+// A4-MAIN-01（第四轮审计·中）：unclean 以前只钉在 render-process-gone 上，另外三条「编辑区被
+// 销毁」的出口都没置位 —— 假死强制重载、重载失败后关闭窗口、8 秒看门狗点强制退出。这些路径下
+// 未保存正文只剩草稿里那一份，will-quit → endSession 却按干净退出把它删掉（下次启动也不再提示）。
+// main.js 依赖 electron 不能 require，这里用机器清单钉住三处接线（行为面由 crash-draft.test.js 的
+// A3-CRASH-02 用例覆盖：markUnclean 后 endSession 清 0 份且 session.json 仍在）。
+test('A4-MAIN-01 接线闸门：reload / 看门狗强退 / 重载失败关闭前都置「本次会话不干净」', () => {
+  const mainSrc = read('main.js');
+  assert.match(
+    mainSrc,
+    /function markCrashDraftUnclean\(\) \{[\s\S]{0,300}?store\.markUnclean\(\)/,
+    '统一置位助手：走草稿仓库的 markUnclean（幂等）'
+  );
+  assert.match(
+    mainSrc,
+    /const reloadWindow = \(\) => \{[\s\S]{0,500}?markCrashDraftUnclean\(\)[\s\S]{0,700}?browserWin\.webContents\.reload\(\)/,
+    '重载销毁编辑区之前先置「不干净」'
+  );
+  assert.match(
+    mainSrc,
+    /if \(response === 1\) \{[\s\S]{0,600}?markCrashDraftUnclean\(\)[\s\S]{0,800}?closeGuard\.runForceCloseSteps/,
+    '看门狗「强制退出」销毁窗口前先置「不干净」'
+  );
+  assert.match(
+    mainSrc,
+    /const offerReloadFailureExit = \(message\) => \{[\s\S]{0,1200}?action === 'close'[\s\S]{0,200}?markCrashDraftUnclean\(\)[\s\S]{0,200}?browserWin\.destroy\(\)/,
+    '重载失败后「关闭窗口」销毁前先置「不干净」'
+  );
+});

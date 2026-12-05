@@ -107,7 +107,7 @@ test('全部 actions 固定到 40 位提交 SHA + 版本注释（审计 O1：不
     }
   }
   // pin 死后要有升级通道：Dependabot 每周提 github-actions 更新。
-  const dependabot = readDependabot();
+  const dependabot = readDependabot().replace(/\r\n/g, '\n');
   assert.match(dependabot, /^version: 2$/m, 'dependabot.yml 用 version 2');
   assert.match(dependabot, /package-ecosystem: github-actions/, '要覆盖 github-actions 生态');
   assert.match(dependabot, /schedule:\s*\n\s*interval: weekly/, '每周检查一次更新');
@@ -117,6 +117,15 @@ test('全部 actions 固定到 40 位提交 SHA + 版本注释（审计 O1：不
     /- package-ecosystem: npm\n {4}directory: \/\n {4}schedule:\n {6}interval: weekly\n {4}open-pull-requests-limit: 5/,
     'npm 依赖也要每周提更新，目录 / 频率 / PR 上限与 github-actions 一致'
   );
+  // CI 回归（2026-11-25 v2.2.0 首次 push 红）：CI-F3 把 Electron zip 挪到工作区 .electron-cache 后，
+  // 供应链闸门必须显式 --cache 指向同一个目录，否则它只找 %LOCALAPPDATA% / ~/.cache，永远拿不到 zip。
+  for (const [name, text] of [['e2e-pr.yml', readE2ePr()], ['e2e-weekly.yml', readE2e()]]) {
+    assert.match(
+      text,
+      /supply-chain-check\.js --cache "\$env:GITHUB_WORKSPACE\/\.electron-cache"/,
+      name + ' 的供应链校验必须 --cache 指向工作区 .electron-cache（与缓存 / 解压同目录）'
+    );
+  }
   // CI-F6：e2e-weekly 头部的版本注释必须与三条 pin 的实际版本一致（旧注释还写着 v4.4.0 / v5.0.0）。
   const weekly = readE2e().replace(/\r\n/g, '\n');
   assert.match(
@@ -155,6 +164,7 @@ test('步骤按序齐全：checkout → pnpm 12.11.2（run_install: false）→ 
     'node --check "$f"',
     'git ls-files',
     'npm test',
+    'node scripts/version-sync.js --check',
     'npx eslint .',
     'node scripts/a11y-gate.js --static',
   ];
@@ -165,6 +175,26 @@ test('步骤按序齐全：checkout → pnpm 12.11.2（run_install: false）→ 
     assert.ok(at > last, '步骤顺序不对：' + token + ' 出现在上一段之前');
     last = at;
   }
+});
+
+// A3-GATE-01（中）：计数锚的唯一合并门禁必须自己核对实测计数。npm test 经 run-tests.js 在
+// 子进程结束后才写计数文件，所以 version-sync --check 必须排在「单测」之后、独立成步、失败即红；
+// 不许挂 continue-on-error（那等于退回静默误绿）。CI runner 上没有 e2e 记录，脚本按设计跳过
+// 缺失记录（不能因为 CI 不跑 E2E 判红），核对的是本次刚跑出的 unit 计数。
+test('A3-GATE-01：verify.yml 在单测之后跑 version-sync --check（计数锚接进合并门禁）', () => {
+  const text = readVerify().replace(/\r\n/g, '\n');
+  assert.match(
+    text,
+    // A4-GATE-03：这一步还要带 --require-counts unit（记录缺失 / 过期即红，不许静默跳过）。
+    /\n {6}- name: [^\n]*\n {8}run: node scripts\/version-sync\.js --check --require-counts unit\n/,
+    'verify.yml 必须有独立一步 run: node scripts/version-sync.js --check --require-counts unit'
+  );
+  const commands = commandsOf(text);
+  const testAt = commands.indexOf('npm test');
+  const checkAt = commands.indexOf('node scripts/version-sync.js --check --require-counts unit');
+  assert.ok(testAt >= 0, 'verify.yml 缺 npm test 步骤');
+  assert.ok(checkAt > testAt, '计数核对必须排在 npm test 之后（计数文件在子进程结束后才写）');
+  assert.equal(/continue-on-error/.test(text), false, '计数核对失败必须让 CI 红，不许 continue-on-error');
 });
 
 test('REPO-01：三个工作流都缓存 pnpm store，E2E 两个再按版本缓存 Electron zip', () => {
@@ -226,6 +256,13 @@ test('全量 node --check 跑在 bash 里，且任一文件失败就让步骤失
   assert.match(text, /node --check "\$f"/, '要逐个文件跑 node --check "$f"');
   assert.match(text, /git ls-files '\*\.js'/, '要用 git ls-files 列出全量 js');
   assert.match(text, /\|\| exit 1|exit \$fail|set -e/, '任一文件失败必须让步骤非零退出');
+  // A2-GATE-01：进程替换里的 git ls-files 失败不会让 set -e 生效；扫描面必须有下限，
+  // 空列表 / 大幅缩水（改后缀、不在 git 仓库）要判红，不能 0 个文件也绿。
+  assert.match(
+    text,
+    /if \[ "\$count" -lt 500 \]; then/, // 548 的 90% 余量
+    '扫描面缩水必须判红（下限 500）'
+  );
 });
 
 test('verify.yml 仍不跑 E2E（E2E 挪到每周定时的 e2e-weekly.yml）', () => {
@@ -392,6 +429,10 @@ test('REPO-02：PR 级 E2E 的单 Node 版本取舍有声明，且与 weekly / v
   const pr = readE2ePr();
   assert.match(pr, /只跑 Node 24/, 'e2e-pr.yml 必须写明 PR 档只跑 Node 24 的取舍');
   assert.match(pr, /e2e-weekly\.yml 的 22\/24 矩阵兜底/, '写明 Node 22 的 E2E 由 weekly 矩阵兜底');
+  // A2-GATE-03（低）：注释只声明不管用 —— 真加了 matrix 后注释仍可保留、门禁仍绿，预算静默翻倍。
+  // 真配置必须单档：不许出现 strategy.matrix，且 setup-node 写死 24。
+  assert.equal(/matrix:/.test(pr), false, 'e2e-pr 不许加 Node 矩阵（PR 预算会翻倍，22 档由 weekly 兜底）');
+  assert.match(pr, /\n\s+node-version: 24\r?\n/, 'setup-node 必须写死单档 24');
   const readme = fs.readFileSync(path.join(__dirname, '..', 'README.md'), 'utf8');
   assert.match(readme, /E2E 档\*\*只跑 Node 24\*\*/, 'README 的 CI 一节要带同一句声明');
 });
@@ -426,4 +467,48 @@ test('GATE-04：README / 两个 workflow 的视觉断言计数与 MANIFEST 一�
   }
   // 清单本身就是 wiring-check 的 e2e-visual-assertions 事实源：数量变了上面必须一起改。
   assert.ok(readme.includes('visual-assertions.js'), 'README 要指向跳过面的唯一事实源');
+});
+
+// A3-GATE-05（2026-11-30 第三轮审计）：静态口径不能各写一份 —— verify.yml 的扫描面下限与
+// lint-gate.MIN_SCAN_FILES 必须同源（改一处不改进另一处就红）；e2e-pr 的单档 Node 24 要数
+// setup-node 步骤数（旧断言只看「存在 node-version: 24」，再加一个 22 档仍绿）；README 的
+// version-sync 说明要写清默认核对门禁实测记录 + 发版前的 release:verify。
+test('A3-GATE-05：CI 扫描面下限与 lint-gate 同源、e2e-pr 只有一个 setup-node、README 说明同步', () => {
+  const lintGate = require('../scripts/lint-gate.js');
+  const verify = readVerify().replace(/\r\n/g, '\n');
+  const floor = /if \[ "\$count" -lt (\d+) \]; then/.exec(verify);
+  assert.ok(floor, 'verify.yml 必须有扫描面下限');
+  assert.equal(
+    Number(floor[1]),
+    lintGate.MIN_SCAN_FILES,
+    `CI 下限 ${floor[1]} 必须与 lint-gate.MIN_SCAN_FILES（${lintGate.MIN_SCAN_FILES}）一致`
+  );
+  assert.equal(/MIN_SCAN_FILES=200/.test(verify), false, 'verify.yml 注释里的下限不能停留在 200（已漂移）');
+  assert.match(verify, /MIN_SCAN_FILES/, 'verify.yml 注释要指向 lint-gate 的 MIN_SCAN_FILES 同口径');
+
+  // e2e-pr：单档 = 恰好一个 setup-node，且 node-version 写死 24；多一个 22 档就绕过单档承诺。
+  const pr = readE2ePr();
+  const setupCount = (pr.match(/actions\/setup-node@/g) || []).length;
+  assert.equal(setupCount, 1, `e2e-pr 只能有一个 setup-node（实际 ${setupCount} 个）`);
+  assert.equal((pr.match(/node-version: 24/g) || []).length, 1, 'e2e-pr 只允许一处 node-version: 24');
+  assert.equal(/strategy:/.test(pr), false, 'e2e-pr 不许有 strategy（矩阵会把 PR 预算翻倍）');
+
+  const readme = readSource('README.md');
+  assert.match(readme, /门禁实测记录|计数文件/, 'README 要写明 --check 默认核对门禁实测计数');
+  assert.match(readme, /release:verify/, 'README 要写明发版前的 release:verify（git tag 与版本一致）');
+  assert.equal(
+    /只核对 README 与验收清单互相对得上/.test(readme),
+    false,
+    'README 不能再写「只核对两处文档」的旧口径'
+  );
+});
+
+// A4-GATE-03（第四轮审计·低）：CI 的 --check 必须带「本次必须核对过」的强校验开关。
+test('A4-GATE-03：verify.yml 的计数核对带 --require-counts', () => {
+  const verify = readVerify();
+  assert.match(
+    commandsOf(verify),
+    /version-sync\.js --check --require-counts unit/,
+    'CI 计数核对要要求本次真的核对过单测记录'
+  );
 });

@@ -27,7 +27,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { atomicWriteFile } = require('./atomic');
-const { nowIso, mapLimit, normalizeForMatch } = require('./common');
+const { nowIso, mapLimit, normalizeForMatch, snapGrapheme } = require('./common');
 // 路径归一只有一份实现（core/path-utils.js）：和 open-books 判「同一本书」用同一个口径
 const { normalizePath } = require('./path-utils');
 const storage = require('./storage');
@@ -117,6 +117,12 @@ const SEARCH_DEEP_INTERVAL_MS = 60000;
 // 搜索侧改成「索引就绪 + 同一个书架根 + 版本一致」时直接复用内存索引，60 s 内不再校验；
 // 更快的失效靠根目录签名（书架目录一次 stat，见下）发现新书 / 删书。
 const SEARCH_ENSURE_INTERVAL_MS = 60000;
+// SEARCH-03①（2026-11-25 审计·低）：书目持续读失败（网络盘 / 同步盘 EBUSY）时，这本书的脏标记
+// 会一直留着。以前「脏集非空」就等于「复用窗口必须关着」，于是每一次搜索都重跑一整趟校验
+//（整架 书目.json stat）并整份重写索引；而重建本来就失败，纯属白付。现在连续失败的书按这个
+// 退避期退出「必须立刻重建」的判定：它已经降级成无位图候选（搜索逐章核对，只降速不漏报），
+// 重试交给既有的全量校验节流（10 s / 60 s），不再由每一次搜索轮询触发。force 不受退避限制。
+const BUILD_RETRY_BACKOFF_MS = 30000;
 // T-06（三次审查）：搜索侧隐式 ensure 的独立短超时。空闲 60 秒后首搜会内联 await 一整趟校验
 // （deep：逐章 stat + 到期书整本指纹复核），大书架 / 网络盘上数秒无结果也无进度说明。
 // 到点先回「正在建索引」快照（与 P1 首建期在飞分支同一形状），校验继续在后台跑；
@@ -350,8 +356,8 @@ function snippetAround(text, index, length, radius = SNIPPET_RADIUS) {
   const source = String(text == null ? '' : text);
   const at = Math.max(0, Math.min(Math.floor(Number(index) || 0), source.length));
   const len = Math.max(1, Math.min(Math.floor(Number(length) || 1), source.length - at));
-  const beforeStart = Math.max(0, at - radius);
-  const afterEnd = Math.min(source.length, at + len + radius);
+  const beforeStart = snapGrapheme(source, Math.max(0, at - radius), 'start');
+  const afterEnd = snapGrapheme(source, Math.min(source.length, at + len + radius), 'end');
   const clean = (value) =>
     String(value)
       .replace(/[\r\n\t]+/g, ' ')
@@ -687,7 +693,10 @@ async function buildBookEntry(bookPath, folder, old, options, onProgress) {
     const chapter = rawChapters[i];
     const stat = stats[i];
     if (!stat) {
-      textChanged = true; // 上一版里有的章现在没了：要剔除，也算内容变化
+      // A2-SEARCH-01：只有「上一版索引里本来有、这一版没了」才算内容变化。缺章书里被外部删掉的
+      // 章在上一版就已经不在索引里了，再把它记成变化会让 textChanged 永远为真 —— 每趟深度校验
+      // 都把剩下的章整本重读、重建位图，永不收敛。本章照旧从索引里剔除（缺章不参与搜索）。
+      if (oldChapters.has(chapter.file)) textChanged = true;
       continue;
     }
     const previous = oldChapters.get(chapter.file);
@@ -794,9 +803,14 @@ async function buildBookEntry(bookPath, folder, old, options, onProgress) {
     }
   }
   if (missingText) {
-    // 有章节读不了：不给位图，搜索时这本书永远进候选、逐章核对（字数也不补，与旧实现一致）
+    // 有章节读不了：不给位图，搜索时这本书永远进候选、逐章核对（字数也不补，与旧实现一致）。
+    // A3-SEARCH-01（第三轮审计·低）：这条「放弃位图」的结论必须粘住 —— 以前 bloomOmitted 保持
+    // false，而下一趟深度校验的复用门槛只认 bloom / bloomOmitted / bloomDropped 三种，于是每次都
+    // 整本重读到同一坏章，永不收敛（坏章越靠后每次重读越多）。复用语义与 P3「双字太多主动放弃」
+    // 完全一致：都只是「这本书当候选、逐章核对」，只降速不漏报。坏章恢复后由信封变化 / 低频复核
+    // 触发一次重建，不会被永久锁死。
     return {
-      entry: { ...base, bloom: '', bloomBits: 0, bloomCrc: 0, itemCount: 0, bloomOmitted: false },
+      entry: { ...base, bloom: '', bloomBits: 0, bloomCrc: 0, itemCount: 0, bloomOmitted: true },
       rebuilt: true
     };
   }
@@ -854,6 +868,10 @@ function createSearchStore(options = {}) {
   const hashOf = typeof options.contentHashOf === 'function' ? options.contentHashOf : chapterContentHashOf;
   // 搜索侧窗口：validateIntervalMs=0（单测里「每次都要看到外部改动」的口径）时退回旧行为。
   const searchEnsureIntervalMs = validateIntervalMs === 0 ? 0 : SEARCH_ENSURE_INTERVAL_MS;
+  // SEARCH-03①：建位图失败后的退避期（见 BUILD_RETRY_BACKOFF_MS）。单测注入 0 可立刻重试。
+  const buildRetryBackoffMs = Number.isFinite(options.buildRetryBackoffMs)
+    ? Math.max(0, Number(options.buildRetryBackoffMs))
+    : BUILD_RETRY_BACKOFF_MS;
   // T-06：搜索侧隐式 ensure 的短超时（见 SEARCH_ENSURE_TIMEOUT_MS）；0 = 不设超时（老行为）。
   const searchEnsureTimeoutMs =
     options.searchEnsureTimeoutMs === undefined || options.searchEnsureTimeoutMs === null
@@ -879,10 +897,33 @@ function createSearchStore(options = {}) {
   // P4（一轮·低）：搜索的「最近一次胜出」票号。渲染层已有 320ms 防抖 + 查询令牌丢弃旧回执，
   // 但主进程这一侧旧查询的全文扫描仍会把 CPU / 磁盘跑完；同根下每次 search 领一张新票，
   // 在 await / 逐书扫描的边界核票，票过期就提前收工，把资源留给最新查询。
-  let searchTicket = 0;
+  // A4-SEARCH-01（第四轮·中）：票号按**窗口**分开记。以前是一枚全进程共享的票：B 窗口一发起搜索，
+  // A 窗口在途的查询就被判 superseded 回空 results，A 的界面据此显示「正文里没有找到」——
+  // 假阴性且不会自愈。ownerId 由主进程用发送方窗口 id 注入；没传的老调用方共用 ''，与旧行为一致。
+  const searchTickets = new Map();
+  const MAX_SEARCH_OWNERS = 64;
+  const ownerKeyOf = (value) => (value == null ? '' : String(value));
+  function nextSearchTicket(ownerId) {
+    const key = ownerKeyOf(ownerId);
+    const next = (searchTickets.get(key) || 0) + 1;
+    searchTickets.set(key, next);
+    // 窗口 id 数量就是进程里的窗口数（很少），这里仍留一个上限：极端多窗口 / 反复开关窗
+    // 不让这张表只增不减。
+    while (searchTickets.size > MAX_SEARCH_OWNERS) {
+      const oldest = searchTickets.keys().next().value;
+      if (oldest === key) break;
+      searchTickets.delete(oldest);
+    }
+    return next;
+  }
+  function isSearchTicketCurrent(ownerId, ticket) {
+    return ticket === (searchTickets.get(ownerKeyOf(ownerId)) || 0);
+  }
   // P1（审计修复 #9）：当前在途 / 排队校验对应的书架根（归一化后）。搜索靠它判断
   // 「同一个根已经有校验在飞」，避免首建期再排到它后面等一遍完整校验。
   let ensureRoot = '';
+  // SEARCH-03②：在途 / 排队那一趟的「根 + deep」标识。同键请求直接复用这一趟（见 ensure）。
+  let ensureKey = '';
   let lastFullValidateAt = 0;
   let lastProgress = null;
   let lastRun = null;
@@ -897,6 +938,14 @@ function createSearchStore(options = {}) {
   let rootSignature = '';
   let lastSignatureCheckAt = 0;
   const dirtyBooks = new Set();
+  // SEARCH-01：每本书的脏版本（归一化书路径 → 自增序号）。doEnsure 在 buildBookEntry 之前取一次版本，
+  // 成功后才按「版本没变」清脏 —— 旧实现在循环尾部无条件 delete，把「这本书正在建位图的途中，另一窗口
+  // 保存又标脏」的标记吞掉；这一趟再按空脏集重开 60 s 复用窗口，下一次搜索就拿保存前的位图把新正文
+  // 当「不匹配」滤掉（违反「位图只会误报、不会漏报」）。版本号只增不减，删书时随脏集合一起清。
+  const dirtyVersions = new Map();
+  // SEARCH-03①：每本书「上一次建位图失败」的时刻（归一化书路径 → nowMs）。只服务失败退避
+  //（见 BUILD_RETRY_BACKOFF_MS 与 hasPendingDirty），不落盘；换根 / 删书时清掉，不随会话泄漏。
+  const buildFailAt = new Map();
   // WP10（审计 P-N1）：进程内的「这本书上次整本复核内容指纹」时刻（归一化书路径 → nowMs）。
   // 只做节流、**不落盘**：写进索引会让每次复核都整份重写 22 MB（写放大），而下次启动对每本书
   // 再复核一次本来就和改前行为一致。删书 / 换根时清掉对应 key（不随会话泄漏）。
@@ -1106,6 +1155,23 @@ function createSearchStore(options = {}) {
     const root = normalizePath(booksRoot);
     const rootChanged = index.root !== root;
 
+    // SEARCH-02：进度上报函数提前到这里 —— 每一条出口（含「书架根读不了」的提前返回）都要能发 done。
+    // 渲染层（renderer/notify-events-ui.js）只把 done 当作「这一趟校验结束了」的信号：搜索侧 T-06
+    // 超时 / P1 首建短路先回 building 快照后，靠 done 把 building 放下并按原查询自动重搜。
+    let progressAt = 0;
+    const report = (info, forceReport) => {
+      const now = Date.now();
+      if (!onProgress) return;
+      if (!forceReport && now - progressAt < PROGRESS_INTERVAL_MS) return;
+      progressAt = now;
+      lastProgress = { ...info, at: now };
+      try {
+        onProgress(lastProgress);
+      } catch {
+        /* 进度回调不能影响建索引 */
+      }
+    };
+
     let folders;
     try {
       folders = await listBookFolders(booksRoot);
@@ -1116,6 +1182,18 @@ function createSearchStore(options = {}) {
       rootProblem = (err && err.code) || 'ROOT_UNREADABLE';
       const result = status();
       result.error = rootProblem;
+      // SEARCH-02：读不了根也是「这一趟结束了」，必须发 done —— 否则超时快照之后界面永远停在 building。
+      report(
+        {
+          phase: 'done',
+          done: 0,
+          total: 0,
+          books: result.books,
+          chapters: result.chapters,
+          error: rootProblem
+        },
+        true
+      );
       return result;
     }
     if (rootChanged) {
@@ -1125,6 +1203,8 @@ function createSearchStore(options = {}) {
       lastFullValidateAt = 0;
       // WP10（P-N1）：新书架根的每本书都要从「建索引」口径复核一次（旧根的节流账作废）。
       hashCheckedAt.clear();
+      // SEARCH-03①：旧根的失败退避账同样作废（换根后这本书要重新试一次）。
+      buildFailAt.clear();
     }
     rootProblem = '';
 
@@ -1145,25 +1225,15 @@ function createSearchStore(options = {}) {
       books: folders.length,
       chapters: 0
     };
-    let progressAt = 0;
-    const report = (info, forceReport) => {
-      const now = Date.now();
-      if (!onProgress) return;
-      if (!forceReport && now - progressAt < PROGRESS_INTERVAL_MS) return;
-      progressAt = now;
-      lastProgress = { ...info, at: now };
-      try {
-        onProgress(lastProgress);
-      } catch {
-        /* 进度回调不能影响建索引 */
-      }
-    };
 
     let doneBooks = 0;
     for (const { folder, bookPath } of folders) {
       const key = normalizePath(bookPath);
       const old = previous.get(key) || null;
       const dirty = dirtyBooks.has(key);
+      // SEARCH-01：构建开始前取一次脏版本。构建期间再被标脏（同书另一窗口保存）时版本会变，
+      // 尾部就不能清标记 —— 这一趟读到的正文可能是保存前的。
+      const dirtyMark = dirtyVersions.get(key) || 0;
       let reuse = false;
       if (old && !force && !dirty) {
         // 先看 书目.json 的 mtime（每本一次 stat，很便宜；改名 / 排序都靠它发现）。
@@ -1223,17 +1293,25 @@ function createSearchStore(options = {}) {
         //   · 旧 entry 留在索引里，但清掉位图 —— 没有位图的书搜索永远当候选、逐章核对，
         //     只降速不漏报（本模块的核心不变量）；
         //   · 脏标记保留 → 下一次 ensure 仍会重建这本书；
-        //   · 计 run.changed → 这次降级要落盘，内存与盘面不分叉。
+        //   · 只有降级后的 entry 与旧 entry 真的不同才计 run.changed（SEARCH-03①：旧实现无条件
+        //     changed，书目持续读失败时每次搜索都整份重写索引文件）。
         if (old) {
           // 与「章节读不了」同一口径（buildBookEntry 的 missingText 分支）：空位图、bloomOmitted 保持
           // false（不是「主动放弃」的粘性结论），下一次能读书目时自然会重建位图。
-          nextBooks.push({ ...old, bloom: '', bloomBits: 0, bloomCrc: 0, bloomOmitted: false, bloomDropped: false });
+          const degraded = { ...old, bloom: '', bloomBits: 0, bloomCrc: 0, bloomOmitted: false, bloomDropped: false };
+          if (!sameBook(old, degraded)) run.changed = true;
+          nextBooks.push(degraded);
+          previous.delete(key);
         }
-        run.changed = true;
+        buildFailAt.set(key, nowMs()); // SEARCH-03①：进入失败退避（不阻塞复用窗口）
         continue;
       }
       previous.delete(key);
-      dirtyBooks.delete(key);
+      buildFailAt.delete(key); // SEARCH-03①：这本书恢复了，清掉失败退避账
+      // SEARCH-01：只有「这一趟开始建之前就脏」或「建的过程中没再被标脏」才清。版本变了说明作者在
+      // 构建期间保存过，这一趟的位图/字数可能来自保存前 —— 脏标记留到下一趟 ensure 重建（尾部
+      // lastEnsureAt 也会因为脏集非空保持 0，搜索不会落在复用窗口里）。
+      if ((dirtyVersions.get(key) || 0) === dirtyMark) dirtyBooks.delete(key);
       // 只有真的整本复核过才记账；单章信封变化时只更新那一章，不算整本复核（下次到期仍复核）。
       if (recheckHashes) hashCheckedAt.set(key, nowMs());
       const entry = built.entry;
@@ -1253,9 +1331,17 @@ function createSearchStore(options = {}) {
     for (const key of Array.from(dirtyBooks)) {
       if (!folderKeys.has(key)) dirtyBooks.delete(key);
     }
+    // SEARCH-01：书已经不在了的脏版本号也一起清，别让 Map 随会话无限长（版本号从 0 重新起算不影响判据）。
+    for (const key of Array.from(dirtyVersions)) {
+      if (!folderKeys.has(key)) dirtyVersions.delete(key);
+    }
     // WP10（P-N1）：删掉 / 移走的书不再占节流账（换根时 rootChanged 已清索引，这里兜底）。
     for (const key of Array.from(hashCheckedAt)) {
       if (!folderKeys.has(key)) hashCheckedAt.delete(key);
+    }
+    // SEARCH-03①：书已经不在了的失败退避账也一起清。
+    for (const key of Array.from(buildFailAt)) {
+      if (!folderKeys.has(key)) buildFailAt.delete(key);
     }
     index = {
       version: INDEX_VERSION,
@@ -1270,43 +1356,54 @@ function createSearchStore(options = {}) {
     // 脏集非空就不能重开复用窗口 —— 否则搜索在 60 s 内直接复用旧索引、用旧位图把刚保存的内容
     // 当「不匹配」滤掉（违反「位图只会误报、不会漏报」的不变量）。保持 lastEnsureAt=0，
     // 下一次 search 立刻再校验一趟，把这批脏书消费掉。
-    lastEnsureAt = dirtyBooks.size === 0 ? nowMs() : 0;
+    // SEARCH-03①：例外是「刚建位图失败、还在退避期」的脏书（hasPendingDirty）—— 它已经降级成
+    // 无位图候选，搜索逐章核对、不会漏报；再让它把窗口钉死就等于每次搜索都白跑一趟注定失败的
+    // 校验 + 整份写盘。退避到点后它照旧算待重建，下一次校验会重试。
+    lastEnsureAt = hasPendingDirty() ? 0 : nowMs();
     rootSignature = signature;
     lastSignatureCheckAt = lastEnsureAt;
     if (run.changed || rootChanged) await saveThrough(); // 审计修复 #46（E21）：排进 flush 的串行链
     lastRun = run;
     const result = status();
-    if (run.changed || rootChanged) {
-      report(
-        {
-          phase: 'done',
-          done: folders.length,
-          total: folders.length,
-          books: run.books,
-          chapters: run.chapters,
-          rebuilt: run.rebuiltBooks,
-          bytes: indexBytes
-        },
-        true
-      );
-    }
+    // SEARCH-02：不管这一趟有没有变化，结束都发 done。搜索侧 T-06 超时 / P1 首建短路先回 building
+    // 快照，渲染层只认 done 这一个结束信号：以前只在 changed 时发，无变化的后台校验永远收不到，
+    // 界面卡在「正在建索引」也不会按原查询自动重搜。
+    report(
+      {
+        phase: 'done',
+        done: folders.length,
+        total: folders.length,
+        books: run.books,
+        chapters: run.chapters,
+        rebuilt: run.rebuiltBooks,
+        bytes: indexBytes
+      },
+      true
+    );
     return result;
   }
 
   // 同一时间只跑一次校验 / 建索引；后来的调用排在后面（force 仍会执行）。
+  // SEARCH-03②：同根同 deep 的请求合并到正在飞 / 排队的那一趟 —— 以前串行链只排队不合并，一趟
+  // 慢校验（大书架 / 网络盘）期间每打一次搜索都往队尾追加一整趟完整校验（5 次搜索 = 5 趟全架
+  // stat + 5 份索引写）。合并只改「重复的那几趟」：deep 不同（搜索轻量校验 vs 回书架深度校验）
+  // 仍各排一趟；force 例外 —— 它要求这一趟真的重新校验，既不合并别人、也不被别人合并。
   function ensure(opts = {}) {
-    ensureRoot = normalizePath(String(opts.booksRoot == null ? '' : opts.booksRoot));
+    const root = normalizePath(String(opts.booksRoot == null ? '' : opts.booksRoot));
+    ensureRoot = root;
+    const force = Boolean(opts.force);
+    const key = `${root}\u0000${opts.deep === false ? 'shallow' : 'deep'}`;
+    if (!force && ensurePromise && ensureKey === key) return ensurePromise;
     const previous = ensurePromise || Promise.resolve();
     const run = previous.catch(() => {}).then(() => doEnsure(opts));
     ensurePromise = run;
-    run.then(
-      () => {
-        if (ensurePromise === run) ensurePromise = null;
-      },
-      () => {
-        if (ensurePromise === run) ensurePromise = null;
-      }
-    );
+    ensureKey = force ? '' : key;
+    const settle = () => {
+      if (ensurePromise !== run) return;
+      ensurePromise = null;
+      if (!force) ensureKey = '';
+    };
+    run.then(settle, settle);
     return run;
   }
 
@@ -1330,8 +1427,9 @@ function createSearchStore(options = {}) {
 
   async function search(opts = {}) {
     const booksRoot = String(opts.booksRoot == null ? '' : opts.booksRoot);
-    // P4：领票（见 searchTicket 声明处的口径）。
-    const ticket = (searchTicket += 1);
+    // P4 / A4-SEARCH-01：领本窗口的票（见 searchTickets 声明处的口径）。
+    const ownerId = ownerKeyOf(opts.ownerId);
+    const ticket = nextSearchTicket(ownerId);
     const normalized = normalizeQuery(opts.query);
     const requestedLimit = Number(opts.limit);
     const limit = Math.max(
@@ -1349,8 +1447,15 @@ function createSearchStore(options = {}) {
     );
     const qBigrams = queryBigrams(normalized);
 
+    // A4-SEARCH-02（第四轮审计·低）：「展开本章全部」也是一次 search()（带 opts.focus）。任何提前
+    // 返回（词太短 / 建索引中 / 超时 / 书被替换 / 换根 / 被本窗口新查询顶掉）都必须带 focus 形状 +
+    // 一句可执行的 focusError —— 旧实现只回普通空结果，渲染层按「主进程没有返回本章结果」报错，
+    // 把「索引还没建好」说成主进程违约。
+    const wantsFocus = opts.focus !== undefined && opts.focus !== null;
+    const focusProblem = (message) => (wantsFocus ? { focusError: message } : {});
     const makeBase = (indexInfo) => ({
       query: normalized,
+      ...(wantsFocus ? { focus: true } : {}),
       results: [],
       limit,
       candidateBooks: 0,
@@ -1369,7 +1474,8 @@ function createSearchStore(options = {}) {
       const state = await statusResult();
       return {
         ...makeBase({ books: state.books, chapters: state.chapters, building: state.building }),
-        tooShort: true
+        tooShort: true,
+        ...focusProblem('查找词太短：换一个更长的词再展开这一章')
       };
     }
 
@@ -1398,7 +1504,12 @@ function createSearchStore(options = {}) {
         problem: state.problem || '',
         bytes: state.bytes
       };
-      return { ...makeBase(buildingInfo), truncated: true, elapsedMs: 0 };
+      return {
+        ...makeBase(buildingInfo),
+        truncated: true,
+        elapsedMs: 0,
+        ...focusProblem('索引正在建立，建好后会自动重搜；稍等片刻再点展开')
+      };
     }
     const reuseIndex =
       loaded &&
@@ -1406,7 +1517,9 @@ function createSearchStore(options = {}) {
       index.version === INDEX_VERSION &&
       lastEnsureAt > 0 &&
       // 五-M27（CI-1）：脏集非空 = 有书保存过但还没重建位图，复用旧索引会漏报，必须先校验。
-      dirtyBooks.size === 0 &&
+      // SEARCH-03①：还在「建位图失败」退避期里的脏书不算 —— 它已经降级成无位图候选（搜索逐章
+      // 核对、不漏报），不能因为书目持续读失败就让每一次搜索都重跑一整趟校验。
+      hasPendingDirty() === false &&
       now - lastEnsureAt < searchEnsureIntervalMs &&
       !forceEnsure;
     let signatureChanged = false;
@@ -1466,15 +1579,28 @@ function createSearchStore(options = {}) {
         ...makeBase({ ...indexInfo, books: 0, chapters: 0, problem: state.error }),
         error: state.error,
         truncated: true,
-        elapsedMs: 0
+        elapsedMs: 0,
+        ...focusProblem(`书架目录读不出来（${state.error}），修好后再展开这一章`)
       };
     }
     if (normalizePath(booksRoot) !== index.root) {
-      return { ...makeBase(indexInfo), truncated: true, index: { ...indexInfo, books: 0, chapters: 0 } };
+      return {
+        ...makeBase(indexInfo),
+        truncated: true,
+        index: { ...indexInfo, books: 0, chapters: 0 },
+        ...focusProblem('书架目录已经换了，请重新查找后再展开这一章')
+      };
     }
-    // P4：等 ensure / 签名探测期间又来了更新的搜索 → 这一趟直接收工（旧回执渲染层本来就按令牌丢弃）。
-    if (ticket !== searchTicket) {
-      return { ...makeBase(indexInfo), superseded: true, truncated: true, elapsedMs: 0 };
+    // P4：等 ensure / 签名探测期间**本窗口**又来了更新的搜索 → 这一趟直接收工（旧回执渲染层按令牌丢弃）。
+    // A4-SEARCH-01：别的窗口的新搜索不再让这一趟作废。
+    if (!isSearchTicketCurrent(ownerId, ticket)) {
+      return {
+        ...makeBase(indexInfo),
+        superseded: true,
+        truncated: true,
+        elapsedMs: 0,
+        ...focusProblem('这次查询已被更新的查询替代，请重试')
+      };
     }
 
     const startedAt = Date.now();
@@ -1636,7 +1762,7 @@ function createSearchStore(options = {}) {
 
     for (const book of scanTarget) {
       if (results.length >= limit) break;
-      if (ticket !== searchTicket) {
+      if (!isSearchTicketCurrent(ownerId, ticket)) {
         supersededSearch = true;
         break;
       }
@@ -1670,7 +1796,7 @@ function createSearchStore(options = {}) {
           }
         });
         // P4：这批读盘完成时票已过期 → 不再扫描 / 拼结果（读盘本身无法中途取消，能省的是后半程）。
-        if (ticket !== searchTicket) {
+        if (!isSearchTicketCurrent(ownerId, ticket)) {
           supersededSearch = true;
           stopBook = true;
           break;
@@ -1777,6 +1903,8 @@ function createSearchStore(options = {}) {
     const key = normalizePath(bookPath);
     if (key) {
       dirtyBooks.add(key);
+      // SEARCH-01：脏版本自增 —— 在途的 ensure 靠它判断「构建期间这本书又被保存过」，不清脏标记。
+      dirtyVersions.set(key, (dirtyVersions.get(key) || 0) + 1);
       // P-01：刚保存过书就把搜索窗口关掉，下一次 search 立刻校验这本（不必等 60 s）。
       lastEnsureAt = 0;
     }
@@ -1785,6 +1913,21 @@ function createSearchStore(options = {}) {
 
   function dirtyList() {
     return Array.from(dirtyBooks);
+  }
+
+  // SEARCH-03①：现在还有「必须立刻重建」的脏书吗？
+  // 脏书 + 位图待重建会关掉 60 s 复用窗口（五-M27 / SEARCH-01：不能拿保存前的位图漏搜）。
+  // 但连续失败的脏书是另一回事：它已经降级成无位图候选（搜索永远当候选、逐章核对，只降速不
+  // 漏报），退避期内再让它把窗口钉死，只会让每一次搜索都白跑一整趟校验 + 整份写盘。所以
+  // 「失败在退避期内」的脏书不阻塞复用窗口；退避到点后照旧要求重建（下一次保证会重试）。
+  function hasPendingDirty() {
+    if (dirtyBooks.size === 0) return false;
+    const now = nowMs();
+    for (const key of dirtyBooks) {
+      const failedAt = buildFailAt.get(key) || 0;
+      if (!failedAt || now - failedAt >= buildRetryBackoffMs) return true;
+    }
+    return false;
   }
 
   return {

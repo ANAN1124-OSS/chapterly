@@ -454,6 +454,20 @@
       try {
         // S1（一轮·中）：带上「面板打开」换来的本窗口一次性凭证；没有它主进程会拒绝读剪贴板。
         const data = await call(api.captureClipboard, panel.gesture);
+        // A4-TEXT-02：主进程按统一采集上限拒了这次读取 —— 回包只有元数据、没有正文。这里复用
+        // 快捷键那条「太长」文案，别把空正文说成「剪贴板里没有文字」。
+        if (data && data.tooLarge === true) {
+          const tooLargeText =
+            data.reason === 'raw'
+              ? `原文 ${formatCount(Number(data.rawLength) || 0)} 个字符`
+              : `${formatCount(Number(data.chars) || 0)} 字`;
+          toast(
+            `剪贴板这一段太长（${tooLargeText}，单条上限 30 万字正文 / 300 万字符原文），没有读进面板；` +
+              '请先拆成多段，或用「导入小说…」按章节导入',
+            'warn'
+          );
+          return { ok: true, view: 'list', count: 0, pending: false, queued: false, tooLarge: true };
+        }
         text = (data && data.text) || '';
       } catch (err) {
         toast(`读取剪贴板失败：${err.message}`, 'error');
@@ -802,7 +816,10 @@
         const chapterName = data.chapter && data.chapter.name ? data.chapter.name : '';
         const displayTitle = chaptersLib.formatTitle(state.meta, data.index, chapterName);
         const detail = data.titleOnly ? '仅章名' : `${formatCount(written)} 字`;
-        toast(`已从剪贴板新建：${displayTitle}（${detail}）`);
+        // A2-STATS-02（低）：统计写盘失败时这次正文字数没进今日统计（主进程止血后带回原因）——
+        // 与保存摘要同一句弱提示，不弹模态、不改变建章结果。
+        const statsNote = data.statsError ? ' · 本次字数未计入统计' : '';
+        toast(`已从剪贴板新建：${displayTitle}（${detail}）${statsNote}`);
         return {
           ok: true,
           index: data.index,

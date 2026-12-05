@@ -66,6 +66,14 @@ jobs:
             count=$((count + 1))
           done < <(git ls-files '*.js')
           echo "node --check 通过：$count 个文件"
+          # A2-GATE-01（低）：扫描面无下限时，git 不在 PATH / 不在 git 仓库 / 全改后缀都会让
+          # count=0 却退出 0（语法层零覆盖仍绿）。548 的 90% 余量作为下限，与 lint-gate 的
+          # MIN_SCAN_FILES 同口径（两处数字必须一起改；tests/ci-workflow.test.js 交叉核对）：
+          # 扫描面缩水必须判红，而不是安静地「通过」。
+          if [ "$count" -lt 500 ]; then
+            echo "::error::语法检查扫描面异常：只找到 $count 个 js（下限 500）。请检查 git / 工作区是否完整。"
+            exit 1
+          fi
 
       - name: 固定时区（ZIP 的 DOS 时间戳按本地时区编码；两处逐字节黄金值要与开发机 +08 同口径）
         run: tzutil /s "China Standard Time"
@@ -74,6 +82,15 @@ jobs:
         run: npm test
         env:
           TZ: Asia/Shanghai
+
+      # A3-GATE-01（2026-11-30 第三轮审计，中）：计数锚以前只写不读 —— npm test 经 run-tests.js
+      # 把实测单测数落进临时计数文件（scripts/gate-counts.js），但合并门禁上没有消费端，README /
+      # 验收清单的头条数字可以在 verify 全绿的前提下静默失真。这一步必须排在「单测」之后：计数
+      # 文件是子进程结束后才写的，排在前面只会读不到记录。矩阵两档各跑各的临时目录，互不影响。
+      # A4-GATE-03：--require-counts unit 要求「本次必须核对过单测记录」——记录缺失 / 过期直接
+      # 判红，不再静默跳过；E2E 记录在 CI 上不存在，按 unit 粒度只核对本次刚跑出的单测计数。
+      - name: 计数锚核对（README / 验收清单的实测条数与本次单测一致）
+        run: node scripts/version-sync.js --check --require-counts unit
 
       - name: eslint（no-undef / no-unused-vars 均为 error）
         run: npx eslint .

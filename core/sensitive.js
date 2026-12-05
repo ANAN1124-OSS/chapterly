@@ -18,7 +18,7 @@ const findLib = require('./find');
 const wordlist = require('./wordlist');
 const wordscan = require('./wordscan');
 const chaptersLib = require('./chapters');
-const { clampInt, normalizeText, lineStartsOf, positionOf } = require('./common');
+const { clampInt, normalizeText, lineStartsOf, positionOf, truncateSafe } = require('./common');
 
 // 词表文件上限：再大就不像「每行一个词」的词表了，读进来只会拖慢整本检查
 // （唯一实现在 core/wordlist.js，校对词表同一份）
@@ -36,6 +36,10 @@ const SNIPPET_RADIUS = 18;
 const BY_WORD_LIMIT = 20;
 // 整本预检最多返回多少条明细（总数照实统计）
 const BOOK_ISSUE_LIMIT = 1500;
+// A4U-10（待确认→确认）：正文规模闸 —— 与校对 / 朗读同一口径（100 万字）。5000 词 × 500 万字实测
+// 要 19–20 秒，单章预检（text:sensitive-check）没有这条闸会把主进程同步扫到卡死；超限只扫前缀并
+// 如实回 tooLarge，界面说明「只检查了前 100 万字」，不假装全章都查过。
+const MAX_SOURCE_CHARS = 1000000;
 
 const DEFAULT_OPTIONS = Object.freeze({
   maxIssues: 500 // 单章最多返回多少条（总数仍会照实统计）
@@ -172,7 +176,9 @@ function scanText(text, rawWords, rawOptions) {
   // 扫描本身照跑，命中数一条不少。只从入口 raw options 读，不进 sanitizeOptions：
   // 单章频道（text:sensitive-check）的公开 options 口径因此不变。
   const detailsWanted = !(rawOptions && typeof rawOptions === 'object' && rawOptions.details === false);
-  const source = normalizeText(text);
+  const normalized = normalizeText(text);
+  const tooLarge = normalized.length > MAX_SOURCE_CHARS;
+  const source = tooLarge ? truncateSafe(normalized, MAX_SOURCE_CHARS) : normalized;
   const scan = wordscan.scanTerms(source, words, {
     rawMatchLimit: RAW_MATCH_LIMIT,
     // CTXT-B-01：wordsSanitized 同时意味着词表引用在整本循环里稳定（parseWordList 每次新建、
@@ -219,14 +225,18 @@ function scanText(text, rawWords, rawOptions) {
     truncated: scan.truncated || (detailsWanted && total > issues.length),
     // X4（v1.8.0 WP-24）：chars = 正文字数（去空白），与校对 / 捕获队列 / 状态栏同一口径
     // （core/chapters.js 的 countChars）；需要「含空白的原文长度」看 rawLength。
+    // A4U-10：超限时 chars / 扫描结果只覆盖前 100 万字；rawLength 仍是真实原文长度，tooLarge 如实标。
     chars: chaptersLib.countChars(source),
-    rawLength: source.length
+    rawLength: normalized.length,
+    tooLarge,
+    scannedChars: source.length
   };
 }
 
 module.exports = {
   MAX_FILE_BYTES,
   MAX_WORDS,
+  MAX_SOURCE_CHARS,
   RAW_MATCH_LIMIT,
   BY_WORD_LIMIT,
   BOOK_ISSUE_LIMIT,

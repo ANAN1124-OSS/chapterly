@@ -73,7 +73,9 @@ function makeDocument() {
 const BASE_IDS = [
   'editor-find-marks', 'find-backdrop', 'find-query', 'find-case', 'find-scope', 'find-replace',
   'find-nav-count', 'status-find', 'find-summary', 'find-results', 'proofread-backdrop',
-  'btn-find', 'btn-find-run', 'btn-find-prev', 'btn-find-next', 'btn-find-replace-one', 'btn-find-replace', 'btn-find-close'
+  'btn-find', 'btn-find-run', 'btn-find-prev', 'btn-find-next', 'btn-find-replace-one', 'btn-find-replace', 'btn-find-close',
+  // A3-REPLACE-02：整本替换的进度条挂在右下角提示位（与 toast 同一个区域）
+  'toast-area'
 ];
 
 function collectText(node) {
@@ -128,6 +130,7 @@ function build(options = {}) {
     hideHeaderMenus: 0, closeProofreadPanel: 0, renderFindBookmarks: 0, refreshFindBookmarks: 0, refreshReplaceBackups: 0,
     switchChapter: [], loadChapterAt: [], openModal: [], askUnsaved: [], saveCurrent: 0, refreshShelf: 0,
     renderChapterList: 0, reloadAfterPartialFailure: 0, registerUndo: [],
+    replaceProgressCbs: [],
     // 审计残留修复 #39（V402）：兜底整串赋值后由渲染层统一记账
     fallbackWrites: []
   };
@@ -163,6 +166,10 @@ function build(options = {}) {
     async restoreReplaceBackup(...args) {
       calls.api.push(['restoreReplaceBackup', ...args]);
       return { restored: 1, skipped: 0, restoreBackupDir: '/书库/书甲/_trash/还原前备份-1' };
+    },
+    // A3-REPLACE-02：主进程逐章回报整本替换进度
+    onReplaceProgress(cb) {
+      calls.replaceProgressCbs.push(cb);
     }
   };
   const host = {
@@ -178,6 +185,8 @@ function build(options = {}) {
     staleGuard,
     // RPAN-A-02：可选 —— 弹层遮挡检查走同一份 backdrop-registry（旧宿主不传时退回旧口径）
     backdropRegistry: options.backdropRegistry || null,
+    // A3-REPLACE-02：可选 —— 整本替换的长操作锁 + 进度条（旧宿主 / 单测不传时不锁不显示）
+    longOp: options.longOp || null,
     find: {
       findLogic,
       editorEl,
@@ -191,6 +200,9 @@ function build(options = {}) {
         calls.switchChapter.push(index);
         if (options.switchCancel) return { ok: false, canceled: true };
         state.index = index;
+        // RNDP-03：切章落地前，loadChapterAt 末尾会调 restoreFindBookmarkForCurrentChapter
+        // （命中书签时把书签词 / 大小写写回查找框）。假 switchChapter 用这个钩子复现那一幕。
+        if (options.switchChapterHook) options.switchChapterHook(state, dom);
         return { ok: true };
       },
       async loadChapterAt(index) { calls.loadChapterAt.push(index); },
@@ -672,6 +684,40 @@ test('T-22 静态清单：jumpToFindResult 发起前取号，落地核对令牌 
   assert.match(body, /editorEl\.value !== snapshot/, '正文快照核对');
 });
 
+// RNDP-03：从结果清单跳到另一章时，switchChapter → loadChapterAt 末尾会调
+// restoreFindBookmarkForCurrentChapter；目标章有查找书签时，那里会把书签词 / 大小写写回查找框。
+// 旧实现在 await 之后才读查找框，于是拿书签词去 findAll：高亮 / 计数 / 提示全变成书签词，
+// 与作者点结果时的查询不是一回事。修法：进入跳转时先快照查询与大小写，落地用快照（并把框改回快照）。
+test('RNDP-03：切章途中书签恢复写回书签词，跳转仍按发起时的查询高亮', async () => {
+  const ctx = build({
+    query: '张三',
+    index: 0,
+    text: '书签词说书签词笑了',
+    findAll: (text, query) => ({
+      count: query === '张三' ? 1 : 1,
+      matches: [{ index: 0, length: query.length }]
+    }),
+    switchChapterHook: (state, dom) => {
+      // 目标章命中书签「书签词」：restoreFindBookmarkForCurrentChapter 改写查找框与大小写
+      dom.map.get('find-query').value = '书签词';
+      dom.map.get('find-case').checked = true;
+    }
+  });
+  await ctx.ui.jumpToFindResult({
+    chapterId: 'c2',
+    name: '第二章',
+    matches: [{ index: 0, length: 3, before: '', match: '书签词', after: '说' }]
+  });
+  const findAll = ctx.calls.api.find((item) => item[0] === 'findAll');
+  assert.ok(findAll, '跳转要按最新正文做一次 findAll');
+  assert.equal(findAll[2], '张三', '落地只认发起跳转时的查询，不认切章途中写进查找框的书签词');
+  assert.equal(findAll[3].caseSensitive, false, '大小写也按发起跳转时的选项，不跟书签');
+  assert.equal(ctx.state.find.query, '张三');
+  assert.equal(ctx.state.find.fromBookmark, false, '这是查找跳转，不是书签会话');
+  assert.equal(ctx.dom.map.get('find-query').value, '张三', '查找框改回发起时的查询，框与高亮才是同一件事');
+  assert.match(ctx.calls.toast[ctx.calls.toast.length - 1][0], /^「张三」在本章 1 处，已高亮/);
+});
+
 // ---------- 查找 / 替换执行 ----------
 test('runFind：空查询 / 当前章成功 / 当前章无命中 / 失败 / 整本清单', async () => {
   const empty = build({ query: '  ' });
@@ -946,6 +992,45 @@ test('runReplaceAll（整本）：未保存三选一 / 不再二次确认（登�
   assert.equal(fail.calls.reloadAfterPartialFailure, 1);
 });
 
+// ---------- RNDP-01（高）：整本替换的 10 秒撤销不能被「撤销前新写的字」穿透 ----------
+test('RNDP-01：整本替换撤销带未保存守卫 + sameBookPath（脏 / 换书拒绝，同一本书照常还原）', async () => {
+  // 替换完成时编辑区干净（state.dirty=false），撤销条已登记；之后作者又写了字 / 换了书。
+  const ctx = build({ query: '张三', replace: '李四', scope: 'book', bookPath: 'D:/书库/书甲' });
+  await ctx.ui.runReplaceAll();
+  assert.equal(ctx.calls.registerUndo.length, 1, '整本替换要先登记一条撤销');
+  const undo = ctx.calls.registerUndo[0];
+  const apiCount = () => ctx.calls.api.length;
+
+  // ① 撤销前又敲了字（dirty）：还原会用备份整组覆盖磁盘并从磁盘重载，等于把这几行连磁盘带编辑区
+  //    一起盖掉；必须发 IPC 之前就拒绝，不能只靠重载时的脏闸（写盘已经发生了）。
+  ctx.state.dirty = true;
+  const beforeDirty = apiCount();
+  const loadsBeforeDirtyCheck = ctx.calls.loadChapterAt.length;
+  await assert.rejects(() => undo.run(), /编辑区有未保存的修改，请先保存后再撤销/);
+  assert.equal(apiCount(), beforeDirty, '脏状态下不许发 restoreReplaceBackup');
+  assert.equal(
+    ctx.calls.api.some((c) => c[0] === 'restoreReplaceBackup'),
+    false,
+    '脏状态下备份还原一次都不能发'
+  );
+  assert.equal(ctx.calls.loadChapterAt.length, loadsBeforeDirtyCheck, '脏状态下不许从磁盘重载');
+
+  // ② 换书：按 longOpLogic.sameBookPath 口径判（Windows 大小写不敏感 / 正斜杠归一），不再裸字符串比较。
+  ctx.state.dirty = false;
+  ctx.state.bookPath = 'D:\\书库\\书乙';
+  await assert.rejects(() => undo.run(), /已经换了书，不能撤销/);
+  assert.equal(apiCount(), beforeDirty, '换了书不许拿原书备份还原现在这本');
+
+  // ③ 同一本书的另一种写法（盘符大小写 + 正反斜杠差异）不算换书：照常还原。
+  ctx.state.bookPath = 'd:\\书库\\书甲';
+  await undo.run();
+  assert.equal(
+    ctx.calls.api.some((c) => c[0] === 'restoreReplaceBackup' && c[2] === '替换备份-1'),
+    true,
+    '同一本书要放行撤销'
+  );
+});
+
 // ---------- WP-13：整本替换防重入（C12）+ 回执按捕获的书判定（C2 口径） ----------
 
 test('runReplaceAll 防重入：替换在途再按一次，只跑一条整本替换链（C12）', async () => {
@@ -974,6 +1059,71 @@ test('runReplaceAll 防重入：失败 / 成功后 busy 都复位，下一轮还
   await ok.ui.runReplaceAll();
   await ok.ui.runReplaceAll();
   assert.equal(ok.calls.api.filter((c) => c[0] === 'replaceBook').length, 2, '成功后 busy 必须复位');
+});
+
+// A3-REPLACE-02（低）：整本替换千章书要几十秒到几分钟，以前没有进度、不锁编辑区、结果 toast 之外
+// 界面毫无「进行中」提示 —— 作者可以直接在编辑区继续打字，也可以随手强关（留下半替换、撤销入口
+// 还没登记）。与 book:format 对称：在途期间锁编辑区 + 逐章进度 + 回执后才报结果。
+test('A3-REPLACE-02：整本替换在途锁编辑区并显示逐章进度，完成前不报完成', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let locked = false;
+  const lock = { count: 0 };
+  const longOp = {
+    begin: () => { lock.count += 1; },
+    end: () => { lock.count -= 1; },
+    locked: () => locked
+  };
+  const ctx = build({ query: '张三', replace: '李四', scope: 'book', replaceBookGate: gate, longOp });
+  const toastArea = () => ctx.dom.map.get('toast-area');
+  const progressText = () => {
+    const area = toastArea();
+    return area && area.children.length ? String(area.children[area.children.length - 1].textContent) : '';
+  };
+  const running = ctx.ui.runReplaceAll();
+  await flush();
+  assert.equal(ctx.calls.api.some((c) => c[0] === 'replaceBook'), true, '前提：整本替换已发出');
+  assert.equal(ctx.state.replaceBookRunning, true, '在途标记置位（关窗确认 / 防重入都要读它）');
+  assert.equal(lock.count, 1, '在途期间编辑区锁着（beginLongOpLock）');
+  assert.match(progressText(), /正在整本替换整本书/, '在途期间先给一条「正在整本替换」');
+  const progressCb = ctx.calls.replaceProgressCbs[0];
+  assert.equal(typeof progressCb, 'function', '整本替换前要注册 replace:progress 监听');
+  progressCb({ done: 5, total: 10, index: 4, name: '第五章' });
+  assert.match(progressText(), /5\/10/, '逐章进度要显示 x/总章数');
+  progressCb({ done: 12, total: 10 });
+  assert.match(progressText(), /10\/10/, '越界回包夹到 total，不出现 12/10');
+  assert.equal(
+    ctx.calls.toast.some(([message]) => String(message).startsWith('整本替换完成')),
+    false,
+    '完成前不许先报完成'
+  );
+  // A4U-03：进度带书身份 —— 别的书的 done/total 不许画到当前书的进度位。
+  progressCb({ done: 6, total: 10, index: 5, name: '第六章', bookPath: '/另一本书' });
+  assert.match(progressText(), /10\/10/, '别的书的进度不改当前显示');
+  progressCb({ done: 7, total: 10, index: 6, name: '第七章', bookPath: ctx.state.bookPath });
+  assert.match(progressText(), /7\/10/, '同一本书的进度照常显示');
+  release();
+  await running;
+  assert.equal(lock.count, 0, '回执后解锁编辑区');
+  assert.equal(toastArea().children.length, 0, '回执后收起进度条');
+  assert.equal(ctx.state.replaceBookRunning, false, '在途标记复位');
+  assert.equal(
+    ctx.calls.toast.filter(([message]) => String(message).startsWith('整本替换完成')).length,
+    1,
+    '完成后才报结果'
+  );
+
+  // 另一个长操作（整本整理 / 还原备份）在途：编辑区已经锁着，整本替换直接拒绝，不发 IPC。
+  locked = true;
+  const busy = build({ query: '张三', replace: '李四', scope: 'book', longOp });
+  await busy.ui.runReplaceAll();
+  assert.equal(busy.calls.api.some((c) => c[0] === 'replaceBook'), false, '长操作在途时不许并发整本替换');
+  assert.equal(
+    busy.calls.toast.some(([, kind]) => kind === 'warn'),
+    true,
+    '要明确告诉作者「另一个长操作正在进行」'
+  );
+  assert.equal(lock.count, 0, '拒绝路径不碰长操作锁计数');
 });
 
 test('runReplaceAll（C2）：替换在途换了书 → 原书回执照常提示，但不刷新另一本的界面', async () => {
@@ -1252,7 +1402,8 @@ test('静态闸门：renderer.js 不再内嵌查找 / 替换实现，只剩装�
   assert.match(moduleSrc, /let replaceAllBusy = false;/);
   assert.match(moduleSrc, /if \(replaceAllBusy\) return;/);
   assert.match(moduleSrc, /const bookPath = state\.bookPath;[\s\S]{0,160}readFindOptions\(\)/, 'C2：发起时先捕获书');
-  assert.equal(moduleSrc.split('longOpLogic.sameBookPath(state.bookPath, bookPath)').length - 1, 2, '询问 / 预览两次 await 后都要核对');
+  // RNDP-01：撤销前也要核对书身份（询问 / 预览 / 撤销三处，不是两处）——事实源随实现同步，仍是精确计数。
+  assert.equal(moduleSrc.split('longOpLogic.sameBookPath(state.bookPath, bookPath)').length - 1, 3, '询问 / 预览 / 撤销三次 await 前后都要核对');
   assert.match(moduleSrc, /longOpLogic\.decideAfterLongOp\(\{/);
   assert.match(moduleSrc, /await reloadAfterPartialFailure\(bookPath\)/, '失败兜底也只重载发起时那本');
   assert.equal(rendererSrc.split('findUi.setupFindUi();').length - 1, 1, 'setup 只调一次');
@@ -1369,4 +1520,106 @@ test('五-M1（RF-01）：当前章查找在途正文被改 → 旧命中作废�
   );
   assert.equal(ctx.state.find.total, 0, '旧正文的命中不许进查找会话');
   assert.equal(ctx.dom.map.get('find-results').children.length, 0);
+});
+
+// A2-FIND-02：整本查找是同步全书读盘 + 扫描，连按回车会并发多趟。发起前单飞：
+// 同一条件在途期间不再发第二趟（在途那趟落地会渲染），旧条件的一趟用令牌作废。
+test('A2-FIND-02：整本查找在途连按回车 → 只发一趟全书扫描', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const ctx = build({ query: '张三', scope: 'book', searchBookGate: gate });
+  const scans = () => ctx.calls.api.filter((c) => c[0] === 'searchBook').length;
+  const first = ctx.ui.runFind();
+  const second = ctx.ui.runFind();
+  const inFlight = scans();
+  const summaryInFlight = ctx.dom.map.get('find-summary').textContent;
+  release();
+  await Promise.all([first, second]);
+  await flush();
+  assert.equal(inFlight, 1, '整本扫描只许一趟在途');
+  assert.equal(summaryInFlight, '查找中…', '重复回车不许改写摘要');
+  assert.equal(scans(), 1, '在途那趟落地后也不再补扫');
+  assert.match(ctx.dom.map.get('find-summary').textContent, /^整本命中 1 处/);
+});
+
+// A2-FIND-02：在途期间换了词再回车 → 旧趟落地后排最新一趟（最多两趟，不叠并发）。
+test('A2-FIND-02：整本查找在途换词回车 → 旧趟落地后只补扫最新一趟', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const ctx = build({ query: '张三', scope: 'book', searchBookGate: gate });
+  const scans = () => ctx.calls.api.filter((c) => c[0] === 'searchBook').length;
+  const first = ctx.ui.runFind();
+  ctx.dom.map.get('find-query').value = '李四';
+  const second = ctx.ui.runFind();
+  const inFlight = scans();
+  release();
+  await Promise.all([first, second]);
+  await flush();
+  await flush();
+  assert.equal(inFlight, 1, '换词那次不许与在途那趟并发');
+  assert.equal(scans(), 2, '在途落地后补扫最新一次，且只补一次');
+  assert.equal(ctx.calls.api.filter((c) => c[0] === 'searchBook')[1][2].query, '李四');
+});
+
+// V221-FIND-01（2026-11-26 复核）：整本查找每条命中都是一个 <button>，5000 章就是 5000 个 Tab
+// 停靠点。改成 roving tabindex：列表只占一个 Tab 停靠点，↑/↓/Home/End 在结果里移焦点。
+test('V221-FIND-01：整本结果清单只占一个 Tab 停靠点（roving tabindex + 方向键）', () => {
+  const dom = makeDocument();
+  const ctx = build({ dom, query: '张三' });
+  ctx.ui.setupFindUi();
+  ctx.ui.renderFindResults({
+    query: '张三',
+    results: ['c1', 'c2', 'c3'].map((id, i) => ({
+      chapterId: id,
+      name: `第${i + 1}章`,
+      count: 1,
+      matches: [{ index: 0, length: 2, before: '', match: '张三', after: '' }]
+    }))
+  });
+  const list = dom.map.get('find-results');
+  const rows = list.children.filter((el) => el.className === 'find-result');
+  assert.equal(rows.length, 3, '命中结果不许被截断');
+  assert.deepEqual(rows.map((row) => row.tabIndex), [0, -1, -1], '只有第一行留在 Tab 序列里');
+  dom.doc.activeElement = rows[0];
+  let prevented = 0;
+  list._fire('keydown', { key: 'ArrowDown', preventDefault: () => (prevented += 1) });
+  assert.equal(prevented, 1, '方向键要接管，避免滚动页面');
+  assert.deepEqual(rows.map((row) => row.tabIndex), [-1, 0, -1], '焦点下移后 roving 跟着走');
+  assert.equal(rows[1]._focus, 1, '第二行真的拿到焦点');
+  list._fire('keydown', { key: 'End', preventDefault: () => {} });
+  assert.deepEqual(rows.map((row) => row.tabIndex), [-1, -1, 0]);
+  list._fire('keydown', { key: 'Home', preventDefault: () => {} });
+  assert.deepEqual(rows.map((row) => row.tabIndex), [0, -1, -1]);
+});
+
+// A4-PANEL-02（第四轮审计·低）：查找范围在「整本」查找在途时被切成「当前章」（或反过来）——
+// 回执照旧按发起时的范围画回：下拉写当前章、摘要却是整本（或反过来），作者据此误判命中数。
+// 与校对 / 敏感词的 SE-02 同型：落地前比对发起时的范围，不一致就清结果并提示重新查找。
+test('A4-PANEL-02：整本查找在途时切换范围 → 旧回执作废，摘要提示范围已切换', async () => {
+  let release = null;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const ctx = build({ query: '张三', scope: 'book', searchBookGate: gate });
+  const pending = ctx.ui.runFind();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ctx.calls.api[0][0], 'searchBook', '前置：整本查找已在途');
+
+  // 在途期间把范围切成「当前章」
+  const scopeEl = ctx.dom.map.get('find-scope');
+  scopeEl.value = 'current';
+  scopeEl._fire('change');
+  release();
+  await pending;
+
+  assert.equal(
+    ctx.dom.map.get('find-results').children.length,
+    0,
+    '旧范围的回执不许把整本结果清单画回来'
+  );
+  assert.match(
+    String(ctx.dom.map.get('find-summary').textContent),
+    /范围|重新查找/,
+    '摘要要说明「范围已经切换，请重新查找」'
+  );
 });

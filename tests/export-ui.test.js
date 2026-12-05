@@ -41,7 +41,14 @@ function makeEl(id) {
     },
     appendChild(child) {
       this.options.push(child);
+      if (child && typeof child === 'object') child.parentNode = this;
       return child;
+    },
+    // A2-EXPORT-UI-01：常驻进度提示要在 finally 收掉；假 DOM 提供同一套 remove 语义。
+    remove() {
+      const parent = this.parentNode;
+      if (parent && Array.isArray(parent.options)) parent.options = parent.options.filter((item) => item !== this);
+      this.parentNode = null;
     },
     // M1 第十刀：bindDialogEvents 的接线测试要记录「哪个元素挂了哪些监听」
     listeners: {},
@@ -155,7 +162,7 @@ function installDom() {
     querySelectorAll(selector) {
       return selector === 'input[name="export-scope"]' ? scopeRadios : [];
     },
-    createElement: (tag) => ({ tag, value: '', textContent: '' })
+    createElement: (tag) => makeEl(tag)
   };
   globalThis.document = installedDoc;
 }
@@ -572,6 +579,50 @@ test('confirmExportDialog：先关弹层，再按当前格式走三种导出之�
   }
 });
 
+test('A2-EXPORT-UI-01：导出在途有常驻进度提示，重复确认不再发 IPC，结束收掉', async () => {
+  const pending = [];
+  const { host, state, els, toasts, calls } = makeHost({
+    onCall: (channel) => {
+      if (channel !== 'book:export') return undefined;
+      let release;
+      const promise = new Promise((resolve) => {
+        release = resolve;
+      });
+      pending.push({ promise, release });
+      return promise;
+    }
+  });
+  const ui = exportUi.create(host);
+  await ui.openExportDialog('txt');
+  await new Promise((resolve) => setImmediate(resolve));
+  const first = ui.confirmExportDialog();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(state.exporting, true, '导出开始后要有在途状态');
+  const area = els.get('toast-area');
+  assert.equal(
+    area.options.some((el) => /正在导出/.test(String(el.textContent))),
+    true,
+    '在途要有常驻进度提示（不随 toast 计时消失）'
+  );
+  // 重开弹层再点确认：闸门在最前面，重复导出必须被挡住
+  await ui.openExportDialog('txt');
+  await ui.confirmExportDialog();
+  assert.equal(
+    calls.filter((call) => call.channel === 'book:export').length,
+    1,
+    '在途第二次不许再发导出 IPC'
+  );
+  assert.deepEqual(toasts.at(-1), { message: '正在导出，请稍候（完成前请勿重复导出）', kind: 'warn' });
+  pending[0].release({ canceled: true });
+  await first;
+  assert.equal(state.exporting, false);
+  assert.equal(
+    area.options.some((el) => /正在导出/.test(String(el.textContent))),
+    false,
+    '导出结束后进度提示要收掉'
+  );
+});
+
 test('confirmExportDialog：取消另存（canceled）时不弹成功提示', async () => {
   const { host, toasts } = makeHost({
     onCall: (ch) => (ch === 'book:export-plan' ? { chapterCount: 1, chars: 9, fileName: 'a.txt' } : { canceled: true })
@@ -925,4 +976,28 @@ test('scheduleExportSummary（WP-15 / C37）：范围一改旧计划立刻作废
   );
   assert.deepEqual(toasts.at(-1), { message: '所选范围里没有章节，换个范围试试', kind: 'warn' });
   ui.closeExportDialog();
+});
+
+// A3-EXPORT-04（2026-11-30 第三轮审计）：三格式导出有 state.exporting 单飞，但复制（整本 / 选中）
+// 没有在途判断 —— 大书复制未完成时连点会并发两趟全书读，主进程内存翻倍、剪贴板后写覆盖先写、
+// 弹两条成功 toast。现在复制与选中章复制共用 state.copying 一把闸（与导出闸同思路）。
+test('A3-EXPORT-04：复制整本在途时连点只发一次 copyBook，结束才放行', async () => {
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const { host, state, toasts, calls } = makeHost({
+    onCall: (channel) => (channel === 'book:copy' ? gate : undefined)
+  });
+  const ui = exportUi.create(host);
+  const first = ui.copyBookFlow();
+  const second = ui.copyBookFlow();
+  assert.equal(state.copying, true, '复制在途要有闸');
+  assert.equal(calls.filter((call) => call.channel === 'book:copy').length, 1, '在途时第二次不许再发 IPC');
+  assert.match(toasts.at(-1).message, /正在复制/, '重复点击要明确提示在途');
+  release({ chapterCount: 2, chars: 10, includedUnsaved: false });
+  await first;
+  await second;
+  assert.equal(state.copying, false, '结束后放行');
+  assert.equal(calls.filter((call) => call.channel === 'book:copy').length, 1);
 });

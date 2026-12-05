@@ -161,15 +161,17 @@ module.exports = async function group61IpcLimits(t) {
     { bad: c5JumpBad, last: c5JumpLast && c5JumpLast.data, beyond: c5JumpBeyond && c5JumpBeyond.data }
   );
 
-  // 61f. 导出预览：override 坏类型 / 超长被拒；坏 range 按旧行为收紧 / 降级，不报错
+  // 61f. 导出预览：override 带上范围内的章 id 时坏类型 / 超长仍被拒；坏 range 按旧行为收紧 / 降级，不报错。
+  // A3-EXPORT-03（2026-11-30 第三轮审计）后 override 先按范围判定：章不在本次范围就整个忽略（61f2），
+  // 所以这里的坏 override 必须带范围内章 id，才走「真要用它拼正文」的 5M 闸。
   const c5PlanBadOverride = JSON.parse(
     await exec(
-      `window.api.exportPlan(${JSON.stringify(c5BookPath)}, { text: 123 }, null).then((r) => JSON.stringify(r))`
+      `window.api.exportPlan(${JSON.stringify(c5BookPath)}, { chapterId: ${JSON.stringify(c5FirstChapter.id)}, text: 123 }, null).then((r) => JSON.stringify(r))`
     )
   );
   const c5PlanHugeOverride = JSON.parse(
     await exec(
-      `window.api.exportPlan(${JSON.stringify(c5BookPath)}, { text: 'x'.repeat(5000001) }, null).then((r) => JSON.stringify(r))`
+      `window.api.exportPlan(${JSON.stringify(c5BookPath)}, { chapterId: ${JSON.stringify(c5FirstChapter.id)}, text: 'x'.repeat(5000001) }, null).then((r) => JSON.stringify(r))`
     )
   );
   const c5PlanUnsaved = JSON.parse(
@@ -213,6 +215,21 @@ module.exports = async function group61IpcLimits(t) {
       range: c5PlanRange && c5PlanRange.data,
       unknown: c5PlanUnknown && c5PlanUnknown.data
     }
+  );
+
+  // 61f2. A3-EXPORT-03（2026-11-30 第三轮审计）：override 章不在本次导出范围时整个忽略 ——
+  // 范围外那章的 500 万字未保存正文不该把「只导第 1 章」封死，也不该被算进 includedUnsaved。
+  const c5PlanOutOfRange = JSON.parse(
+    await exec(
+      `window.api.exportPlan(${JSON.stringify(c5BookPath)}, { chapterId: ${JSON.stringify(c5Meta.chapters[1].id)}, text: 'x'.repeat(5000001) }, { mode: 'range', from: 1, to: 1 }).then((r) => JSON.stringify(r))`
+    )
+  );
+  check(
+    'IPC 边界：导出预览忽略范围外的超大 override（A3-EXPORT-03，不报错且 includedUnsaved:false）',
+    Boolean(c5PlanOutOfRange && c5PlanOutOfRange.ok === true) &&
+      c5PlanOutOfRange.data.chapterCount === 1 &&
+      c5PlanOutOfRange.data.includedUnsaved === false,
+    { plan: c5PlanOutOfRange }
   );
 
   // 61g. 所有拒绝提示都是中文结论，不含本机路径 / 输入原文

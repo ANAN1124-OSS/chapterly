@@ -216,6 +216,18 @@ test('TOOL-B02：背景栈里认不出的层按采样失败处理，不许静默
 
 // ---------- 3. 采样规格 / 报告 ----------
 
+// A4-RENDER-03：toast 动作按钮焦点环要作为独立规格被真的采样（令牌对 toast 底，3:1）。
+test('A4-RENDER-03：toast 动作按钮焦点环有独立采样规格（反向令牌对 toast 底，3:1）', () => {
+  const spec = [...driver.SPECS.editor, ...driver.SPECS.shelf, ...driver.SPECS.dirty].find(
+    (item) => item.key === 'token.toastActionFocusRing'
+  );
+  assert.ok(spec, '缺少 toast 动作按钮焦点环的采样规格');
+  assert.equal(spec.token, '--focus-ring-inverse');
+  assert.equal(spec.bgToken, '--folio-btn-bg', '底色必须是 toast 自己用的底色，不是纸面');
+  assert.equal(spec.ui, true, '按非文字界面图形 3:1 判');
+  assert.ok(CSS.includes('--focus-ring-inverse:'), '令牌要在 styles.css 里定义');
+});
+
 test('采样规格：键唯一、令牌都真在 styles.css 里、元素选择器的 id / class 都能在页面里找到', () => {
   const all = [...driver.SPECS.shelf, ...driver.SPECS.editor, ...driver.SPECS.dirty];
   const keys = all.map((spec) => spec.key);
@@ -493,6 +505,11 @@ test('静态闸门：焦点环 / 滚动条 / 夜间色板 / 固定高亮字这�
   assert.ok(focusRules.length >= 5, '应当有多条 :focus-visible 规则');
   for (const rule of focusRules) {
     if (!/outline:/.test(rule)) continue;
+    // A4-RENDER-03：toast 动作按钮的环画在 toast 自己的深底上，用反向令牌（纸面令牌只有 2.12:1）。
+    if (/\.toast \.toast-action/.test(rule)) {
+      assert.match(rule, /outline: 2px solid var\(--focus-ring-inverse\)/, 'toast 动作按钮要用反向焦点环');
+      continue;
+    }
     assert.match(rule, /outline: 2px solid var\(--focus-ring\)/, `焦点环没用 --focus-ring：${rule.trim()}`);
     assert.equal(/var\(--accent-soft\)/.test(rule), false, '焦点环不许再用 --accent-soft');
   }
@@ -506,6 +523,10 @@ test('静态闸门：焦点环 / 滚动条 / 夜间色板 / 固定高亮字这�
   assert.match(nightBlock, /--focus-ring: #[0-9a-f]{6};/, '夜间要单独写具体颜色');
   assert.match(nightBlock, /--scroll-thumb: #[0-9a-f]{6};/, '夜间要单独写具体颜色');
   assert.equal(/--focus-ring: var\(/.test(CSS), false, '--focus-ring 不许是 var()（会冻结成 :root 的值）');
+  // 反向令牌同样两套主题各写具体颜色，且不许是 var()
+  assert.match(rootBlock, /--focus-ring-inverse: #[0-9a-f]{6};/, '浅色主题要写反向焦点环的具体颜色');
+  assert.match(nightBlock, /--focus-ring-inverse: #[0-9a-f]{6};/, '夜间要单独写反向焦点环');
+  assert.equal(/--focus-ring-inverse: var\(/.test(CSS), false);
   assert.equal(/--scroll-thumb: var\(|--scroll-thumb: color-mix/.test(CSS), false);
   // 焦点环 / 滚动条滑块的实际比值（改颜色时同步改这里）
   assert.ok(color.contrastRatio('#8a5a3b', '#fbf9f4') >= 3, '浅色焦点环要过 3:1');

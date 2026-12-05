@@ -267,8 +267,10 @@ function sanitizeChapterList(chapters, { max = MAX_CHAPTER_ITEMS } = {}) {
 // 这条通道的副作用是「把本书 _trash 里的一个 txt 挪回书文件夹 + 往 书目.json 插一条章节」，
 // 是少数「渲染层给什么、主进程就照着写成什么」的入口之一：chapter.name / createdAt / volumeId 都会
 // 原样落进书目。所以在进 storage 之前先把形状收成白名单：只留
-//   trashName / index / chapter{id,file,name,createdAt,volumeId,status,note} / autoChapterFile，
+//   trashName / index / chapter{id,file,name,createdAt,volumeId,status,note}，
 // 其它字段（多余的路径、伪造的 file / fileSeq / 未知键）一概不往 storage 递。
+// A4-OPS-01：「删空自动补章」已下线，autoChapterFile 不再进白名单（旧渲染层带来的这个字段直接丢掉 ——
+// 存储入口也已不认它，注入这个字段不再能让一次撤销把另一张空章移走）。
 // storage 自己仍有四道校验（见 restoreDeletedChapterFromTrash 的注释）；这里只负责「形状 + 上限 + basename」，
 // 不替代那一层「这个 trashName 是不是本次删除产生的那一份」的判断。
 //
@@ -279,7 +281,11 @@ function restoreFileName(value) {
   if (typeof value !== 'string') return '';
   const name = value.trim();
   if (!name || name.length > MAX_FILE_NAME_CHARS) return '';
-  if (name.includes('/') || name.includes('\\') || name.includes('..')) return '';
+  if (name.includes('/') || name.includes('\\')) return '';
+  // UNDO-01：章名里的点本身合法 —— chapters.buildFileName 只挡首尾的点 / 空格，章名「上..下」
+  // 会落成 `001-上..下.txt`（storage.assertChapterFile 也接受）。旧实现用 includes('..') 一刀切，
+  // 这种章删掉再撤销必然 BAD_RESTORE。分隔符已在上一行拒绝，这里只挡「整个名字就是 . / ..」。
+  if (name === '.' || name === '..') return '';
   if (/[\u0000-\u001f\u007f]/.test(name)) return '';
   // 审计修复 #47（E22）：Windows 的「:」是备用数据流分隔符（`第1章.txt:secret`），保留设备名
   // （`CON.txt` / `COM1.txt`）也会让壳层工具无法处理。storage.assertChapterFile 本来就会兜底，
@@ -322,18 +328,13 @@ function sanitizeRestorePayload(payload) {
   const note = typeof rawChapter.note === 'string' ? rawChapter.note : '';
   if (note) chapter.note = note.length > MAX_CHAPTER_NAME_CHARS ? note.slice(0, MAX_CHAPTER_NAME_CHARS) : note;
 
-  const clean = { trashName, chapter, autoChapterFile: null };
+  const clean = { trashName, chapter };
   if (input.index != null) {
     const index = input.index;
     if (typeof index !== 'number' || !Number.isInteger(index) || index < 0 || index > MAX_CHAPTER_ITEMS) {
       throw badRestorePayload('撤销位置必须是非负整数');
     }
     clean.index = index;
-  }
-  if (input.autoChapterFile != null && input.autoChapterFile !== '') {
-    const autoFile = restoreFileName(input.autoChapterFile);
-    if (!autoFile) throw badRestorePayload('自动补章的文件名必须是单个 txt');
-    clean.autoChapterFile = autoFile;
   }
   return clean;
 }

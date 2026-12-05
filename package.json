@@ -1,6 +1,6 @@
 {
   "name": "chapterly",
-  "version": "2.2.0",
+  "version": "2.2.5",
   "private": true,
   "license": "Apache-2.0",
   "description": "章回 / Chapterly - 整本保存、自动编号的 Windows 桌面纯文本写作工具",
@@ -8,9 +8,10 @@
   "main": "main.js",
   "scripts": {
     "start": "node scripts/start.js",
-    "test": "node --test \"tests/**/*.test.js\"",
+    "test": "node scripts/run-tests.js \"tests/**/*.test.js\"",
     "lint": "node scripts/lint-gate.js",
     "version:sync": "node scripts/version-sync.js",
+    "release:verify": "node scripts/version-sync.js --check --check-tag",
     "e2e": "node scripts/run-e2e.js",
     "e2e:scope": "node scripts/e2e-scope.js",
     "assembly:sync": "node scripts/assembly-sync.js --write",
@@ -31,7 +32,7 @@
   "devDependencies": {
     "electron": "45.1.0",
     "electron-builder": "26.18.0",
-    "eslint": "10.14.0"
+    "eslint": "10.16.0"
   },
   "author": "chapterly",
   "build": {

@@ -53,12 +53,13 @@ test('host 契约：9 个成员 + 分组内每个真实依赖；缺任何一个�
   }
 });
 
-test('create() 只建表：不碰 DOM / 不注册事件 / 不建定时器，交出 15 个入口', () => {
+test('create() 只建表：不碰 DOM / 不注册事件 / 不建定时器，交出 16 个入口', () => {
   const dom = makeDocument();
   const ctx = build({ dom });
   assert.equal(dom.lookups, 0);
   assert.deepEqual(Object.keys(ctx.ui).sort(), [
-    'checkUpdate', 'closeSettings', 'handleExternalConfigChange', 'openSettings', 'openStatsCalendar',
+    // KNOWN-SETTINGS：+cancelSettings（Esc 与「取消」/「×」共用同一在途守卫）
+    'cancelSettings', 'checkUpdate', 'closeSettings', 'handleExternalConfigChange', 'openSettings', 'openStatsCalendar',
     'openUpdateDownload', 'previewSettings', 'renderChapterTemplatePreview', 'renderProofreadSettings',
     'renderSensitiveSettings', 'renderSettingsCaretColors', 'resetBookDisplay', 'saveSettings', 'setSelectValue',
     'setupSettingsUi'
@@ -389,8 +390,7 @@ test('M16（SS-05）：连点「设置」只跑一条打开链；打开链在途
   // 打开链停在 stats 往返、作者点了取消：剩下的台账读取 / 更新区块不再执行
   let release2;
   const gate2 = new Promise((resolve) => { release2 = resolve; });
-  const closed = build({ view: 'shelf', bookId: null, config: { booksRoot: '/书库' }, statsGate: gate2 });
-  const opening = closed.ui.openSettings();
+  const closed = build({ view: 'shelf', bookId: null, config: { booksRoot: '/书库' }, statsGate: gate2 });  const opening = closed.ui.openSettings();
   closed.ui.closeSettings();
   release2();
   await opening;
@@ -398,6 +398,23 @@ test('M16（SS-05）：连点「设置」只跑一条打开链；打开链在途
   assert.equal(closed.calls.sensitiveWordsInfo, 0);
   assert.equal(closed.calls.proofreadWordsInfo, 0);
   assert.equal(closed.dom.map.get('settings-backdrop').classList.contains('hidden'), true);
+});
+
+// A3U-07（第三轮审计·待确认）：打开链在「台账读取」往返期间被取消时，旧实现只比世代
+//（seq !== settingsOpenSeq），不比 settingsOpen —— 弹层已经关了，旧链回来仍会 renderUpdateSettings
+// 往隐藏 DOM 里写版本 / 状态。改成与 stats 那段相同的双条件。
+test('A3U-07：台账等待期间关掉弹层，旧链回来不再写更新区块（隐藏 DOM）', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const ctx = build({ view: 'shelf', bookId: null, config: { booksRoot: '/书库' }, infoGate: gate });
+  const opening = ctx.ui.openSettings({ scope: 'global' });
+  for (let i = 0; i < 3; i += 1) await flush();
+  assert.equal(ctx.calls.logInfo, 1, '前提：打开链已经停在台账读取');
+  assert.equal(ctx.dom.map.get('settings-update-version').textContent, '', '台账回来之前更新区块还没写');
+  ctx.ui.closeSettings();
+  release();
+  await opening;
+  assert.equal(ctx.dom.map.get('settings-update-version').textContent, '', '弹层已关：旧链不许再往隐藏 DOM 写版本');
 });
 
 // V34：设置面板打开时三份台账（词表 / 校对词表 / 日志目录）互不依赖——要并发发起，不许一个等一个。
@@ -443,4 +460,54 @@ test('multi=true → 状态行报 N 份 / 合计 M 词、选择按钮隐藏（V5
   assert.equal(ctx.dom.map.get('settings-proofread-path').classList.contains('hidden'), true, '只读路径框收起（不删 DOM）');
   assert.equal(ctx.dom.map.get('btn-pick-proofread').classList.contains('hidden'), true, '「选择…」收起（不删 DOM）');
   assert.equal(ctx.dom.map.get('btn-clear-proofread').classList.contains('hidden'), true, '「清除」收起（不删 DOM）');
+});
+
+// KNOWN-SETTINGS（中 · 上一轮已登记）：设置在途按 Esc 以前直接 closeSettings() —— 底栏「取消」与右上
+// 「×」都有 savingSettings || resettingSettings 守卫，Esc 没有：面板回滚了（配置预览还原），可 setConfig
+// 回执仍会落盘并弹「设置已保存」，界面说的和磁盘发生的相反。
+// 现在 Esc 与按钮 / × 走同一个 cancelSettings()：在途时一律不关（回执落地后由保存链自己关层）。
+test('KNOWN-SETTINGS：设置在途时 Esc 不再绕过保存闸门（与取消 / × 同一守卫）', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const ctx = build({ view: 'shelf', bookId: null, config: { booksRoot: '/书库' }, setConfigGate: gate });
+  await ctx.ui.openSettings({ scope: 'global' });
+  const saving = ctx.ui.saveSettings();
+  await flush();
+  assert.equal(ctx.ui.cancelSettings(), false, '保存链在途：Esc / 取消 / × 都不许关层');
+  assert.equal(
+    ctx.dom.map.get('settings-backdrop').classList.contains('hidden'),
+    false,
+    '在途期间弹层仍在（回执落地前不许回滚成「没保存」的样子）'
+  );
+  release();
+  await saving;
+  assert.equal(ctx.calls.setConfig.length, 1, '保存只跑一趟');
+  assert.equal(ctx.dom.map.get('settings-backdrop').classList.contains('hidden'), true, '保存成功后由回执关层');
+
+  // 没有写操作在途时照常关（别的入口不受影响）
+  await ctx.ui.openSettings({ scope: 'global' });
+  assert.equal(ctx.ui.cancelSettings(), true);
+  assert.equal(ctx.dom.map.get('settings-backdrop').classList.contains('hidden'), true);
+});
+
+// A2-SETTINGS-01（低）：打开链防重入只按「在途」挡会把「在途时被 Esc 关掉后又点设置」静默吞掉
+//（弹层不出现、无提示）。守卫改成「在途且仍开着」，重开推进世代、旧链后半段作废。
+test('A2-SETTINGS-01：打开链在途被关掉后立刻重开，第二次点击不被吞掉', async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const ctx = build({ view: 'shelf', bookId: null, config: { booksRoot: '/书库' }, statsGate: gate });
+  const first = ctx.ui.openSettings({ scope: 'global' });
+  assert.equal(ctx.dom.map.get('settings-backdrop').classList.contains('hidden'), false, '第一次已打开');
+  assert.equal(ctx.ui.cancelSettings(), true, '在途期间没有写操作：Esc 可以关');
+  assert.equal(ctx.dom.map.get('settings-backdrop').classList.contains('hidden'), true);
+  const second = ctx.ui.openSettings({ scope: 'global' });
+  assert.equal(
+    ctx.dom.map.get('settings-backdrop').classList.contains('hidden'),
+    false,
+    '关掉后立刻再点设置：弹层必须重新出现（不许被在途守卫吞掉）'
+  );
+  release();
+  await Promise.all([first, second]);
+  assert.equal(ctx.dom.map.get('settings-backdrop').classList.contains('hidden'), false, '新一轮保持可见');
+  assert.ok(ctx.calls.refreshStats >= 2, '重开真的跑了一条新的打开链');
 });

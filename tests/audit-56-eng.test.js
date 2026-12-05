@@ -88,7 +88,17 @@ test('S7 静态闸门：复制前先扫链接；SOURCE_LINK 按「跳过」记�
   const copyAt = source.indexOf('await copyAsBook(sourceDir, staging, oversized, keepFiles)');
   assert.ok(gateAt > 0, 'importBookFolder 必须先扫符号链接');
   assert.ok(copyAt > gateAt, '链接闸门要排在 fs.cp 整目录复制之前');
-  assert.match(source, /code === 'FILE_TOO_LARGE' \|\| err\.code === 'SOURCE_LINK'/, 'importFolders 要把 SOURCE_LINK 记进 skipped');
+  // 2026-11-26：来源书目形态问题（IMPORT_INVALID）与重建闸门（INVALID_META）也按「跳过」记 ——
+  // A3-IMPORT-05（第三轮审计·低）：这段判定不再是内联在手写清单里的四码，而是统一查
+  // import 错误码分类表（IMPORT_ERROR_CLASS）；这里钉「这两处都走同一张表」+ 关键码归类不丢。
+  assert.match(
+    source,
+    /if \(classifyImportError\(err && err\.code\) === 'skipped'\) \{/,
+    'importFolders 要把跳过语义的码记进 skipped（查唯一分类表）'
+  );
+  for (const code of ['SOURCE_LINK', 'IMPORT_INVALID', 'INVALID_META', 'FILE_TOO_LARGE']) {
+    assert.match(source, new RegExp(code + ": 'skipped'"), `${code} 在分类表里要归 skipped`);
+  }
   assert.match(source, /tooLarge: err\.code === 'FILE_TOO_LARGE'/, 'SOURCE_LINK 不能算「体量超限」');
 });
 
@@ -96,14 +106,15 @@ test('O5：启动章回.cmd 真读 Node 主版本号；<22 给出可执行提示
   const cmd = read('启动章回.cmd');
   assert.ok(cmd.includes('process.versions.node'), 'cmd 要在启动前真读 Node 主版本号（只查 where node 不够）');
   assert.match(cmd, />=\s*22/, '下限与 engines / README 的 ≥22 对齐');
-  assert.ok(
-    cmd.indexOf('process.versions.node') > cmd.indexOf('where node'),
-    '版本检查要排在「有没有 node」之后'
-  );
-  assert.ok(
-    cmd.indexOf('process.versions.node') < cmd.indexOf('node scripts\\start.js'),
-    '版本检查必须排在真正启动之前'
-  );
+  // A2-GATE-05：indexOf 找不到是 -1，-1 > 任何位置都会让「顺序」断言恒真 —— 先断言两份锚点都真的存在。
+  const whereAt = cmd.indexOf('where node');
+  const versionAt = cmd.indexOf('process.versions.node');
+  const startAt = cmd.indexOf('node scripts\\start.js');
+  assert.ok(whereAt > -1, 'cmd 里找不到「where node」');
+  assert.ok(versionAt > -1, 'cmd 里找不到版本读取');
+  assert.ok(startAt > -1, 'cmd 里找不到真正启动');
+  assert.ok(versionAt > whereAt, '版本检查要排在「有没有 node」之后');
+  assert.ok(versionAt < startAt, '版本检查必须排在真正启动之前');
   assert.match(cmd, /Node\.js 版本过低/, '低版本要给中文提示（不是后面甩语法错误）');
   assert.match(cmd, /node -v/, '提示里要能显示当前版本，作者才知道差多少');
 });
@@ -114,10 +125,12 @@ test('O5：启动章回.cmd 真读 Node 主版本号；<22 给出可执行提示
 test('R26：cmd 分开「node 执行失败」与「版本过低」，版本号与提示同行', () => {
   const cmd = read('启动章回.cmd');
   assert.match(cmd, /Node\.js 执行失败/, 'node 跑不起来要给「执行失败」提示，不能一律说版本过低');
-  assert.ok(
-    cmd.indexOf('Node.js 执行失败') < cmd.indexOf('Node.js 版本过低'),
-    '先判「读不到版本」再判「版本过低」'
-  );
+  // A2-GATE-05：两处 indexOf 找不到时都是 -1，-1 < … 恒真 —— 先断言两句提示都真的存在。
+  const failedAt = cmd.indexOf('Node.js 执行失败');
+  const lowAt = cmd.indexOf('Node.js 版本过低');
+  assert.ok(failedAt > -1, 'cmd 里找不到「Node.js 执行失败」');
+  assert.ok(lowAt > -1, 'cmd 里找不到「Node.js 版本过低」');
+  assert.ok(failedAt < lowAt, '先判「读不到版本」再判「版本过低」');
   assert.match(
     cmd,
     /for \/f "delims=" %%v in \('node -v 2\^>nul'\) do set "NODE_VER=%%v"/,

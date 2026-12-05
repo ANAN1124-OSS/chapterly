@@ -300,6 +300,28 @@ test('打开成功：状态 playing、按钮变「暂停」、念的是当前段
   assert.equal(get('tts-status').textContent, '已读完（共 3 段）');
 });
 
+test('A2-TTS-01：正文超过朗读上限 → 状态栏与 toast 都说明只念前一部分', async () => {
+  const chunks = [
+    { start: 0, end: 4, text: '第一段。', paragraph: 0, line: 0 },
+    { start: 4, end: 8, text: '第二段。', paragraph: 1, line: 1 },
+    { start: 8, end: 12, text: '第三段。', paragraph: 2, line: 2 }
+  ];
+  const { host, state, toasts } = makeHost({ callResult: { chunks, startIndex: 0, truncated: true } });
+  const engine = makeEngine();
+  const { tts } = await openWith(host, engine);
+  assert.equal(state.tts.truncated, true, '主进程返回的 truncated 必须落到状态里');
+  assert.ok(
+    toasts.some(({ message }) => /超过朗读上限/.test(message) && /前 3 段/.test(message)),
+    '打开朗读时要用一条 warn toast 说明只念前一部分'
+  );
+  // 念完最后一段：状态栏不能只说「已读完（共 N 段）」——作者会以为整章都念过了
+  for (let i = 0; i < 3; i += 1) engine.log.handlers.end();
+  assert.equal(state.tts.status, 'done');
+  const summary = tts.ttsSummaryText().text;
+  assert.match(summary, /前 3 段/);
+  assert.match(summary, /超过朗读上限/);
+});
+
 test('暂停 / 继续：调引擎 pause / resume，状态与按钮跟着变', async () => {
   const { host, state, get } = makeHost();
   const engine = makeEngine();
@@ -669,6 +691,41 @@ test('R4：收到「窗口最小化」通知就停朗读（朗读条保留、不
   await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(state.tts.status, 'idle');
   assert.equal(engine.log.spoken.length, spokenAfterOpen, '恢复窗口后不自动续读（要不要接着念由作者再点一次）');
+});
+
+test('A2-TTS-02：切分在途时最小化 → 回执到达后不开播（分段仍保留）', async () => {
+  const { host, state } = makeHost();
+  let onMinimized = null;
+  host.api.onWindowMinimized = (cb) => {
+    onMinimized = cb;
+  };
+  let release = null;
+  // 切分往返挂起：模拟大章 tts:chunks 还在主进程算
+  host.call = () =>
+    new Promise((resolve) => {
+      release = resolve;
+    });
+  const engine = makeEngine();
+  const tts = ttsUi.create(host);
+  tts.setSpeechEngine(engine);
+  const pending = tts.openTtsBar();
+  assert.equal(state.tts.loading, true, '用例前提：切分确实在途');
+  onMinimized();
+  release({
+    chunks: [
+      { start: 0, end: 4, text: '第一段。', paragraph: 0, line: 0 },
+      { start: 4, end: 8, text: '第二段。', paragraph: 1, line: 1 },
+      { start: 8, end: 12, text: '第三段。', paragraph: 2, line: 2 }
+    ],
+    startIndex: 0
+  });
+  const result = await pending;
+  assert.equal(result.ok, true);
+  assert.equal(result.minimized, true, '回执要如实说明这次被最小化作废');
+  assert.equal(engine.log.spoken.length, 0, '最小化之后回执到达绝不许出声');
+  assert.equal(state.tts.status, 'idle', '停在「已停止」，不自动续读');
+  assert.equal(tts.ttsSummaryText().text, '已停止 · 第 1/3 段');
+  assert.equal(state.tts.chunks.length, 3, '分段照常保留：作者恢复窗口点播放就能接着念');
 });
 
 test('R4：旧宿主 / 假 api 没有 onWindowMinimized 时照常创建（可选注入口径）', () => {

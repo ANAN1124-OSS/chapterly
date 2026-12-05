@@ -115,10 +115,10 @@ test('测试钩子模块：Node 里能 require、导出 create，create() 不碰
   assert.strictEqual(typeof hooks.handleCloseRequest, 'function');
 });
 
-test('测试钩子模块：拆分前后钩子名称与数量不变（518 个；2026-11-25 新建作品 0 章 + newEmptyBook +1；PERF-HIST-01 历史组按需展开 +1；2026-11-10 卷章目录 +3 / 章节多选 +2 / 1.6.0 统计筛选 +6 / 1.6.0 书架分组 +10 / 1.6.0b 分组列表 +3 / 1.7.0 F3d 多份校对词表 +1 / 2026-11-14 WP-01 保存延迟注入 +1 / WP-02 长操作延迟注入 +1、编辑区锁查询 +1 / WP-03 开书、载章延迟注入 +2 / WP3 替换回执延迟注入 +1 / WP5 崩溃恢复 +3）', () => {
+test('测试钩子模块：拆分前后钩子名称与数量不变（519 个；2026-11-25 新建作品 0 章 + newEmptyBook +1；PERF-HIST-01 历史组按需展开 +1；2026-11-10 卷章目录 +3 / 章节多选 +2 / 1.6.0 统计筛选 +6 / 1.6.0 书架分组 +10 / 1.6.0b 分组列表 +3 / 1.7.0 F3d 多份校对词表 +1 / 2026-11-14 WP-01 保存延迟注入 +1 / WP-02 长操作延迟注入 +1、编辑区锁查询 +1 / WP-03 开书、载章延迟注入 +2 / WP3 替换回执延迟注入 +1 / WP5 崩溃恢复 +3 / CRASH-03 先留着保留标记 +1）', () => {
   const hooks = hooksModule.create(stubHost());
   const names = Object.keys(hooks).sort();
-  assert.strictEqual(names.length, 518, '钩子数量变了：拆文件时漏了 / 多了，核对 E2E 引用');
+  assert.strictEqual(names.length, 519, '钩子数量变了：拆文件时漏了 / 多了，核对 E2E 引用');
   // 每个功能域各抽一个，防止「数量对但换了一批」
   for (const name of [
     'ready', 'state', 'newBook', 'openBookPath', 'openBookInNewWindow', 'releaseBook', 'windowInfo',
@@ -127,7 +127,7 @@ test('测试钩子模块：拆分前后钩子名称与数量不变（518 个；2
     'save', 'saveVisible', 'toasts', 'clearToasts', 'setTestVerifyBook', 'setTestSaveDelay', 'chapterTitles',
     'setTestBookOpDelay', 'editorLocked', 'setTestOpenBookDelay', 'setTestLoadChapterDelay',
     'setTestFindNextDelay',
-    'crashDraftTick', 'crashRecoveryStatus', 'setCrashDraftEnabled',
+    'crashDraftTick', 'crashRecoveryStatus', 'setCrashDraftEnabled', 'crashRecoveryCheck',
     'openFindPanel', 'closeFindPanel', 'openProofreadPanel', 'proofreadRun', 'openSensitivePanel',
     'sensitiveRun', 'ttsFakeState', 'ttsFakeFinish',
     'formatCurrentChapter', 'runFormatBook', 'exportFormat', 'fontDecodeMode', 'setInput', 'setSelect',
@@ -465,7 +465,10 @@ test('静态闸门：renderer.js 不再内嵌测试钩子', () => {
   // M1 第十三刀（第 16 轮）：其余 6 条通知订阅（配置变更 / 睡眠唤醒 / 内部错误 / 排版进度 / 搜索索引进度）
   //   从 bindEvents 整段搬进 renderer/notify-events-ui.js 的 bind()；configChangeUi / crashRecoveryUi 的
   //   实例创建提前到装配区（start() 仍在 bindEvents 原位）→ 3742。
-  const RENDERER_LINE_MEASURED = 3742; // 2026-11-22 实测（第 16 轮 M1 第十三刀搬走通知订阅之后；split 口径）
+  // A4-RENDER-01（第四轮审计·低）：装配期失败兜底必须装在「第一个模块装配之前」，这段最小上报器
+    // （节流标记 / notifyFailure / showStartupFailureNotice / 早装调用）只能留在编排器里 —— 它不能依赖
+    // 任何模块，也不能等 renderer/startup-*.js 被加载。实测基准随之上调（2026-12-03）。
+  const RENDERER_LINE_MEASURED = 3776; // 2026-12-03 实测（A4-RENDER-01 早装上报器之后；split 口径）
   const RENDERER_LINE_MARGIN = 2;
   const RENDERER_LINE_BUDGET = RENDERER_LINE_MEASURED + RENDERER_LINE_MARGIN;
   assert.ok(

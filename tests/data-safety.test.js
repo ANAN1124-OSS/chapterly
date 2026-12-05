@@ -394,3 +394,191 @@ test('章节保存失败：磁盘上还是完整的旧正文、书目不动、�
   await storage.saveChapterText(bookPath, file, '恢复后的新正文。');
   assert.equal((await storage.loadChapterText(bookPath, file)).text, '恢复后的新正文。');
 });
+
+// V221-SAVE-01（2026-11-26 复核）：保存前的两次 stat 以前一律 catch 成「文件已经不在了」——
+// EACCES / EBUSY / BAD_PATH 被伪装成 BOOK_MISSING / CHAPTER_MISSING，作者会被引去「修复」。
+// 现在只有 ENOENT 走「没了」，其余错误如实带错误码抛出；ENOENT 语义不变。
+test('V221-SAVE-01：保存前 stat 的权限/占用错误如实报出，不伪装成书或章节没了', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await storage.createBook(root, '权限错误');
+  const meta = await storage.readBookMeta(bookPath);
+  const chapter = meta.chapters[0];
+  const chapterPath = path.join(bookPath, chapter.file);
+  const realStat = fs.stat;
+  const patchStat = (shouldFail) => {
+    Object.defineProperty(fs, 'stat', {
+      value: async (target, ...rest) => {
+        if (shouldFail(target)) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+        return realStat(target, ...rest);
+      },
+      configurable: true,
+      writable: true
+    });
+  };
+  const restore = () => Object.defineProperty(fs, 'stat', { value: realStat, configurable: true, writable: true });
+
+  // ① 书文件夹 stat 失败
+  patchStat((target) => path.resolve(String(target)) === path.resolve(bookPath));
+  let bookErr = null;
+  try {
+    await storage.prepareChapterSave(bookPath, chapter.id, {});
+  } catch (err) {
+    bookErr = err;
+  } finally {
+    restore();
+  }
+  assert.equal(bookErr && bookErr.code, 'EACCES', '书文件夹读不出来要保留真实错误码');
+  assert.doesNotMatch(String(bookErr && bookErr.message), /已经不在了/);
+
+  // ② 章节文件 stat 失败
+  patchStat((target) => path.resolve(String(target)) === path.resolve(chapterPath));
+  let chapterErr = null;
+  try {
+    await storage.prepareChapterSave(bookPath, chapter.id, {});
+  } catch (err) {
+    chapterErr = err;
+  } finally {
+    restore();
+  }
+  assert.equal(chapterErr && chapterErr.code, 'EACCES');
+  assert.doesNotMatch(String(chapterErr && chapterErr.message), /已经不在了/);
+
+  // ③ 写盘前复核同口径（recheckChapterSaveTarget）
+  await storage.saveChapterText(bookPath, chapter.file, '正文。');
+  const after = await storage.readBookMeta(bookPath);
+  const statAfter = await fs.stat(chapterPath);
+  patchStat((target) => path.resolve(String(target)) === path.resolve(chapterPath));
+  let recheckErr = null;
+  try {
+    await storage.recheckChapterSaveTarget(bookPath, after.chapters[0], statAfter.mtimeMs);
+  } catch (err) {
+    recheckErr = err;
+  } finally {
+    restore();
+  }
+  assert.equal(recheckErr && recheckErr.code, 'EACCES');
+
+  // ④ 真没了仍是 BOOK_MISSING（语义不变）
+  await fs.rm(bookPath, { recursive: true, force: true });
+  const gone = await storage.prepareChapterSave(bookPath, chapter.id, {}).then(() => null, (err) => err);
+  assert.equal(gone && gone.code, 'BOOK_MISSING');
+});
+
+// V221-STORAGE-02（2026-11-26 复核）：整本替换 / 整理在「备份已建、但一章都没改成」时，旧提示同时说
+// 「替换前的原文都在备份」和「书里的正文一个字节都没改」——两句并列自相矛盾。现在 0 章改动时改用
+// 「本轮开始前的原文副本在…（没有任何正文被改）」。
+test('V221-STORAGE-02：整本替换 0 章改动就失败 → 提示不再自相矛盾', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await storage.createBook(root, '替换零章失败');
+  const meta = await storage.readBookMeta(bookPath);
+  await storage.saveChapterText(bookPath, meta.chapters[0].file, '阿明来了。');
+  const realRename = fs.rename;
+  const restore = patchRename(async (from, to) => {
+    if (/\.txt$/i.test(String(to))) {
+      throw fsError('EPERM');
+    }
+    return realRename(from, to);
+  });
+  let error = null;
+  try {
+    await storage.replaceInBook(bookPath, { query: '阿明', replacement: '小明' });
+  } catch (err) {
+    error = err;
+  } finally {
+    restore();
+  }
+  assert.equal(error && error.code, 'REPLACE_FAILED', '中途失败要保留 REPLACE_FAILED');
+  assert.match(error.message, /一个字节都没改/);
+  assert.match(error.message, /本轮开始前的原文副本在/, '备份目录存在时如实说明它只是开始前的副本');
+  assert.doesNotMatch(error.message, /替换前的原文都在/, '0 章改动时不许说「替换前的原文都在」');
+});
+
+// V221-STORAGE-03（2026-11-26 复核）：章节 txt 在应用外被删 / 改名时，删除动作旧实现整次失败
+// （TRASH_FAILED），书目里留下一条点开就缺章、应用内无出口的死记录。ENOENT = 文件已经不在：
+// 跳过备份、继续从书目移除；正常删章仍进 _trash 并可撤销。
+test('V221-STORAGE-03：章节文件在应用外没了 → 仍能从书目删除，不再 TRASH_FAILED 卡死', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await storage.createBook(root, '外部删章');
+  const meta0 = await storage.readBookMeta(bookPath);
+  const chapter = meta0.chapters[0];
+  await fs.rm(path.join(bookPath, chapter.file), { force: true });
+  const result = await storage.deleteChapter(bookPath, chapter.id);
+  assert.equal(result.sourceMissing, true, '回执要如实说明章节文件已经不在了');
+  assert.equal(result.trashPath, null, '没有文件可备份');
+  const after = await storage.readBookMeta(bookPath);
+  assert.equal(after.chapters.length, 0, '书目里不能留下点开就缺章的死记录');
+  // 正常删章不受影响：文件移进 _trash、回传备份路径
+  const created = await storage.createChapter(bookPath, 0, '第二章');
+  const normal = await storage.deleteChapter(bookPath, created.chapter.id);
+  assert.equal(normal.sourceMissing, false);
+  assert.ok(normal.trashPath && normal.trashPath.includes('_trash'), '正常删除仍要留备份供撤销');
+});
+
+// KNOWN-FINGERPRINT（2026-11-26 复核）：chapter:load 记内容指纹时旧实现再 open 同一个文件读首尾
+// 4 KB；正文刚整份读过，直接用同一份字节算，省掉一次 open + 两次 read。
+test('KNOWN-FINGERPRINT：chapter:load 记指纹不再二次 open 同一个文件', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await storage.createBook(root, '指纹一次读');
+  const meta = await storage.readBookMeta(bookPath);
+  const file = meta.chapters[0].file;
+  await storage.saveChapterText(bookPath, file, '正文内容。');
+  const fsMod = require('node:fs/promises');
+  const realOpen = fsMod.open;
+  let opens = 0;
+  fsMod.open = async (...args) => {
+    opens += 1;
+    return realOpen(...args);
+  };
+  let loaded = null;
+  try {
+    loaded = await storage.loadChapterText(bookPath, file, { track: true });
+  } finally {
+    fsMod.open = realOpen;
+  }
+  assert.ok(loaded && loaded.text.includes('正文内容'), '正文照常读出');
+  assert.equal(opens, 1, '正文与指纹共用同一次 open（修复前是 2 次）');
+});
+
+// V221-STORAGE-01（2026-11-26 复核）：readBookMeta 之后、建章写盘之前书文件夹被外部删掉时，
+// 旧实现 atomicWriteFile 默认 ensureDir 会把整个书文件夹重建回来（影子目录）。现在写前核书、
+// 关掉 ensureDir，并把极小窗口里的 ENOENT 翻成 BOOK_MISSING。
+test('V221-STORAGE-01：书文件夹被外部删掉后建章不再重建影子目录', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await storage.createBook(root, '整本没了');
+  // 模拟「readBookMeta 已读到、文件夹随后才被删」的窗口：书目刚读完就把书文件夹整个删掉
+  const fsMod = require('node:fs/promises');
+  const realOpen = fsMod.open;
+  const metaPath = path.join(bookPath, '书目.json');
+  let removed = false;
+  fsMod.open = async (target, ...rest) => {
+    const handle = await realOpen(target, ...rest);
+    if (!removed && path.resolve(String(target)) === path.resolve(metaPath)) {
+      const realHandleRead = handle.readFile.bind(handle);
+      handle.readFile = async (...args) => {
+        const value = await realHandleRead(...args);
+        if (!removed) {
+          removed = true;
+          await fs.rm(bookPath, { recursive: true, force: true });
+        }
+        return value;
+      };
+    }
+    return handle;
+  };
+  let error = null;
+  try {
+    await storage.createChapter(bookPath, 0, '新章');
+  } catch (err) {
+    error = err;
+  } finally {
+    fsMod.open = realOpen;
+  }
+  assert.ok(error, '书没了就不许报成功');
+  assert.equal(error.code, 'BOOK_MISSING');
+  assert.equal(await storage.exists(bookPath), false, '不许重建影子书文件夹');
+  // 静态闸：两处备份目录的 ensureDir 都必须先确认书还在
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'core', 'storage.js'), 'utf8');
+  assert.match(src, /async function ensureBookTrashDir\(/, '要有「书还在才建 _trash」的唯一入口');
+  assert.equal(src.split('await ensureBookTrashDir(bookPath, backupDir);').length - 1, 2, '整本替换 / 整理两处都要走它');
+  assert.equal(/await ensureDir\(backupDir\);/.test(src), false, '备份目录不许再直接 ensureDir');
+});

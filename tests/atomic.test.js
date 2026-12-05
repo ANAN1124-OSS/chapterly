@@ -385,6 +385,31 @@ test('ATOMIC-01：目录 fsync 失败不改变写盘结果，只留诊断日志'
   }
 });
 
+// A3-ATOMIC-01（第三轮审计·低）：目录 fsync 的「本平台不支持」记忆以前把 EACCES / EBADF 也算进去 ——
+// 某一次目录 open 因 ACL / 瞬时权限被拒，之后**全进程所有书、所有保存**都不再做 rename 后的目录 fsync
+//（断电 / 硬崩溃可能回退旧版本）。只有确定平台不支持的码才许记忆；「这一次这个路径失败」只记诊断。
+test('A3-ATOMIC-01：只有平台不支持的码才记忆，EACCES / EBADF 不关掉全进程目录 fsync', () => {
+  const fsSync = require('node:fs');
+  assert.equal(typeof atomic.isPlatformDirSyncUnsupported, 'function', '判定要收成一个可单测的纯函数');
+  for (const code of ['EPERM', 'EISDIR', 'EINVAL', 'ENOTSUP']) {
+    assert.equal(atomic.isPlatformDirSyncUnsupported(code), true, `${code} 是平台不支持，可以记忆`);
+  }
+  for (const code of ['EACCES', 'EBADF', 'EXDEV', 'ENOENT', 'EBUSY', '', null, undefined]) {
+    assert.equal(atomic.isPlatformDirSyncUnsupported(code), false, `${String(code)} 只是一次路径失败，不许关掉全进程目录 fsync`);
+  }
+  // 接线：catch 分支只调这个判定（不许再出现内联码表，尤其不许把 EACCES 写回去）。
+  const src = fsSync.readFileSync(path.join(__dirname, '..', 'core', 'atomic.js'), 'utf8');
+  assert.match(
+    src,
+    /if \(isPlatformDirSyncUnsupported\(err && err\.code\)\) dirSyncUnsupported = true;/,
+    'latch 必须走唯一判定'
+  );
+  // latch 清单本身不含一次性失败码（atomic.js 里 rename 重试的 RETRY_CODES 另有 EACCES，别误伤）
+  const latchList = /const DIR_SYNC_PLATFORM_UNSUPPORTED = new Set\(\[([^\]]*)\]\)/.exec(src);
+  assert.ok(latchList, 'latch 判定清单要能找到');
+  assert.equal(/EACCES|EBADF/.test(latchList[1]), false, 'latch 清单不许含 EACCES / EBADF');
+});
+
 test('反回退：core/storage.js 与 main.js 不许绕过原子写（不直接 writeFile / writeFileSync / createWriteStream）', async () => {
   const root = path.join(__dirname, '..');
   // GATE-03：按标识符边界扫，而不是子串 includes('fs.writeFile(')。旧写法会漏掉
@@ -411,4 +436,64 @@ test('反回退：core/storage.js 与 main.js 不许绕过原子写（不直接 
   // 写坏了直接丢掉整个暂存目录，不会污染任何已有书 / 章节。
   const importer = await fs.readFile(path.join(root, 'core', 'importer.js'), 'utf8');
   assert.ok(scanBypass(importer).length > 0, 'importer 的暂存写入是有意的（不改就不该动它）');
+});
+
+// A3U-04（第三轮审计·待确认）：临时文件用 'wx' 创建，撞名时 open 抛 EEXIST —— 旧实现的 catch
+// 无条件 unlink(tmp)，会把「不是我们创建的」同名文件删掉（名字带 pid + 时间 + 随机，概率极低，
+// 但删除动作不该建立在假设上）。修法：只有 open 真的成功过才允许清理自己的临时文件。
+function patchFsMethod(name, impl) {
+  const real = fs[name];
+  Object.defineProperty(fs, name, { value: impl, configurable: true, writable: true });
+  return () => Object.defineProperty(fs, name, { value: real, configurable: true, writable: true });
+}
+
+async function assertNoUnlinkOfForeignTmp(run) {
+  const opened = [];
+  const unlinked = [];
+  const realOpen = fs.open;
+  const realUnlink = fs.unlink;
+  const restoreOpen = patchFsMethod('open', async (target, flags, ...rest) => {
+    if (flags === 'wx') {
+      opened.push(String(target));
+      throw fsError('EEXIST');
+    }
+    return realOpen.call(fs, target, flags, ...rest);
+  });
+  const restoreUnlink = patchFsMethod('unlink', async (target, ...rest) => {
+    unlinked.push(String(target));
+    return realUnlink.call(fs, target, ...rest);
+  });
+  try {
+    await run();
+  } finally {
+    restoreOpen();
+    restoreUnlink();
+  }
+  assert.equal(opened.length, 1, '前提：临时文件确实走了 wx 创建');
+  const tmpPath = opened[0];
+  assert.equal(
+    unlinked.some((target) => path.resolve(target) === path.resolve(tmpPath)),
+    false,
+    'EEXIST 说明那个临时文件不是我们创建的：绝不许 unlink 别人同名的文件'
+  );
+  return tmpPath;
+}
+
+test('A3U-04：临时文件撞名（EEXIST）时不删别人同名的文件（整份写 / 流式写同口径）', async () => {
+  const dir = await mkTmp();
+  const target = path.join(dir, '书目.json');
+  await assertNoUnlinkOfForeignTmp(async () => {
+    await assert.rejects(
+      () => atomic.atomicWriteFile(target, '新内容', 'utf8'),
+      (err) => err.code === 'EEXIST'
+    );
+  });
+
+  const streamTarget = path.join(dir, '导出.txt');
+  await assertNoUnlinkOfForeignTmp(async () => {
+    await assert.rejects(
+      () => atomic.atomicWriteFileStream(streamTarget, async (write) => write('正文')),
+      (err) => err.code === 'EEXIST'
+    );
+  });
 });

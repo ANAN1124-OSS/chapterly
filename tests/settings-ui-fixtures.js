@@ -145,6 +145,8 @@ function build(options = {}) {
     renderDurationSettings: 0, renderWriteTimer: 0, applyWriteTimerConfig: 0, flushWriteTimer: 0,
     renderEditorMarks: 0, renderMarksMenu: 0, refreshShelf: 0,
     refreshSensitiveWordList: 0, refreshProofreadWordList: 0, pickSensitiveWords: [], pickProofreadWords: [],
+    // A4-SETTINGS-01：本窗口自己换书架根后的孤岛自查（{previousRoot, booksRoot} 记账）
+    ownRootChanges: [],
     applyEditorStyle: [], syncCaretParagraphFromConfig: 0, applySidebarWidth: [], loadCustomFont: [], applyChapterNumbering: [],
     logInfo: 0, sensitiveWordsInfo: 0, proofreadWordsInfo: 0, checkUpdate: 0, openUpdateDownload: 0, pickFolder: 0,
     previewSettings: []
@@ -195,6 +197,12 @@ function build(options = {}) {
     $: dom.$,
     state,
     api,
+    // A4-SETTINGS-01：真实 renderer.js 会把它接到 configChangeUi.handleOwnBooksRootChange；
+    // 单测只记调用参数（settings-ui 只在「真的换根」时调它）。
+    async onOwnBooksRootChange(info) {
+      calls.ownRootChanges.push(info);
+      return { handled: true, prompted: false };
+    },
     call: async (fn, ...args) => fn(...args),
     // 信息架构（分区 / 搜索 / 深链）纯逻辑；老用例不传 ia，模块退回一长条设置（行为不变）。
     // 五-L16（SS-06）的搜索用例要注入真 ia 才能覆盖「按作用域过滤搜索单位」。
@@ -207,7 +215,12 @@ function build(options = {}) {
       // 与 renderer.js 的 effectiveConfig 同口径：生效值 = 全局配置 + 当前书的覆盖（state.config 是缓存）
       effectiveConfig: () => ({ ...(state.globalConfig || state.config || {}), ...(state.bookDisplay || {}) }),
       applySidebarWidth(w) { calls.applySidebarWidth.push(w); },
-      async loadCustomFont(path, opts) { calls.loadCustomFont.push([path, opts]); return true; },
+      async loadCustomFont(path, opts) {
+      calls.loadCustomFont.push([path, opts]);
+      // A4-SETTINGS-02：可让指定路径「预览加载失败」（真实 loadCustomFont 失败会 clear 旧 face）
+      if (options.fontLoadFails && path === options.fontLoadFails) return false;
+      return true;
+    },
       readDisplayForm: () => options.displayForm || {
         editorFont: 'serif', editorFontSize: 18, editorLineHeight: 1.95, editorLetterSpacing: 0.02,
         editorPaddingX: 56, editorPageWidth: 0, editorPaper: 'paper', caretParagraph: false, caretParagraphColor: ''

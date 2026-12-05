@@ -231,8 +231,9 @@ const PATH_CHANNEL_ALLOWLIST = {
 test('IPC 清单：所有注册点都经 handle / handleBook，没有裸 ipcMain', () => {
   // 两个 handle 包装函数内部各一次；多出来的就是有人绕过包装直接注册
   assert.equal((MAIN_SOURCE.match(/ipcMain\.handle\(/g) || []).length, 2);
-  // app:close-ready / app:dirty 两个单向上报（不读盘、不带路径）
-  assert.equal((MAIN_SOURCE.match(/ipcMain\.on\(/g) || []).length, 2);
+  // app:close-ready / app:dirty 两个单向上报（不读盘、不带路径）；
+  // A4-CRASH-02 再加 app:close-asking / app:close-saving 两条关窗计时上报（同样不读盘、不带路径）。
+  assert.equal((MAIN_SOURCE.match(/ipcMain\.on\(/g) || []).length, 4);
   assert.ok(REGISTRATIONS.length >= 80, `注册点应有 80+，实际 ${REGISTRATIONS.length}`);
 });
 

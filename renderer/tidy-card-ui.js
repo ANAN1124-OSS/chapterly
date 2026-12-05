@@ -229,11 +229,25 @@
     }
   }
 
+  // A2-TIDY-01（中）：程序化写正文的唯一只读闸。readOnly 只挡键盘输入，execCommand 与 .value 赋值
+  // 都拦不住，所以「整理本章 / 套用排版 / 撤销整理」三条入口在发起前与真正写回前都要核一次：
+  // 载章 / 开书 / 整本整理在途时编辑区只读，这时写进去的字随后会被新章正文覆盖（假成功），
+  // 或让整本整理的 keep-edits 分支带着过期 mtime 进入下一次保存。
+  function editorWriteLocked() {
+    return editorEl.readOnly === true;
+  }
+
+  function refuseEditorWriteLocked() {
+    toast('编辑区正在载入或整理中（暂时只读），等它完成后再整理', 'warn');
+  }
+
   // 把整理结果写进编辑区：用 execCommand 走原生输入，保住 Ctrl+Z 的原生撤销链；
   // 失败再退回直接赋值。两条路都会触发 input → 标记未保存。
   // hint = { text: 整理前的正文, pos: 整理前光标位置 }，用来把光标映射回原来的位置。
   function insertFormattedText(text, hint, options) {
     const opts = options && typeof options === 'object' ? options : {};
+    // A2-TIDY-01：只读态一条也不许写（调用方已提前拦过一轮；弹层 / await 窗口里锁又落下的情况在这里兜底）。
+    if (editorWriteLocked()) return false;
     // 五-H7（TC-01）：整串替换前的最后一道身份闸。hint 是调用方「这次替换所依据的编辑区快照」：
     //   · apply / 一键整理 = 整理前的 (bookPath, chapterId, 正文)；
     //   · 撤销整理 = 撤销后应回的 (bookPath, chapterId, 正文)。
@@ -285,20 +299,62 @@
     return true;
   }
 
-  // 整理只动空白/标点，正文有效字符的顺序不变：按「第 N 个非空白字符」把光标映射回去，
-  // 避免整理/撤销后光标被拉回章首（长章里接着打字会插到全章最前面）。
-  function mapCaretPosition(sourceText, targetText, sourcePos) {
-    const contentBefore = String(sourceText).slice(0, Math.max(0, sourcePos));
-    const wanted = chaptersLib.countChars(contentBefore);
-    if (!wanted) return 0;
-    let count = 0;
-    for (let i = 0; i < targetText.length; i += 1) {
-      if (!/\s/.test(targetText[i])) {
-        count += 1;
-        if (count >= wanted) return i + 1;
+  // 整理只动空白 / 标点，正文有效字符的顺序不变：把光标按「第 N 个有效字符」映射回去，
+  // 避免整理 / 撤销后光标被拉回章首（长章里接着打字会插到全章最前面）。
+  // A2-TIDY-03（2026-11-26 审计）：以前按「非空白字符个数」计数 —— 省略号转换把 3 个以上的
+  // 英文句点压成 1 个「……」（两个码点），计数少了 1+，光标会右移到后面那个字之后
+  //（"他说...好" 整理成 "他说……好" 后落点从 4 变成 6）。现在先把正文切成「有效单元」：
+  // 一个普通字符算一个单元，连续的句点 / 省略号（"..." / "……"）整组算一个单元，
+  // 再按单元序号映射 —— 省略号无论 3 个点还是 2 个「…」，单元数一致，落点就一致。
+  function caretUnits(text) {
+    const units = [];
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      if (/\s/.test(ch)) { i += 1; continue; }
+      if (ch === '.' || ch === '…') {
+        let end = i;
+        while (end < text.length && text[end] === ch) end += 1;
+        // 只有 3+ 个英文句点或 2+ 个省略号才并成一个单元；单个 "." / "…" 仍按普通字符算
+        if ((ch === '.' && end - i >= 3) || (ch === '…' && end - i >= 2)) {
+          units.push({ end });
+          i = end;
+          continue;
+        }
       }
+      units.push({ end: i + 1 });
+      i += 1;
     }
-    return targetText.length;
+    return units;
+  }
+
+  function mapCaretPosition(sourceText, targetText, sourcePos) {
+    const source = String(sourceText == null ? '' : sourceText);
+    const target = String(targetText == null ? '' : targetText);
+    const pos = Math.max(0, Math.min(source.length, Number(sourcePos) || 0));
+    const sourceUnits = caretUnits(source);
+    let count = 0;
+    for (const unit of sourceUnits) {
+      if (unit.end <= pos) count += 1;
+      else break;
+    }
+    if (!count) return 0;
+    const targetUnits = caretUnits(target);
+    // 预期内的整理（空白 / 标点 / 省略号）不改变单元数；真的变了（未知改写）退回旧的
+    // 「第 N 个非空白字符」夹取，至少不会把光标丢到章首或越界。
+    if (sourceUnits.length !== targetUnits.length || count > targetUnits.length) {
+      const wanted = chaptersLib.countChars(source.slice(0, pos));
+      if (!wanted) return 0;
+      let seen = 0;
+      for (let i = 0; i < target.length; i += 1) {
+        if (!/\s/.test(target[i])) {
+          seen += 1;
+          if (seen >= wanted) return i + 1;
+        }
+      }
+      return target.length;
+    }
+    return targetUnits[count - 1].end;
   }
 
 
@@ -309,21 +365,29 @@
     while (state.formatUndo.length > MAX_FORMAT_UNDO) state.formatUndo.shift();
   }
 
-  // 当前章还能连续撤销几步：从栈顶往下，只有当第 N 步的 after 正好等于第 N-1 步的 before
-  // 时才真正连得上（中间如果手动改过字，链条就断了）。
-  function formatUndoSteps() {
+  // 当前章还能连续撤销几步：从栈顶往下扫描，别的书 / 别的章直接跳过（全书共享一条栈），
+  // 当前章的那些快照必须首尾相接（第 N 步的 after 等于第 N-1 步的 before，手改过字链条就断）。
+  // A2-TIDY-02（低）：旧实现「遇到别的书 / 章就 break」，于是 A 章整理 → 切 B 章整理 → 回 A 章时，
+  // A 的那一步既看不到也撤不了（大章的原生撤销栈可能已被清空，只剩手改）。现在跳过而不中断。
+  function scanFormatUndo() {
     const chapter = state.chapters[state.index];
-    if (!chapter) return 0;
+    if (!chapter) return { steps: 0, index: -1 };
     let steps = 0;
+    let topIndex = -1;
     let expected = editorEl.value;
     for (let i = state.formatUndo.length - 1; i >= 0; i -= 1) {
       const snap = state.formatUndo[i];
-      if (snap.bookPath !== state.bookPath || snap.chapterId !== chapter.id) break;
+      if (snap.bookPath !== state.bookPath || snap.chapterId !== chapter.id) continue;
       if (snap.after !== expected) break;
+      if (topIndex < 0) topIndex = i;
       steps += 1;
       expected = snap.before;
     }
-    return steps;
+    return { steps, index: topIndex };
+  }
+
+  function formatUndoSteps() {
+    return scanFormatUndo().steps;
   }
 
   function canUndoFormat() {
@@ -331,8 +395,16 @@
   }
 
   function undoFormat() {
-    if (!canUndoFormat()) return false;
-    const top = state.formatUndo[state.formatUndo.length - 1];
+    // A2-TIDY-02：撤销的是「当前章连得上的那一步」，可能不在栈顶（中间夹着别的章）——
+    // 判定与移除都按下标，不再无脑 pop 栈顶。
+    const scan = scanFormatUndo();
+    if (scan.index < 0) return false;
+    // A2-TIDY-01：只读态不写正文（下面 insertFormattedText 还有一道兜底，这里提前给出准确的提示）。
+    if (editorWriteLocked()) {
+      refuseEditorWriteLocked();
+      return false;
+    }
+    const top = state.formatUndo[scan.index];
     const caret = editorEl.selectionStart || 0;
     // 五-H7（TC-01）：写回前再核一次书 / 章 / 正文快照（insertFormattedText 的身份闸）；
     // 通过后才弹出快照——被拒绝时这一步仍可重试，不会白丢撤销退路。
@@ -346,7 +418,7 @@
       toast('正文刚改过，这次撤销没有套用', 'warn');
       return false;
     }
-    state.formatUndo.pop();
+    state.formatUndo.splice(scan.index, 1);
     toast('已撤销整理（仍在编辑区，未写盘）');
     return true;
   }
@@ -360,6 +432,11 @@
     if (!state.bookPath || state.index < 0) {
       toast('先打开一本书的章节再整理', 'warn');
       return { ok: false, reason: 'no-book' };
+    }
+    // A2-TIDY-01：只读态（载章 / 开书 / 整本整理在途）连 IPC 都不发，别做一轮注定被覆盖的整理。
+    if (editorWriteLocked()) {
+      refuseEditorWriteLocked();
+      return { ok: false, reason: 'locked' };
     }
     if (formatChapterRunning) return { ok: false, reason: 'busy' };
     const before = editorEl.value;
@@ -408,6 +485,11 @@
 
   async function applyFormatToEditor() {
     if (!state.bookPath || state.index < 0) return;
+    // A2-TIDY-01：只读态（套用按钮点得动，但载章 / 开书 / 整本整理在途）不写正文、不报成功。
+    if (editorWriteLocked()) {
+      refuseEditorWriteLocked();
+      return { ok: false, reason: 'locked' };
+    }
     const before = editorEl.value;
     const beforeCaret = editorEl.selectionStart || 0;
     if (!String(before == null ? '' : before).trim()) {

@@ -331,6 +331,34 @@ test('undoFormat：没有可撤销返回 false；有则把 before 写回编辑�
   assert.deepEqual(ctx.calls.fallbackWrites, [], '撤销整理的回退不该记兜底快照');
 });
 
+// A2-TIDY-01（中）：readOnly 只挡键盘输入，execCommand / .value 赋值都拦不住。载章 / 开书 / 整本整理
+// 在途时编辑区只读，旧实现只核书 / 章 / 正文快照就写回 —— 整理结果随后被新章正文覆盖（假成功），
+// keep-edits 分支还会带着过期 mtime 进入下一次保存。三条入口都必须自己过只读闸。
+test('A2-TIDY-01：编辑区只读时整理本章 / 套用排版 / 撤销整理都不写正文、不报成功', async () => {
+  const ctx = build({ text: 'B' });
+  ctx.editorEl.readOnly = true;
+
+  const current = await ctx.ui.formatCurrentChapterFromConfig();
+  assert.deepEqual(current, { ok: false, reason: 'locked' });
+  const applied = await ctx.ui.applyFormatToEditor();
+  assert.deepEqual(applied, { ok: false, reason: 'locked' });
+  assert.deepEqual(ctx.calls.formatText, [], '只读时连格式化 IPC 都不发');
+  assert.equal(ctx.editorEl.value, 'B', '正文一个字都不许动');
+  assert.equal(ctx.calls.onEditorInput, 0, '没有写入就不该触发输入处理');
+  assert.ok(
+    ctx.calls.toast.some(([message, kind]) => kind === 'warn' && /只读/.test(message)),
+    '要明确告诉作者「暂时只读」，不能报成功'
+  );
+  assert.equal(ctx.state.formatUndo.length, 0, '被拒的入口不许压撤销栈');
+
+  // 撤销整理：栈里本来有可回退的一步，但只读态同样不许写正文
+  ctx.state.formatUndo = [{ bookPath: '/书库/书甲', chapterId: 'c1', before: 'A', after: 'B' }];
+  assert.equal(ctx.ui.canUndoFormat(), true);
+  assert.equal(ctx.ui.undoFormat(), false);
+  assert.equal(ctx.editorEl.value, 'B');
+  assert.equal(ctx.state.formatUndo.length, 1, '没写成就不能弹掉撤销步骤');
+});
+
 // ---------- R1（三审）：整理本章的整章级大段写入走渲染层统一 bulk 通道 ----------
 test('R1（三审）：整理本章 >2 万字走统一 bulk 通道（不再 execCommand）；撤销整理的回退传 record:false', async () => {
   const before = '字'.repeat(20001);
@@ -412,6 +440,30 @@ test('formatCurrentChapterFromConfig：成功 → 写编辑区、压撤销栈、
   assert.deepEqual(ctx.calls.fallbackWrites, [
     { before: '第一段  文字', after: '第一段文字', start: 3, label: '整理本章' }
   ]);
+});
+
+test('A2-TIDY-03：省略号转换后光标映射到省略号之后（不再右移到下一个字之后）', async () => {
+  const format = require('../core/format');
+  const ctx = build({
+    text: '他说...好',
+    caret: 5, // 光标在「他说...」之后
+    config: { formatOptions: { indent: 'none', ellipsis: true } },
+    formatText: (text, options) => {
+      const res = format.formatText(text, options);
+      return { changed: res.text !== text, text: res.text, stats: res.stats };
+    }
+  });
+  const res = await ctx.ui.formatCurrentChapterFromConfig();
+  assert.equal(res.ok, true);
+  assert.equal(ctx.editorEl.value, '他说……好', '用例前提：省略号真的被转换');
+  // 「他」「说」各 1 个码点，省略号「……」2 个码点 → 光标应落在 4。
+  // 修复前按非空白计数（源 5 个、目标 4 个）会落到 6（「好」之后）。
+  assert.equal(ctx.editorEl.selectionStart, 4);
+  assert.deepEqual(ctx.calls.scrollCaretIntoView, [4]);
+  // 撤销整理（目标回到带 3 个点的原稿）同样要落在省略号之后，而不是停在中间两个点上。
+  assert.equal(ctx.ui.undoFormat(), true);
+  assert.equal(ctx.editorEl.value, '他说...好');
+  assert.equal(ctx.editorEl.selectionStart, 5, '撤销后光标落在原省略号之后');
 });
 
 test('formatCurrentChapterFromConfig：整理期间正文被改 / 换书换章 → 结果作废，不给编辑区写入', async () => {
@@ -877,4 +929,20 @@ test('applyFormatToEditor：记规则失败也不污染 state.config（全局写
   assert.equal(ctx.editorEl.value, '第一段文字', '记不住规则不影响整理');
   assert.deepEqual(ctx.state.config, before, '写全局失败时生效值不许动');
   assert.equal(ctx.state.globalConfig, globalConfig, '全局配置也不许假写');
+});
+
+// A2-TIDY-02（低）：「撤销上次整理」是全书共享栈，可用性以前只认栈顶连续段 —— A 章整理 → 切 B 章整理
+// → 回 A 章，A 的那一步既看不到也撤不了。现在跳过别的书 / 章找当前章连得上的那一步，按下标移除。
+test('A2-TIDY-02：A→B→A 之后 A 章的整理步骤仍可见、可撤销（不动 B 的快照）', () => {
+  const ctx = build({ text: 'B' });
+  ctx.state.formatUndo = [
+    { bookPath: '/书库/书甲', chapterId: 'c1', before: 'A', after: 'B' },
+    { bookPath: '/书库/书甲', chapterId: 'c2', before: 'X', after: 'Y' }
+  ];
+  assert.equal(ctx.ui.formatUndoSteps(), 1, 'A 章的 1 步仍算得出来（旧实现被 B 章截断成 0）');
+  assert.equal(ctx.ui.canUndoFormat(), true);
+  assert.equal(ctx.ui.undoFormat(), true);
+  assert.equal(ctx.editorEl.value, 'A', '写回 A 章自己的 before');
+  assert.deepEqual(ctx.state.formatUndo, [{ bookPath: '/书库/书甲', chapterId: 'c2', before: 'X', after: 'Y' }], 'B 的快照原样保留');
+  assert.equal(ctx.ui.formatUndoSteps(), 0, '撤完 A 后再看 A：没有可撤的了');
 });

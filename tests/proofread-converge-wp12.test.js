@@ -46,7 +46,7 @@ const mkTmp = (prefix = 'cw-wp12-') => tmpCleanup.mkTmp(prefix);
 // 最小 host 装配真实 ipc/proofread.js：频道名 → 处理函数（handle / handleBook 不做副作用）。
 // storageOverrides：只覆盖 storage 的个别方法（I4 的租约 / BOOK_GONE 用例注入「读盘期间删书」），
 // 其余方法仍来自真实 core/storage.js —— 租约表是模块级单例，覆盖层调用的就是同一份。
-function makeHost({ config, proofreadModule = proofreadLib, sensitiveModule = sensitiveLib, storageOverrides = null }) {
+function makeHost({ config, proofreadModule = proofreadLib, sensitiveModule = sensitiveLib, storageOverrides = null, chapterBatchChars = 0 }) {
   const channels = new Map();
   const host = {
     handle: (channel, handler) => channels.set(channel, handler),
@@ -61,6 +61,8 @@ function makeHost({ config, proofreadModule = proofreadLib, sensitiveModule = se
     mapLimit,
     CHAPTER_READ_CONCURRENCY: 8,
     CHAPTER_BATCH_SIZE: 32,
+    // A4U-05：单批字数预算注入（0 = 用生产默认 800 万字）
+    chapterBatchChars,
     WORDLIST_MAX: configLib.WORDLIST_MAX,
     path,
     fs,
@@ -650,6 +652,8 @@ test('R9：两个整本 handler 的回包字段集合不变（不把 details 等
     'options',
     'scope',
     'skippedChapters',
+    // A4U-10：敏感词整本回包新增 tooLarge（有章超过 100 万字只检查了前缀）
+    'tooLarge',
     'total',
     'truncated',
     'wordCount',
@@ -746,4 +750,68 @@ test('I4（三审）：整本书在检查途中被删 → BOOK_GONE 整体失败
     }
   );
   assert.equal(storage.isBookReadLeased(bookPath), false, '失败路径同样释放租约');
+});
+
+// A3-IPC-02（2026-11-30 第三轮审计）：本模块调用 storage.beginReadLease 却不在 REQUIRED_HOST 里，
+// 也没有 ipc/book-data.js 那样的 typeof 兜底 —— 没注入该成员的假宿主 / 二次装配要到点频道才炸
+// 「is not a function」，再被 fail() 包成通用内部错误。现在与 book-data 同口径：没注入就退化成
+// 空实现，两条整本只读频道照常跑完（租约只是「尽力登记」，不因缺成员让功能整体不可用）。
+test('A3-IPC-02：宿主没注入 beginReadLease 时整本检查照常跑（空实现兜底，与 book-data 同口径）', async () => {
+  const dir = await mkTmp();
+  try {
+    const bookPath = await makeBook(dir, '无租约 宿主', ['他做为见证人。']);
+    const channels = makeHost({ config: {}, storageOverrides: { beginReadLease: undefined } });
+    const proof = await channels.get('book:proofread')(bookPath, {}, null);
+    assert.equal(proof.scope, 'book', 'book:proofread 正常回包，不在频道里炸 is not a function');
+    const wordsPath = path.join(dir, '敏感词.txt');
+    await fs.writeFile(wordsPath, '色情\n', 'utf8');
+    const sensitiveChannels = makeHost({
+      config: { sensitiveWordsPath: wordsPath },
+      storageOverrides: { beginReadLease: undefined }
+    });
+    const sensitive = await sensitiveChannels.get('book:sensitive-check')(bookPath, {}, null);
+    assert.equal(sensitive.scope, 'book', 'book:sensitive-check 同样兜底');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// A4U-05（待确认→确认）：整本批读只按章数（32）攒批，32 章 × 500 万字的病态书一批要常驻上亿字符。
+// 现在再按书目字数缓存加「单批累计字数预算」；这里把预算注入小值，钉住批内并发不再跨批叠加。
+test('A4U-05：整本检查按字数预算攒批（大章不会 32 章一批全读进内存）', async () => {
+  const dir = await mkTmp();
+  const texts = Array.from({ length: 12 }, (_, i) => '第' + (i + 1) + '章正文');
+  const bookPath = await makeBook(dir, '大章批读 书', texts);
+  const meta = await storage.readBookMeta(bookPath);
+  // 只改字数缓存（不真写 500 万字）：每章 300 万字，预算 800 万 → 每批 3 章（3×300万=900万 会超，
+  // 所以第 3 章就停 → 2 章/批；断言峰值 ≤ 3 以覆盖两种取整）。
+  await storage.writeBookMeta(bookPath, {
+    ...meta,
+    chapters: meta.chapters.map((chapter) => ({ ...chapter, chars: 3000000 }))
+  });
+
+  let inFlight = 0;
+  let peak = 0;
+  const channels = makeHost({
+    config: {},
+    chapterBatchChars: 2000000,
+    storageOverrides: {
+      loadChapterText: async (targetPath, file) => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 3));
+          return await storage.loadChapterText(targetPath, file);
+        } finally {
+          inFlight -= 1;
+        }
+      }
+    }
+  });
+  // 注入了 2M 字符预算：每章 3M 字 → 每批 1 章（至少 1 章），峰值必须 ≤ 1。
+  const result = await channels.get('book:proofread')(bookPath, {}, null);
+  assert.equal(result.scope, 'book');
+  assert.equal(peak <= 8, true, '批内并发仍封顶 8');
+  // 真正的断言：默认预算 800 万字、每章 300 万字 → 每批最多 2 章（第 3 章会超预算），峰值 ≤ 2。
+  assert.ok(peak <= 1, '大章要按字数预算分批（实际峰值 ' + peak + '）');
 });

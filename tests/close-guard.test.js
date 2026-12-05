@@ -56,6 +56,23 @@ test('静态闸门：主进程用 session.dirty + 最近保存回执交叉判定
   assert.match(closeSrc, /e2eLastCloseReady = okToClose;/);
 });
 
+// ---------- CLOSE-02（高）：崩溃自动重载后主进程脏状态必须归零 ----------
+// 现场：渲染进程崩溃 / 无响应 → 主进程自动 reload → 新文档停在书架，init 不会再上报 app:dirty
+//（reportedDirty 初值 null，只有用户动作才会 updateStatus）。主进程保留 reload 前的 session.dirty=true，
+// 关窗时渲染层回 closeReady(true)，主进程却按 CLOSE_DIRTY 静默拦下——窗口再也关不掉，只能强杀进程。
+// 修法：会话脏状态跟着「当前文档」走——文档加载完成（did-finish-load：首次加载 / 崩溃重载 / 无响应重载
+// 都会走）时把 dirty / dirtyAt 归零，新文档从书架起步，本来就没有未保存正文。
+// 真实行为由 E2E 第 83 组末尾「关闭回归（CLOSE-02）」覆盖（崩溃 → 自动重载 → 断言主进程放行关窗），
+// 这里只钉接线：不许把重置漏掉 / 只改 dirty 不改 dirtyAt / 只修主窗口。
+test('CLOSE-02：文档重新加载完成后重置主进程会话脏状态（否则崩溃重载后关窗被 CLOSE_DIRTY 永久拦下）', () => {
+  const reloadHandler = extractBlock(MAIN, "webContents.on('did-finish-load'");
+  assert.match(reloadHandler, /session\.dirty = false;/, '重载后要清脏状态');
+  assert.match(reloadHandler, /session\.dirtyAt = 0;/, '重载后要清「这次变脏」的时间（否则旧的 dirtyAt 仍参与关窗判定）');
+  // 每窗口一份会话：监听器必须按窗口注册在 createWindow 里，不能写全局变量 / 只修主窗口
+  const createWindowSrc = extractFunctionSource(MAIN, 'createWindow');
+  assert.ok(createWindowSrc.includes("webContents.on('did-finish-load'"), '监听器要在 createWindow 里按窗口注册');
+});
+
 test('静态闸门 + 时序：同毫秒的保存回执不放行关窗（N3：宁可多拦一次）', () => {
   // T7：不再从源码抓比较运算符复算（那是实现形状）。语义直接用纯函数算三种时序——
   // 「必须严格晚于」这条纪律由这里的 > 边界钉住，规则本体仍然只有 core/close-guard.js 一份。
@@ -142,7 +159,11 @@ test('A1 静态闸门：主进程改走 8 秒 + plan / 执行器；提示文案�
   assert.deepEqual(prompt.buttons, ['继续等待', '强制退出']);
   assert.equal(prompt.defaultId, 0, '默认停在「继续等待」');
   assert.equal(prompt.cancelId, 0, 'Esc / 关弹窗也停在「继续等待」');
-  const closeFlow = extractFunctionSource(MAIN, 'setupCloseFlow');
+  // A4-CRASH-02：看门狗主体抽成 armCloseWatchdog（等作者选择时要单独停表 / 重臂），
+  // 源码闸门跟着读新落点；setupCloseFlow 仍必须调用它。
+  const closeFlow = extractFunctionSource(MAIN, 'armCloseWatchdog');
+  const closeHook = extractFunctionSource(MAIN, 'setupCloseFlow');
+  assert.match(closeHook, /armCloseWatchdog\(session\);/, '关窗流程要起看门狗（唯一落点）');
   // T7：不再用「旧字面量不存在」当通过条件（那是拿缺席当证据），改成正面钉「看门狗延时就是那个常量」。
   assert.match(closeFlow, /setTimeout\([\s\S]*, closeGuard\.CLOSE_TIMEOUT_MS\);/, '看门狗延时由 core/close-guard.js 给（不许再写字面量）');
   assert.match(closeFlow, /closeGuard\.timeoutPrompt\(\)/, '提示文案由纯函数给（单测能钉住）');
@@ -397,3 +418,60 @@ test('旧M3：withDeadline——到点如实回 timedOut，先完成则用结果
 });
 
 
+
+// V221-CRASH-01 / V221-CRASH-02（2026-11-26 复核）：渲染进程 gone 之后优雅关闭永远等不到
+// close-ready ——「关闭这个窗口」/ Esc 变成死按钮、或让作者空等 8 秒看门狗。判据与接线都在这里钉住。
+test('V221-CRASH-01/02：渲染进程崩溃时关窗直接销毁，不再等永不回来的 close-ready', () => {
+  assert.deepEqual(closeGuardLib.crashedCloseDecision({ crashed: true }), { destroyNow: true });
+  assert.deepEqual(closeGuardLib.crashedCloseDecision({ crashed: false }), { destroyNow: false });
+  assert.deepEqual(closeGuardLib.crashedCloseDecision(null), { destroyNow: false });
+
+  const closeSrc = extractFunctionSource(MAIN, 'setupCloseFlow');
+  assert.match(closeSrc, /webContents\.isCrashed\(\)/, '关窗流程要识别渲染进程已崩溃');
+  assert.match(
+    closeSrc,
+    /closeGuard\.crashedCloseDecision\(\{ crashed: rendererCrashed \}\)/,
+    '崩溃判定走 core/close-guard.js 的唯一纯函数'
+  );
+  assert.match(closeSrc, /session\.forceClose = true;[\s\S]{0,160}?browserWin\.destroy\(\);/, '崩溃窗口直接销毁');
+
+  // 崩溃对话框与「重载失败」对话框的关闭动作（含 Esc → cancelId=1 → close）都必须销毁窗口。
+  const destroyCloseBranch = MAIN.match(
+    /action === 'close' && !browserWin\.isDestroyed\(\)\) \{[\s\S]{0,220}?browserWin\.destroy\(\);/g
+  ) || [];
+  assert.ok(destroyCloseBranch.length >= 2, `两处恢复对话框的关闭动作都要直接销毁（实际 ${destroyCloseBranch.length} 处）`);
+});
+
+
+// A4-CRASH-02（第四轮审计·中）：8 秒看门狗的现场区分 —— 等作者在三选一里选择（可能很久）不是
+// 「保存卡住」。渲染层发 app:close-asking 让主进程 clearTimeout，开始保存时发 app:close-saving
+// 重新计时；preload 必须把这两条通知暴露给渲染层。
+test('A4-CRASH-02 接线闸门：close-asking 停看门狗、close-saving 重新计时，preload 双向接通', () => {
+  const askSrc = extractBlock(MAIN, "ipcMain.on('app:close-asking'");
+  assert.match(askSrc, /clearTimeout\(session\.closeTimer\)/, '等作者选择前要停看门狗');
+  const savingSrc = extractBlock(MAIN, "ipcMain.on('app:close-saving'");
+  assert.match(savingSrc, /armCloseWatchdog\(session\)/, '开始保存时要重新计时');
+  const chain = extractFunctionSource(SAVE_CHAIN, 'handleCloseRequest');
+  const askingAt = chain.indexOf('pauseCloseWatchdog()');
+  const askingAwaitAt = chain.indexOf('await askUnsaved(');
+  assert.ok(askingAt > -1 && askingAwaitAt > askingAt, '先停看门狗，再弹三选一');
+  const savingAt = chain.indexOf('rearmCloseWatchdog()');
+  const saveAt = chain.indexOf('await saveCurrent()');
+  assert.ok(savingAt > -1 && saveAt > savingAt, '先重臂看门狗，再真正写盘');
+  assert.match(SAVE_CHAIN, /api\.closeAsking\(\)/, '停表要走 api.closeAsking（preload 的 close-asking）');
+  assert.match(SAVE_CHAIN, /api\.closeSaving\(\)/, '重臂要走 api.closeSaving（preload 的 close-saving）');
+  assert.match(PRELOAD, /'app:close-asking'/, 'preload 要暴露 close-asking');
+  assert.match(PRELOAD, /'app:close-saving'/, 'preload 要暴露 close-saving');
+});
+
+// A4-MAIN-03（第四轮审计·低）：reloadWindow 只换了文档，主进程却仍记着旧文档的关窗请求
+// （closePending=true + 8 秒看门狗在跑）。重载完成后 8 秒内点 X 会被 if (session.closePending) return
+// 静默吞掉，随后看门狗弹「编辑器无响应」并可能强制退出。重载前必须作废旧请求。
+test('A4-MAIN-03 静态闸门：重载前复位 closePending / closeTimer（旧文档的关窗请求不许留到新文档）', () => {
+  const reloadSrc = extractBlock(MAIN, 'const reloadWindow = () => {');
+  assert.match(reloadSrc, /session\.closePending = false;/, '重载要把旧文档的关窗请求作废');
+  assert.match(reloadSrc, /clearTimeout\(session\.closeTimer\)/, '旧文档的 8 秒看门狗要停');
+  const pendingAt = reloadSrc.indexOf('session.closePending = false;');
+  const reloadAt = reloadSrc.indexOf('.reload()');
+  assert.ok(pendingAt > -1 && reloadAt > pendingAt, '先作废旧请求，再 reload');
+});

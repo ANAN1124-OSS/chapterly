@@ -70,6 +70,13 @@
         $('find-summary').textContent = replaceOneGuard.staleHint('loading');
         return { ok: false, code: 'STALE_TARGET', reason: 'loading' };
       }
+      // A4-PANEL-01（第四轮审计·低）：整本替换 / 整理在途时编辑区被长操作锁成只读，但只读拦不住
+      // .value 赋值 —— 这时替换会把编辑区写脏，回执走 keep-edits，下一次 Ctrl+S 会把刚写盘的整本
+      // 替换结果静默回退。与插入守卫同口径：只读时直接拒绝（不动焦点、不发 findNext、不写正文）。
+      if (editorEl.readOnly === true) {
+        $('find-summary').textContent = '整本替换 / 整理正在进行，编辑区暂时只读；等它结束再替换这一处';
+        return { ok: false, code: 'STALE_TARGET', reason: 'readonly' };
+      }
       // 活绑定：E2E 通过测试钩子把 findNext 换成带延迟的实现，create 时就解构会拿到 null 的旧快照。
       const testFindNext = getTestFindNext();
       // 发起查找时拍下「这本书 + 这一章 + 这版正文」：findNext 回执迟到（切章 / 换书 / 改正文）就整段作废。
@@ -111,13 +118,16 @@
       }
       editorEl.focus();
       editorEl.setSelectionRange(match.index, match.index + match.length);
+      // A2-REPLACEON-01（2026-11-26 审计）：execCommand 的返回值不可信 —— 焦点被抢 / 输入法异常时
+      // 会报 true 但编辑区没变。以「编辑区实际内容 === 预期结果」为准：不一致就按预期兜底写入并
+      // 记一次性快照；摘要也只按真实内容报「已替换」。
+      const expected =
+        text.slice(0, match.index) + replacement + text.slice(match.index + match.length);
       const inserted = replaceEditorTextNative(replacement);
       let fallbackUsed = false;
-      if (!inserted) {
-        // 极端兜底：execCommand 不可用时手动拼接（会丢原生撤销链，但不会丢内容）
-        const current = editorEl.value;
-        editorEl.value =
-          current.slice(0, match.index) + replacement + current.slice(match.index + match.length);
+      if (!inserted || editorEl.value !== expected) {
+        // 极端兜底：execCommand 不可用 / 报 true 却没生效时手动拼接（会丢原生撤销链，但不会丢内容）
+        editorEl.value = expected;
         fallbackUsed = true;
       }
       onEditorInput();
@@ -125,6 +135,8 @@
       if (fallbackUsed) {
         recordFallbackWrite({ before: text, after: editorEl.value, start: match.index, label: '替换这一处' });
       }
+      // 替换是否真的生效只认编辑区内容（不再依赖 execCommand 的返回值）。
+      const replaced = editorEl.value === expected;
 
       // 选中下一处，方便连续替换
       let next = null;
@@ -157,9 +169,11 @@
       const truncated = Boolean(picked.truncated);
       const totalLabel = truncated ? `${picked.total}+` : String(picked.total);
       const truncatedHint = truncated ? '（本章命中超过单章上限 5000 处，只统计 / 处理前 5000 处）' : '';
-      $('find-summary').textContent =
-        `已替换第 ${picked.index + 1}/${totalLabel} 处（未保存：Ctrl+S 写盘，Ctrl+Z 可撤销）${nextHint}${truncatedHint}`;
-      return { ok: true, index: picked.index, total: picked.total, truncated, hasNext: locate.index != null };
+      const doneText = replaced
+        ? `已替换第 ${picked.index + 1}/${totalLabel} 处（未保存：Ctrl+S 写盘，Ctrl+Z 可撤销）`
+        : '这次替换没有生效（编辑区内容没有变化），请再试一次';
+      $('find-summary').textContent = `${doneText}${nextHint}${truncatedHint}`;
+      return { ok: replaced, index: picked.index, total: picked.total, truncated, hasNext: locate.index != null };
     }
 
     // 只暴露入口（与搬前等价：编排器里同名转发）。不要在渲染层再长第二份（tests/replace-one-ui.test.js 的机器清单会红）。

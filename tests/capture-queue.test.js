@@ -236,6 +236,24 @@ test('静态闸门：队列模块不碰 fs / DOM / 日志 / Electron / 定时器
   assert.equal(/chars[:=]\s*source\.length/.test(source), false, 'chars 不许再是 source.length（含空白长度）');
 });
 
+// A4-TEXT-01（第四轮审计·低）：两个 too-large 分支原因不同 —— 字数超单条上限 / 原文（含空行空格）
+// 超队列缓冲预算。调用方要能分辨才能给出正确提示（旧实现都只说「N 字超过单条上限」，原文超长时
+// 提示与事实矛盾，建议的 Ctrl+Alt+V 也必然失败）。
+test('A4-TEXT-01：两个 too-large 分支带不同的 tooLongBy（chars / raw）', () => {
+  const byChars = queueLib.createCaptureQueue({ maxEntryChars: 10, maxTotalChars: 100 });
+  const charsResult = byChars.add('字'.repeat(11));
+  assert.equal(charsResult.reason, 'too-large');
+  assert.equal(charsResult.tooLongBy, 'chars', '去掉空白后超单条上限 → chars');
+  assert.equal(charsResult.chars, 11);
+
+  const byRaw = queueLib.createCaptureQueue({ maxEntryChars: 10, maxTotalChars: 30 });
+  const rawResult = byRaw.add('字' + ' '.repeat(50));
+  assert.equal(rawResult.reason, 'too-large');
+  assert.equal(rawResult.tooLongBy, 'raw', '正文字数没超、原文长度超缓冲预算 → raw');
+  assert.equal(rawResult.chars, 1);
+  assert.ok(rawResult.rawLength > 30);
+});
+
 test('单条原文比队列总量还大：直接按 too-large 拒（不许 added:true 之后被自己淘汰掉）', () => {
   const queue = queueLib.createCaptureQueue({ maxTotalChars: 100, maxEntryChars: 1000 });
   // 字数 50 在单条上限内，但原文 250 > 队列总量 100：放进去会被 evictOverflow 立刻丢掉

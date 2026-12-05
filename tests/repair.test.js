@@ -104,6 +104,36 @@ test('无 txt 时重建出 0 章书（不产生章节记录，书目可读）', 
   assert.equal(await fs.access(bookPath).then(() => true, () => false), true);
 });
 
+// REPAIR-01（2026-11-26 审计）：书文件夹被外部删掉（同步盘移走 / 资源管理器删除 / 挂载点掉线）后
+// 「从目录重建」必须如实失败。旧实现：listTxtFiles 把 ENOENT 吞成「0 章」（0 章是 2026-11-25 起的
+// 合法状态），换书目的写盘又默认 ensureDir —— 结果是 mkdir 把整个书文件夹重建出来、写一份只有
+// 书目.json 的影子书，界面还报「已重建书目：0 章」。作者以为修好了，实际正文早已跟着目录一起不在了。
+test('REPAIR-01：书文件夹已被外部删掉时拒绝重建，不凭空造影子书', async () => {
+  const root = await mkTmp();
+  const bookPath = path.join(root, '被外部删掉的书');
+  await fs.mkdir(bookPath);
+  await fs.writeFile(path.join(bookPath, '001-起风.txt'), '起风正文', 'utf8');
+  await fs.writeFile(path.join(bookPath, '书目.json'), '{ 坏掉的书目', 'utf8');
+  await fs.rm(bookPath, { recursive: true, force: true });
+
+  await assert.rejects(
+    () => repair.rebuildFromFiles(bookPath),
+    (err) => {
+      assert.ok(err instanceof storage.StorageError, '要给作者看得懂的 StorageError，不是裸 ENOENT');
+      assert.equal(err.code, 'BOOK_DIR_MISSING');
+      assert.match(err.message, /文件夹已经不在了/);
+      return true;
+    },
+    '书文件夹已经不在时不许报「重建成功」'
+  );
+  // 一个字节都不写：目录不许被 mkdir 回来（否则书架会多出一本 0 章的影子书，正文却还在别处）
+  assert.equal(
+    await fs.access(bookPath).then(() => true, () => false),
+    false,
+    '书文件夹不许被重建出来'
+  );
+});
+
 test('从 .bak 恢复：坏掉的书目换成上一版，坏文件被保留', async () => {
   const root = await mkTmp();
   const { path: bookPath } = await storage.createBook(root, '恢复测试');
@@ -134,18 +164,20 @@ test('CSTO-B-02：.bak 存在但读不了 → BAK_READ_FAILED，不误报「没�
   await storage.renameBook(bookPath, '读不了的备份-第二版'); // 结构性写盘生成 .bak
   const bakPath = path.join(bookPath, '书目.json.bak');
   await fs.access(bakPath); // 用例前提：备份确实在
-  const realReadFile = fs.readFile;
-  fs.readFile = async (file, ...rest) => {
-    if (String(file) === bakPath) {
-      throw Object.assign(new Error(`EBUSY: resource busy or locked, open '${file}'`), { code: 'EBUSY' });
+  const realOpen = fs.open;
+  // STORAGE-01 起 .bak 走「同句柄读」（open → fstat → 同一句柄 readFile），注入点随实现挪到 open：
+  // 模拟的还是同一件事 —— 备份文件在、只是被杀软 / 同步盘占着，打开就 EBUSY。
+  fs.open = async (target, ...rest) => {
+    if (String(target) === bakPath) {
+      throw Object.assign(new Error(`EBUSY: resource busy or locked, open '${target}'`), { code: 'EBUSY' });
     }
-    return realReadFile(file, ...rest);
+    return realOpen(target, ...rest);
   };
   let failed = null;
   try {
     failed = await repair.restoreFromBak(bookPath).then(() => null, (err) => err);
   } finally {
-    fs.readFile = realReadFile;
+    fs.open = realOpen;
   }
   assert.ok(failed, '读不了 .bak 必须明确报错');
   assert.equal(failed.code, 'BAK_READ_FAILED', '不许冒充 NO_BAK');
@@ -481,4 +513,89 @@ test('RECOV-01：旧崩溃现场（.repair-meta.json 还在、书目.json 缺失
   await fs.writeFile(path.join(broken, '.repair-meta.json'), '{ 不是合法 JSON', 'utf8');
   await assert.rejects(() => storage.readBookMeta(broken), (err) => err.code === 'NO_BOOK');
   assert.equal(await storage.exists(path.join(broken, '书目.json')), false, '坏临时文件不许被当成书目写出去');
+});
+
+// A2-REPAIR-02（低 / 中置信）：读路径的 RECOV-01 对账会在 readBookMeta 里直接写书目、不核身份：
+// 写之前书目已经被另一路修复补回来时，旧临时文件会把刚完成的新结果静默替换掉；临时文件也没有
+// 32 MB 闸门（被外部换成超大文件会整份读进主进程内存）。
+test('A2-REPAIR-02：恢复写盘前书目已出现 → 放弃恢复并重读（旧残留不覆盖新结果）', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await storage.createBook(root, '旧标题');
+  const metaPath = path.join(bookPath, '书目.json');
+  const tempPath = path.join(bookPath, '.repair-meta.json');
+  const oldRaw = await fs.readFile(metaPath, 'utf8');
+  await fs.writeFile(tempPath, oldRaw, 'utf8');
+  await fs.rm(metaPath);
+  // 「另一路修复刚好完成」：读路径在写回旧临时文件之前，书目重新出现（改标题的新版）
+  const fresh = JSON.parse(oldRaw);
+  fresh.title = '新标题';
+  const realStat = fs.stat;
+  let planted = false;
+  fs.stat = async (target, ...rest) => {
+    if (!planted && path.resolve(String(target)) === path.resolve(metaPath)) {
+      planted = true;
+      await fs.writeFile(metaPath, `${JSON.stringify(fresh, null, 2)}\n`, 'utf8');
+      return realStat(metaPath, ...rest);
+    }
+    return realStat(target, ...rest);
+  };
+  try {
+    const read = await storage.readBookMeta(bookPath);
+    assert.equal(planted, true, '前提：恢复流程真的走到了「写前再看一眼书目」');
+    assert.equal(read.title, '新标题', '不许拿旧临时文件覆盖已经出现的新书目');
+  } finally {
+    fs.stat = realStat;
+  }
+  assert.equal(await storage.exists(tempPath), true, '放弃恢复时旧临时文件保留（留给人工排查）');
+});
+
+test('A2-REPAIR-02：修复临时文件超过 32 MB 不整份读进内存（按 NO_BOOK 处理）', async () => {
+  const root = await mkTmp();
+  const { path: bookPath, meta } = await storage.createBook(root, '超大临时文件');
+  const metaPath = path.join(bookPath, '书目.json');
+  const tempPath = path.join(bookPath, '.repair-meta.json');
+  // 形状合法但超限：旧实现会整份读 + parse 成功 → 把 33 MB 的书目写出去
+  const pad = 'x'.repeat(33 * 1024 * 1024);
+  await fs.writeFile(tempPath, JSON.stringify({ ...meta, pad }), 'utf8');
+  await fs.rm(metaPath);
+  await assert.rejects(() => storage.readBookMeta(bookPath), (err) => err.code === 'NO_BOOK');
+  assert.equal(await storage.exists(metaPath), false, '超限临时文件不许被写成书目');
+  assert.equal(await storage.exists(tempPath), true, '现场保留');
+});
+
+// A3-STORAGE-03（第三轮审计·低）：读侧的 RECOV-01 对账是第三个「修复出口」，只过
+// validateRestorableMeta（重复文件名），不过 repair.js 那两道出口的章节文件形态闸 —— 旧版本 /
+// 外部工具留下的 .repair-meta.json 里带 CON.txt / 子目录路径 / 非 .txt，会被直接写成正式书目，
+// 那一条打开就 BAD_PATH，唯一出口只剩从目录重建。三处出口要共用同一条形态闸。
+test('A3-STORAGE-03：中断恢复的临时书目带形态非法章节名时拒绝写回（NO_BOOK）', async () => {
+  const root = await mkTmp();
+  const cases = [
+    ['保留名残留', 'CON.txt'],
+    ['子目录残留', `第一卷${path.sep}001-起风.txt`],
+    ['非 txt 残留', '001-起风.md']
+  ];
+  for (const [folder, badFile] of cases) {
+    const bookPath = path.join(root, folder);
+    await fs.mkdir(bookPath);
+    const meta = {
+      version: 1,
+      schemaVersion: 1,
+      id: `b_${folder}`,
+      title: folder,
+      titleTemplate: '第{num}章：{name}',
+      fileSeq: 1,
+      chapters: [{ id: 'ch_001', file: badFile, name: '起风', createdAt: new Date().toISOString() }],
+      lastOpenChapterId: 'ch_001',
+      createdAt: new Date().toISOString()
+    };
+    const tempPath = path.join(bookPath, '.repair-meta.json');
+    await fs.writeFile(tempPath, JSON.stringify(meta), 'utf8');
+    await assert.rejects(
+      () => storage.readBookMeta(bookPath),
+      (err) => err.code === 'NO_BOOK',
+      `${badFile} 不许被中断恢复写成正式书目`
+    );
+    assert.equal(await storage.exists(path.join(bookPath, '书目.json')), false, '形态非法：一个书目字节都不写');
+    assert.equal(await storage.exists(tempPath), true, '现场保留，交给人工 / 修复入口处理');
+  }
 });

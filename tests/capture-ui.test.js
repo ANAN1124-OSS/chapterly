@@ -213,6 +213,24 @@ test('打开：队列非空 → 直接列表（previewText 来自 list / 序号 
     assert.equal(ctx.dom.map.get('capture-queue-empty').classList.contains('hidden'), true);
   }));
 
+// A4-TEXT-02（第四轮审计·低）：主进程按统一采集上限拒了这次读剪贴板 —— 回包只有元数据（没有
+// text）。面板要照同一句「太长」文案说明，不能把空正文当成「剪贴板里没有文字」。
+test('A4-TEXT-02：读剪贴板超限（无正文）→ 提示原因、不把空串当「剪贴板没有文字」', async () => {
+  const ctx = build({ queue: [], clipboardPayload: { tooLarge: true, reason: 'raw', chars: null, rawLength: 3100000 } });
+  const ui = captureUiModule.create(ctx.host);
+  const result = await ui.open();
+  assert.equal(result.tooLarge, true, '回执要能分辨这是「太长」而不是别的失败');
+  assert.ok(
+    ctx.log.some((item) => item.startsWith('toast:warn:') && item.includes('原文') && item.includes('字符')),
+    '按原文长度提示（' + ctx.log.join(' | ') + '）'
+  );
+  assert.equal(
+    ctx.log.some((item) => item.includes('剪贴板里没有文字')),
+    false,
+    '不许把超限说成空剪贴板'
+  );
+});
+
 test('打开：传入原文 → 只有 pending 一条；空白原文 / 空剪贴板 toast 且不开面板', () =>
   withFakeDocument(async () => {
     const ctx = build({ queue: [{ text: QUEUE_A }] });
@@ -675,6 +693,27 @@ test('章节：titleOnly（整条当章名、没有正文）→ toast 标「仅�
     assert.ok(toastLine, '要有成功 toast');
     assert.match(toastLine, /（仅章名）/, 'titleOnly 文案要标「仅章名」');
     assert.equal(/\d+ 字/.test(toastLine), false, '不能把章名字数当正文字数报出去');
+  }));
+
+// A2-STATS-02（低）：捕获建章回执的 statsError 以前没有消费方 —— 统计写不进时界面一切正常，
+// 今天 / 目标 / 连续天数静默少记这次正文字数。成功 toast 要补一句弱提示（不弹模态）。
+test('章节：统计写盘失败时成功 toast 补一句「本次字数未计入统计」', () =>
+  withFakeDocument(async () => {
+    const ctx = build({ clipboardText: PENDING_TEXT, commitStatsError: 'EACCES: 统计文件写不进去' });
+    const ui = captureUiModule.create(ctx.host);
+    await ui.open();
+    const result = await ui.createChapter({ pending: true });
+    assert.equal(result.ok, true, '统计失败不影响建章结果');
+    const toastLine = ctx.log.find((item) => item.startsWith('toast:info:已从剪贴板新建：'));
+    assert.ok(toastLine, '成功 toast 照常');
+    assert.match(toastLine, /本次字数未计入统计/, '要如实说明这次字数没进统计');
+    // 统计正常时不出现这句（文案不无端变长）
+    const okCtx = build({ clipboardText: PENDING_TEXT });
+    const okUi = captureUiModule.create(okCtx.host);
+    await okUi.open();
+    await okUi.createChapter({ pending: true });
+    const okToast = okCtx.log.find((item) => item.startsWith('toast:info:已从剪贴板新建：'));
+    assert.equal(okToast.includes('未计入'), false);
   }));
 
 test('章节：队列条目成功 → payload 带 queueId、被消费的记录消失、其余记录保留、面板不关', () =>

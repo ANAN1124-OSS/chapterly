@@ -194,6 +194,42 @@ test('MAIN-03：META_CHANGED 抛错带 mtimeMs（正文已落盘，书目不覆�
   );
 });
 
+// A3-STORAGE-05（第三轮审计·低）：「书目被删 / 移走」与「书目被改过」以前共用 META_CHANGED，但缺失
+// 场景的恢复指引不成立 —— 再按一次保存会撞 NO_BOOK（读侧根本没有书目可读），救稿弹窗还会说「重开这
+// 本书就不会丢」。现在缺失单独回 META_MISSING，指引指向书架修复入口（.bak / 从目录重建）。
+test('A3-STORAGE-05：书目在保存途中被删掉 → META_MISSING（指引指向修复入口，不是「再按一次」）', async () => {
+  const missing = Object.assign(new Error('书目被删了'), { code: 'META_MISSING' });
+  const { channels } = makeHost({
+    storage: {
+      withBookLock: async (bookPath, fn) => fn(),
+      prepareChapterSave: async () => ({
+        meta: { id: 'b1', title: '演练', chapters: [{ id: 'c1', name: '第一章', file: '001.md', chars: 4 }] },
+        chapter: { id: 'c1', name: '第一章', file: '001.md', chars: 4 },
+        metaStamp: 'stamp-1'
+      }),
+      loadChapterText: async () => ({ text: '旧文' }),
+      recheckChapterSaveTarget: async () => {},
+      takeDailySnapshot: async () => ({ taken: true }),
+      saveChapterText: async () => ({ mtimeMs: 1234, chars: 6, bytes: 6 }),
+      writeBookMeta: async () => {
+        throw missing;
+      },
+      openBookRegistry: { touch: () => {} }
+    }
+  });
+  await assert.rejects(
+    () => channels.get('chapter:save').fn('D:\\书库\\书', 'c1', '新正文', 555),
+    (err) => {
+      assert.equal(err.code, 'META_MISSING', '缺失与改过必须是两个码（界面 / 文案按码分支）');
+      assert.equal(err.mtimeMs, 1234, '正文已落盘：要带 mtime');
+      assert.match(err.message, /修复/, '指引要指向书架的修复入口');
+      assert.match(err.message, /\.bak/, '要说明可以从 .bak 恢复');
+      assert.equal(/再按一次保存/.test(err.message), false, '缺失场景不许再让人「再按一次保存」（会撞 NO_BOOK）');
+      return true;
+    }
+  );
+});
+
 test('MAIN-03：META_SAVE_FAILED 部分成功带 bodySaved / chars / file / mtimeMs', async () => {
   const { channels } = makeHost({
     storage: {
@@ -210,6 +246,8 @@ test('MAIN-03：META_SAVE_FAILED 部分成功带 bodySaved / chars / file / mtim
       writeBookMeta: async () => {
         throw Object.assign(new Error('EACCES: 书目.json 写不进去'), { code: 'EACCES' });
       },
+      // A2-STORAGE-03：书目失败后的定点 chars 补写（真实存储层的尽力而为；这里同样失败也不影响回包）
+      persistCharsAfterFailure: async () => {},
       openBookRegistry: { touch: () => {} }
     }
   });
@@ -226,6 +264,103 @@ test('MAIN-03：META_SAVE_FAILED 部分成功带 bodySaved / chars / file / mtim
   );
 });
 
+// A3-STORAGE-01（第三轮审计·中）：META_SAVE_FAILED 的 chars 自愈成功后，重试保存会丢当日字数增量。
+// 首次保存：正文落盘（4 → 10 字）、书目写失败，但 persistCharsAfterFailure 把新 chars 自愈写进磁盘
+// 书目；若这次增量留给重试，重试时 prepareChapterSave 读到的基线已是 10，delta 恒为 0 —— 这一天
+// 永久少记 6 字。修法：自愈成功就趁手里还有旧基线当场记一次；自愈没成功才留给重试（此时磁盘基线
+// 还是旧的，重试按旧的算，不会双记）。
+function partialSaveHost(options = {}) {
+  const realStats = require('../core/stats');
+  const state = {
+    diskChars: options.diskChars == null ? 4 : options.diskChars,
+    metaWrites: 0,
+    healSucceeds: options.healSucceeds !== false,
+    statsCalls: []
+  };
+  const { channels } = makeHost({
+    storage: {
+      withBookLock: async (bookPath, fn) => fn(),
+      prepareChapterSave: async () => {
+        const chapter = { id: 'c1', name: '第一章', file: '001.md', chars: state.diskChars };
+        return {
+          meta: { id: 'b1', title: '演练', chapters: [chapter] },
+          chapter,
+          metaStamp: 'stamp-1'
+        };
+      },
+      loadChapterText: async () => ({ text: '旧文' }),
+      recheckChapterSaveTarget: async () => {},
+      takeDailySnapshot: async () => ({ taken: true }),
+      saveChapterText: async () => ({ mtimeMs: 1234, chars: 10, bytes: 10 }),
+      writeBookMeta: async () => {
+        state.metaWrites += 1;
+        if (state.metaWrites === 1) throw Object.assign(new Error('书目被占用'), { code: 'EBUSY' });
+      },
+      persistCharsAfterFailure: async () => {
+        if (!state.healSucceeds) return false;
+        state.diskChars = 10; // 自愈成功：磁盘书目里这一章的字数已是新值
+        return true;
+      },
+      openBookRegistry: { touch: () => {} }
+    },
+    statsLib: {
+      saveCharsDelta: realStats.saveCharsDelta,
+      recordSaveChars: async (store, payload) => {
+        state.statsCalls.push(payload);
+        return { ok: true, recorded: { added: payload.delta, day: payload.day, stats: {} } };
+      },
+      localDayKey: () => '2026-11-22'
+    }
+  });
+  return { channels, state };
+}
+
+test('A3-STORAGE-01：书目失败但 chars 自愈成功时，本次字数增量当场记账（重试不丢、不双记）', async () => {
+  const { channels, state } = partialSaveHost({ healSucceeds: true });
+  await assert.rejects(
+    () => channels.get('chapter:save').fn('D:\\书库\\书', 'c1', '新正文', 555),
+    (err) => {
+      assert.equal(err.code, 'META_SAVE_FAILED');
+      assert.equal(err.bodySaved, true);
+      return true;
+    }
+  );
+  assert.deepEqual(
+    state.statsCalls,
+    [{ day: '2026-11-22', bookId: 'b1', delta: 6 }],
+    'chars 已经自愈写进书目：增量必须当场记，不能留给重试（重试基线已是新值）'
+  );
+
+  // 重试：基线已是自愈后的 10 字 → delta 0，不会双记。
+  const retried = await channels.get('chapter:save').fn('D:\\书库\\书', 'c1', '新正文', 555);
+  assert.equal(retried.statsDelta, 0, '重试的增量必须是 0（第一次已经记过）');
+  assert.deepEqual(
+    state.statsCalls,
+    [
+      { day: '2026-11-22', bookId: 'b1', delta: 6 },
+      { day: '2026-11-22', bookId: 'b1', delta: 0 }
+    ],
+    '重试再记一次 0 是正常口径（当天总增量仍是 6）'
+  );
+  assert.equal(state.statsCalls.reduce((sum, call) => sum + call.delta, 0), 6, '一天只多记这一章的真实增量');
+});
+
+test('A3-STORAGE-01：chars 自愈没成功时不记账，留给重试按旧基线记（不双记）', async () => {
+  const { channels, state } = partialSaveHost({ healSucceeds: false });
+  await assert.rejects(
+    () => channels.get('chapter:save').fn('D:\\书库\\书', 'c1', '新正文', 555),
+    (err) => {
+      assert.equal(err.code, 'META_SAVE_FAILED');
+      return true;
+    }
+  );
+  assert.deepEqual(state.statsCalls, [], '自愈没写成功：磁盘基线还是旧的，留给重试记');
+  // 重试成功：基线仍是 4 字 → 这次按旧基线记 +6。
+  const retried = await channels.get('chapter:save').fn('D:\\书库\\书', 'c1', '新正文', 555);
+  assert.equal(retried.statsDelta, 6);
+  assert.deepEqual(state.statsCalls, [{ day: '2026-11-22', bookId: 'b1', delta: 6 }]);
+});
+
 test('MAIN-03：接线闸门 —— main.js 只装配，channel:save 的注册点只在 ipc/save.js', () => {
   const main = read('main.js');
   const save = read('ipc/save.js');
@@ -234,4 +369,38 @@ test('MAIN-03：接线闸门 —— main.js 只装配，channel:save 的注册�
   assert.equal(main.includes("handleBook('chapter:save'"), false, 'chapter:save 不许回潮 main.js');
   assert.match(save, /handleBook\('chapter:save'/, 'ipc/save.js 要自己登记 chapter:save');
   assert.match(save, /require\('\.\/book-mutations'\)/, '保存域要引 mutation 常量表');
+});
+
+// A4U-04（待确认→确认）：书目在保存途中被删（META_MISSING）时正文已落盘；修复 / 从目录重建之后
+// 书目没有 chars 缓存，下一次保存的基线会读成新正文 → delta=0，这次增量永久丢失。现在抛救稿指引
+// 之前先把这次增量记进当日统计（失败只留痕）。
+test('A4U-04：META_MISSING 抛错前先把已落盘的这次字数增量记进统计', async () => {
+  const missing = Object.assign(new Error('书目被删了'), { code: 'META_MISSING' });
+  const { channels, calls } = makeHost({
+    storage: {
+      withBookLock: async (bookPath, fn) => fn(),
+      prepareChapterSave: async () => ({
+        meta: { id: 'b1', title: '演练', chapters: [{ id: 'c1', name: '第一章', file: '001.md', chars: 4 }] },
+        chapter: { id: 'c1', name: '第一章', file: '001.md', chars: 4 },
+        metaStamp: 'stamp-1'
+      }),
+      loadChapterText: async () => ({ text: '旧文' }),
+      recheckChapterSaveTarget: async () => {},
+      takeDailySnapshot: async () => ({ taken: true }),
+      saveChapterText: async () => ({ mtimeMs: 1234, chars: 6, bytes: 6 }),
+      writeBookMeta: async () => {
+        throw missing;
+      },
+      openBookRegistry: { touch: () => {} }
+    }
+  });
+  const before = calls.stats.length;
+  await assert.rejects(
+    () => channels.get('chapter:save').fn('D:\\书库\\书', 'c1', '新正文', 555),
+    (err) => err.code === 'META_MISSING'
+  );
+  assert.equal(calls.stats.length, before + 1, '正文已落盘：增量要在抛错前记入当日统计');
+  assert.equal(calls.stats.at(-1).delta, 2, '记的是这次保存的真实增量');
+  assert.equal(calls.stats.at(-1).day, '2026-11-22');
+  assert.equal(calls.stats.at(-1).bookId, 'b1');
 });

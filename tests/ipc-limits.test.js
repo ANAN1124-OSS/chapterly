@@ -278,9 +278,10 @@ test('撤销删除的 payload：白名单收口（多余字段丢弃 / 超长夹
   const trashName = '2026-11-10T13-00-00-000Z-002-第二章.txt';
 
   // 1) 正常通过：只留白名单字段，形状与 storage 的入参一致
+  // A4-OPS-01：autoChapterFile 已下线 —— 旧渲染层带进来也直接丢掉（不许再能撤掉另一张章）。
   assert.deepEqual(
     ipcLimits.sanitizeRestorePayload({ trashName, index: 2, chapter, autoChapterFile: '003-空章.txt' }),
-    { trashName, index: 2, chapter, autoChapterFile: '003-空章.txt' }
+    { trashName, index: 2, chapter }
   );
 
   // 2) 白名单：顶层 / chapter 里多出来的键（伪造路径、fileSeq、未知字段）一个都不留，
@@ -297,11 +298,11 @@ test('撤销删除的 payload：白名单收口（多余字段丢弃 / 超长夹
     })
   );
   const cleaned = ipcLimits.sanitizeRestorePayload(smelly);
-  assert.deepEqual(Object.keys(cleaned).sort(), ['autoChapterFile', 'chapter', 'index', 'trashName']);
+  assert.deepEqual(Object.keys(cleaned).sort(), ['chapter', 'index', 'trashName']);
   assert.deepEqual(Object.keys(cleaned.chapter).sort(), [
     'createdAt', 'file', 'id', 'name', 'note', 'status', 'volumeId'
   ]);
-  assert.equal(cleaned.autoChapterFile, null, 'null 的自动补章 = 不撤');
+  assert.equal('autoChapterFile' in cleaned, false, 'autoChapterFile 已下线：不进白名单');
 
   // 3) 超长 name / note：夹到上限（真正的 40 字 / 200 字语义在 core/chapters.js，这里只保证有界）
   const longName = ipcLimits.sanitizeRestorePayload({
@@ -332,10 +333,9 @@ test('撤销删除的 payload：白名单收口（多余字段丢弃 / 超长夹
   assert.deepEqual(degraded.chapter, { id: 'ch-1', file: '002-第二章.txt', name: '' });
   // 空名保持空串（= 未命名），不在这里补「未命名」
   assert.equal(ipcLimits.sanitizeRestorePayload({ trashName, chapter: { ...chapter, name: '   ' } }).chapter.name, '   ');
-  // 省略 index / autoChapterFile 时结果里不留键（storage 走自己的默认：追加到末尾 / 不撤补章）
+  // 省略 index 时结果里不留键（storage 走自己的默认：追加到末尾）
   const minimal = ipcLimits.sanitizeRestorePayload({ trashName, chapter });
-  assert.deepEqual(Object.keys(minimal).sort(), ['autoChapterFile', 'chapter', 'trashName']);
-  assert.equal(minimal.autoChapterFile, null);
+  assert.deepEqual(Object.keys(minimal).sort(), ['chapter', 'trashName']);
 });
 
 test('撤销删除的 payload：坏参数一律 BAD_RESTORE（文件名 / index / 缺字段）', () => {
@@ -381,12 +381,25 @@ test('撤销删除的 payload：坏参数一律 BAD_RESTORE（文件名 / index 
   for (const index of [1.5, -1, '1', Number.NaN, Number.POSITIVE_INFINITY, ipcLimits.MAX_CHAPTER_ITEMS + 1]) {
     badRestore({ ...good, index });
   }
-  // 9) autoChapterFile：不合法就拒绝（'' / null 表示不撤，合法）
-  badRestore({ ...good, autoChapterFile: '../003-空章.txt' });
-  badRestore({ ...good, autoChapterFile: '003-空章.md' });
-  assert.equal(ipcLimits.sanitizeRestorePayload({ ...good, autoChapterFile: '' }).autoChapterFile, null);
+  // 9) A4-OPS-01：autoChapterFile 已下线 —— 好坏值都只当没传（不报错，也不落进 storage）
+  assert.equal(
+    'autoChapterFile' in ipcLimits.sanitizeRestorePayload({ ...good, autoChapterFile: '../003-空章.txt' }),
+    false,
+    '字段直接丢掉（不再校验、也不许流到 storage）'
+  );
   // 正常 payload 仍然过
   assert.equal(ipcLimits.sanitizeRestorePayload(good).chapter.file, chapter.file);
+  // UNDO-01：章名里的点合法（`001-上..下.txt` 是 buildFileName 的真实产物，storage 也接受），
+  // 不能再用 includes('..') 一刀切；带分隔符的目录穿越与「整个名字就是 ..」仍然拒绝。
+  const dotted = '001-上..下.txt';
+  assert.equal(ipcLimits.sanitizeRestorePayload({ ...good, chapter: { ...chapter, file: dotted } }).chapter.file, dotted);
+  assert.equal(
+    ipcLimits.sanitizeRestorePayload({ ...good, trashName: `2026-11-10-${dotted}` }).trashName,
+    `2026-11-10-${dotted}`
+  );
+  badRestore({ ...good, chapter: { ...chapter, file: '..' } });
+  badRestore({ ...good, trashName: '..' });
+  badRestore({ ...good, trashName: `..\\2026-11-10-${dotted}` });
 });
 
 test('全书查找 / 替换的 options：非对象按默认，坏字段类型拒绝', () => {
@@ -523,8 +536,20 @@ test('静态闸门：文本 / 导出 / 查找替换频道都接上了 core/ipc-l
   );
   // 导出 / 复制 / 整本检查：override 走 sanitizeOverride，导出 range 走 sanitizeRange
   for (const channel of ['book:copy', 'chapter:copy-platform', 'book:proofread', 'book:sensitive-check']) {
-    assert.ok(bodyOf(channel).includes('sanitizeOverride('), `${channel} 必须清洗 override / ref`);
+    // A3-EXPORT-03（2026-11-30 第三轮审计）：book:copy 改成范围感知的 gateOverrideForPlan（先解析
+    // 范围、范围外忽略 override），清洗仍在它内部完成 —— 断言接受这两种入口，但下面单独钉住
+    // gateOverrideForPlan 内部必须真的调 sanitizeOverride（不许只做范围判定）。
+    const body = bodyOf(channel);
+    assert.ok(
+      body.includes('sanitizeOverride(') || body.includes('gateOverrideForPlan('),
+      `${channel} 必须清洗 override / ref`
+    );
   }
+  assert.match(
+    IPC_SOURCE,
+    /function gateOverrideForPlan\(meta, override, indexes\) \{[\s\S]{0,400}?ipcLimits\.sanitizeOverride\(override\)/,
+    'gateOverrideForPlan 内部必须真的过 sanitizeOverride（book:copy 的清洗不许被范围判定绕过）'
+  );
   // 1.5.0 功能-1：book:copy 的可选第三参数（复制选中章的下标）必须过 sanitizeChapterIndexes，
   // 且空数组要直接回 empty（不能把空选择当整本复制）
   assert.ok(
@@ -552,6 +577,11 @@ test('静态闸门：文本 / 导出 / 查找替换频道都接上了 core/ipc-l
     exportSource.indexOf('async function prepareExport('),
     exportSource.indexOf('function archiveExportResult(')
   );
-  assert.ok(prepare.includes('sanitizeOverride(') && prepare.includes('sanitizeRange('), '三个导出共用 prepareExport 的清洗');
+  // A3-EXPORT-03：prepareExport 的 override 清洗改走范围感知的 gateOverrideForPlan（内部仍过 sanitizeOverride）。
+  assert.ok(
+    (prepare.includes('sanitizeOverride(') || prepare.includes('gateOverrideForPlan(')) &&
+      prepare.includes('sanitizeRange('),
+    '三个导出共用 prepareExport 的清洗'
+  );
   assert.ok(/range:\s*safeRange/.test(prepare), 'prepareExport 要把清洗后的 range 交给调用方');
 });

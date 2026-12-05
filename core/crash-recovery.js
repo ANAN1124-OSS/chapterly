@@ -79,6 +79,16 @@ function unresponsivePlan() {
   };
 }
 
+// A3U-03（第三轮审计·待确认）：reload() 是异步的 —— 同步 throw 之外的失败（页面没加载出来）只能靠
+// did-fail-load 兜底。只有「恢复重载在途 + 主框架 + 不是 ERR_ABORTED(-3)」才算真正的重载失败：
+// 子框架失败不影响界面主体；-3 是我们自己打断 / 导航的正常路径，不该弹「界面重载失败」。
+const ERR_ABORTED = -3;
+function shouldReportReloadFailure(input = {}) {
+  if (!input || input.reloading !== true) return false;
+  if (input.isMainFrame === false) return false;
+  return Number(input.errorCode) !== ERR_ABORTED;
+}
+
 // reload 自己失败（页面没加载出来）：不再重试，给「打开日志文件夹 / 关闭这个窗口」出口。
 function reloadFailureDialog(options = {}) {
   const detail = cleanText(options.message) || '页面没有重新加载出来';
@@ -99,5 +109,6 @@ module.exports = {
   decideRenderCrash,
   renderCrashDialog,
   unresponsivePlan,
+  shouldReportReloadFailure,
   reloadFailureDialog
 };

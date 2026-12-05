@@ -56,16 +56,15 @@ test('X3：README 说明字数按 UTF-16 码元计（emoji / 扩展区汉字算 
   assert.ok(readme.includes('状态栏、章节列表、书架统计'), '要说明全应用同一口径（含统计与阈值）');
 });
 
-test('D12 / M3：README 只留当前文档，版本沿革 / 防丢稿逐轮记录 / 开发自检历史归档到内部文档', () => {
+// A4-DOC-04（第四轮审计·低）：公开文档不再硬编码「内部文档/归档-…」路径（基线上不存在）；历史分册
+// 的口径改为「可用 git 历史回溯」，仍保证 README 只留当前文档。
+test('D12 / M3：README 只留当前文档，历史分册改为可用 git 历史回溯', () => {
   const readme = read('README.md');
   // 审计 #28（M3）：历史分册不再进公开仓库，根目录不再有 沿革.md（归档到被 .gitignore 忽略的 内部文档/）。
   assert.equal(fs.existsSync(path.join(ROOT, '沿革.md')), false, '版本沿革分册不进公开仓库（已归档到 内部文档/）');
   assert.ok(!readme.includes('[沿革.md](沿革.md)'), 'README 不许再链 沿革.md');
-  assert.match(
-    readme,
-    /内部文档\/归档-2026-11-15\/沿革\.md/,
-    'README 要写明沿革归档路径（内部文档，不进公开仓库）'
-  );
+  assert.match(readme, /可用 git 历史回溯/, 'README 要说明历史分册可用 git 历史回溯（不再硬编码内部归档路径）');
+  assert.equal(readme.includes('内部文档/归档-2026-11-15'), false, '公开文档不许指向仓库里不存在的内部归档');
   for (const heading of ['## 版本沿革', '## 防丢稿设计逐轮记录', '## 开发自检历史说明']) {
     assert.ok(!readme.includes(heading), `README 不许再放历史分册小节 ${heading}`);
   }
@@ -86,27 +85,23 @@ test('D12 / M3：README 只留当前文档，版本沿革 / 防丢稿逐轮记�
   );
 });
 
-test('D12 / M3：README 的开发自检细节（目录树 / 截图命令）移出公开文档', () => {
+test('D12 / M3：README 的开发自检细节（目录树 / 截图命令）移出公开文档（历史改为 git 回溯）', () => {
   const readme = read('README.md');
   assert.ok(!readme.includes('## 目录结构'), 'README 不再放完整目录结构（已归档到内部文档）');
-  assert.ok(
-    readme.includes('内部文档/归档-2026-11-15/README-开发自检细节.md'),
-    'README 要写明开发自检细节的归档路径'
-  );
+  assert.ok(readme.includes('可用 git 历史回溯'), 'README 要说明开发自检细节可用 git 历史回溯');
+  assert.equal(readme.includes('内部文档/归档-2026-11-15'), false, '公开文档不许指向不存在的内部归档');
   // version-sync 的 E2E 组数门禁仍要能从 README 找到两处描述（checkE2eGroupDocs）。
   assert.match(readme, /场景与 \d+ 个组文件共用一份/, 'README 仍要有「场景与 N 个组文件共用一份」');
   assert.match(readme, /\*\*\d+ 个组文件（\d+–\d+）\*\*/, 'README 仍要有「N 个组文件（0–NN）」');
 });
 
-test('D12 / M3：验收清单只留当前手工步骤，历史增量归档到内部文档', () => {
+test('D12 / M3：验收清单只留当前手工步骤，历史增量改为 git 历史回溯', () => {
   const checklist = read('docs/验收清单.md');
   for (const legacy of ['## 版本沿革', '## 1.1.0 内容增量', '## 1.6.0 内容增量', '## 1.8.0 试用分支增量']) {
     assert.ok(!checklist.includes(legacy), `验收清单不许再放历史增量：${legacy}`);
   }
-  assert.ok(
-    checklist.includes('内部文档/归档-2026-11-15/验收清单-历史增量.md'),
-    '验收清单要写明历史增量的归档路径'
-  );
+  assert.ok(checklist.includes('可用 git 历史回溯'), '验收清单要说明历史增量可用 git 历史回溯');
+  assert.equal(checklist.includes('内部文档/归档-2026-11-15'), false, '验收清单不许指向不存在的内部归档');
   assert.ok(checklist.includes('## 验收步骤'), '当前版本的手工验收步骤仍在');
   // 计数锚点仍各有 1 处（version-sync 的 CHECKLIST_COUNT_RULES 同口径）。
   assert.equal((checklist.match(/`pnpm test`（\d+ 项）/g) || []).length, 1, '验收清单单测计数 1 处');
@@ -248,4 +243,85 @@ test('R24 M-N3：维护者内容迁出 README（打包 / 供应链 / 静态闸�
   assert.ok(readme.length < 90000, `README 要明显变短（现在 ${readme.length} 字符，拆分前 106496）`);
   assert.ok(readme.split('\n').length < 620, `README 行数要降到 620 以内（现在 ${readme.split('\n').length}）`);
   assert.match(readme, /公开文档[^\n]*README\.md[^\n]*LICENSE[^\n]*docs\/[^\n]*验收清单/, '公开文档清单要包含 docs/ 与 docs/ 下的验收清单');
+});
+
+// IO-04（低）：文档口径跟实际行为对齐 —— ① T-10 之后「按原文章节导入」写盘也是 CRLF
+// （core/importer.js 两处都过 chapters.toDiskNewlines）；② WP7 之后无 BOM UTF-16 只在
+// 16 位启发式命中（≥98% 码元落在正文码位）时接受，不再一律当「不是纯文本」拒绝。
+test('IO-04：导入写盘换行与无 BOM UTF-16 口径跟实际行为一致', () => {
+  const safety = read('docs/数据安全.md');
+  assert.equal(
+    safety.includes('拆出来的章文件从导入那一刻起是 LF 的 UTF-8'),
+    false,
+    'T-10 后「按原文章节导入」写盘统一 CRLF，不许再写「导入那一刻是 LF、第一次保存后才是 CRLF」'
+  );
+  assert.match(
+    safety,
+    /按原文章节导入[^\r\n]*写盘[^\r\n]*CRLF/,
+    '要如实写「按原文章节导入」写盘为 CRLF（与正常保存 / 自动分章导入同一口径）'
+  );
+
+  const limits = read('docs/已知限制.md');
+  assert.equal(
+    limits.includes('没有 BOM 的 UTF-16 会被当成「不是纯文本」拒绝'),
+    false,
+    'WP7 起无 BOM UTF-16 命中启发式即可导入，不许再写「一律拒绝」'
+  );
+  assert.match(
+    limits,
+    /没有 BOM 的 UTF-16[^\r\n]{0,80}启发式[^\r\n]{0,80}接受/,
+    '要如实写「无 BOM UTF-16 只在启发式命中时接受」'
+  );
+});
+
+// DOC-02（低）：无障碍 / 对比度门禁的采样数必须写当前实测值。2026-11-26 实测（HEAD 364a 之前
+// 的 25 日 19:37 产物 + 本轮重跑一致）：a11y 目标 639 条 / 焦点 190 条；contrast 6 主题 85 条
+// 规格 = 510 条通过 + 12 条禁用态豁免（shelf.newGroup 等新增采样）。旧的 635 / 504 必须改掉。
+test('DOC-02：无障碍 / 对比度文档写当前门禁实测值，不再留 635 / 504', () => {
+  const a11y = read('docs/无障碍.md');
+  assert.equal(a11y.includes('635 条'), false, 'a11y 目标尺寸实测已是 639 条，旧值必须改掉');
+  assert.match(a11y, /当前实测 \*\*639 条全部达标\*\*/, '要写当前实测 639 条');
+  assert.equal(a11y.includes('504 条规格'), false, '对比度实测已是 510 条规格');
+  assert.match(a11y, /510 条规格全过 WCAG 2\.1 AA/, '要写当前实测 510 条规格');
+  assert.match(a11y, /6 主题 × 87 条采样（85 条规格 \+ 2 条禁用态豁免 = 510 通过 \+ 12 豁免）/, '采样范围与通过数要对得上');
+  const checklist = read('docs/验收清单.md');
+  assert.equal(checklist.includes('504 条扩展态'), false, '验收清单也同步 510');
+  assert.match(checklist, /510 条扩展态 \+ 12 条禁用态豁免/);
+  const manual = read('docs/使用手册.md');
+  assert.match(manual, /6 主题 510 条规格全过 \+ 12 条禁用态豁免/, '使用手册的同一口径也要同步');
+});
+
+// A2-DOC-01..05（第二轮审计 5 条 docs 类）：文档口径与实现对齐 ——
+// ① README 的 .bak 承诺（结构性每次 / 普通保存 5 分钟窗口）；② 弹层数量（17 个静态 .backdrop）；
+// ③ 无障碍允许清单（目标尺寸只剩章节栏分隔条一条、焦点清单为空）；④ 备份清理入口写进公开文档；
+// ⑤ 字数口径（UTF-16 码元且去空白，不是 String.length）。
+test('A2-DOC-01..05：文档口径与实现一致（.bak 时间窗 / 弹层 17 / 允许清单 / 清理入口 / 字数口径）', () => {
+  const readme = read('README.md');
+  assert.equal(
+    readme.includes('每次写入前保留上一版 `.bak`'),
+    false,
+    'README 不许再承诺「每次写入前都有上一版」（普通保存是 5 分钟时间窗）'
+  );
+  assert.match(readme, /结构性变更[^\n]{0,60}每次[^\n]{0,120}普通保存[^\n]{0,60}5 分钟/, '.bak 口径要写清两种轮换节奏');
+  assert.equal(readme.includes('与 `String.length` 一致'), false, '字数不是 String.length（会去掉空白字符）');
+  assert.match(readme, /UTF-16 码元[^\n]{0,80}去掉空白/, '字数口径要写明按码元计且去空白');
+
+  const limits = read('docs/已知限制.md');
+  assert.equal(limits.includes('让 13 个 `.backdrop` 弹层里的 11 个'), false, '弹层接管范围不许再低报成 13/11');
+  assert.match(limits, /全部 17 个静态 `\.backdrop` 弹层/, '要写「页面里全部 17 个静态 .backdrop」（dialog-focus 全量接管）');
+
+  const a11y = read('docs/无障碍.md');
+  assert.equal(a11y.includes('门禁在 16 个弹层 / 面板状态里逐个聚焦'), false, '弹层数量写死 16 会随新增弹层失真');
+  assert.match(a11y, /门禁在逐个界面状态里逐个聚焦|门禁在[^\n]{0,20}全部[^\n]{0,20}弹层/, '焦点遮挡门禁要写「全部弹层 / 面板」而不写死数量');
+  assert.equal(a11y.includes('目标尺寸已全部达标，允许清单为空'), false, '目标尺寸允许清单里还有章节栏分隔条一条');
+  assert.match(a11y, /目标尺寸允许清单只剩章节栏分隔条一条[^\n]{0,30}焦点允许清单为空/, '允许清单口径要分目标尺寸 / 焦点两份写');
+
+  const manual = read('docs/使用手册.md');
+  assert.match(manual, /清理本书全部备份/, '本书历史的清理入口要进使用手册');
+  assert.match(manual, /删除这组备份/, '分组的清理入口也要写');
+  assert.match(manual, /移入[^\n]{0,10}回收站/, '清理只进回收站、可恢复，要如实写');
+  assert.equal(limits.includes('按文件夹名手动删'), false, '已知限制不许再把「手删 _trash」当唯一腾空间办法');
+  const faq = read('docs/常见问题.md');
+  assert.equal(faq.includes('嫌多可以自己按文件夹名删'), false, '常见问题同样要指向面板里的清理入口');
+  assert.match(faq, /清理本书全部备份|删除这组备份/, '常见问题要写现成的清理入口');
 });

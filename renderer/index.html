@@ -39,7 +39,7 @@
           </div>
         </div>
       </header>
-      <div class="shelf-body">
+      <main class="shelf-body" aria-label="书架">
         <!-- 固定头（v1.0 M3 第二刀）：今日字数 / 继续上次写作 / 分组条不随书卡滚动，
              只有下面的 .shelf-scroll（搜索命中 + 书卡网格）滚。 -->
         <div class="shelf-head">
@@ -82,7 +82,7 @@
           </div>
           <div class="book-grid" id="book-grid"></div>
         </div>
-      </div>
+      </main>
       <footer class="shelf-footer muted small">
         <!-- 首次运行提示（1.3.0 T5 / 规范 I-10）：书架空态承担主引导，这里再给一条 4s 一次性提示。
              tip 始终留在渲染树里（空文本时不占位），显示时把默认说明临时藏起来；role=status 让读屏也能收到。 -->
@@ -143,7 +143,7 @@
       <div id="sidebar-resizer" class="sidebar-resizer" role="separator" aria-orientation="vertical"
            aria-label="调整章节栏宽度（方向键微调，回车恢复默认）" aria-valuemin="180" aria-valuemax="800"
            aria-valuenow="250" tabindex="0" title="拖动调整章节栏宽度（双击或按回车恢复默认；聚焦后可用方向键微调）"></div>
-      <main class="editor-main">
+      <main class="editor-main" aria-label="写作区">
         <header class="editor-header">
           <div class="chapter-title" id="chapter-title"></div>
           <div class="editor-actions">
@@ -317,7 +317,7 @@
         </div>
       </header>
       <div id="reading-note" class="reading-note muted small hidden"></div>
-      <main class="reading-main">
+      <main class="reading-main" aria-label="阅读区">
         <div id="reading-scroll" class="reading-scroll" tabindex="0">
           <article id="reading-content" class="reading-content"></article>
           <div id="reading-end" class="reading-end hidden">— 全书完 —</div>
@@ -560,14 +560,14 @@
           <label class="export-scope-row" id="export-volume-row">
             <input type="radio" name="export-scope" value="volume" />
             <span>按卷导出</span>
-            <select id="export-volume" class="text-input"></select>
+            <select id="export-volume" class="text-input" aria-label="按卷导出：选择要导出的分卷"></select>
           </label>
           <label class="export-scope-row">
             <input type="radio" name="export-scope" value="range" />
             <span>第</span>
-            <input id="export-from" class="text-input export-range-input" type="number" min="1" inputmode="numeric" />
+            <input id="export-from" class="text-input export-range-input" type="number" min="1" inputmode="numeric" aria-label="导出范围起始章" />
             <span>章 到 第</span>
-            <input id="export-to" class="text-input export-range-input" type="number" min="1" inputmode="numeric" />
+            <input id="export-to" class="text-input export-range-input" type="number" min="1" inputmode="numeric" aria-label="导出范围结束章" />
             <span>章</span>
           </label>
         </div>
@@ -720,7 +720,7 @@
         灵感先记下来，不用新建一章。内容会原样存成书架根目录 <code>_碎片</code> 文件夹里的一个普通 txt
         （文件名按当天日期编号，不会覆盖以前的碎片）；资源管理器里直接能看到，也能用记事本打开。
       </p>
-      <textarea id="fragment-text" class="fragment-text" rows="8" spellcheck="false"
+      <textarea id="fragment-text" class="fragment-text" rows="8" spellcheck="false" aria-label="碎片正文"
                 placeholder="随手写一句、一段对白、一个场景…（Ctrl+Enter 保存）"></textarea>
       <div class="fragment-meta">
         <span id="fragment-counter" class="muted small">0 字</span>
@@ -1115,7 +1115,7 @@
       <div class="field-group" id="settings-template-group">新建章节</div>
       <div class="field" id="settings-template-field">
         <span>章节模板（新建 / 插入章节时自动填进空章；只改编辑区，<strong>不会自动保存</strong>，Ctrl+S 才写盘，可 Ctrl+Z 撤销）</span>
-        <textarea id="settings-chapter-template" class="text-input template-input" rows="3" maxlength="2000"
+        <textarea id="settings-chapter-template" class="text-input template-input" rows="3" maxlength="2000" aria-label="章节模板"
                   placeholder="留空 = 不套用模板。例如：第{n}章：{title}"></textarea>
         <div class="muted small template-help">
           可用占位符：<code>{n}</code> 章号 · <code>{title}</code> 章名 · <code>{date}</code> 今天（YYYY-MM-DD）；

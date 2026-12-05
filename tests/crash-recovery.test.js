@@ -101,8 +101,7 @@ test('R4 假死 / 重载失败 / 重复崩溃对话框：按钮、默认项、�
   assert.equal(failed.message.includes('C:\\'), false, '对话框只放固定文案，不带本机绝对路径');
 });
 
-test('R5 决策输入容错：坏 reason / 坏数字不抛、按最保守分支走', () => {
-  const badReason = crashRecovery.decideRenderCrash({
+test('R5 决策输入容错：坏 reason / 坏数字不抛、按最保守分支走', () => {  const badReason = crashRecovery.decideRenderCrash({
     reason: null,
     nowMs: 1,
     lastReloadAtMs: 0,
@@ -121,4 +120,17 @@ test('R5 决策输入容错：坏 reason / 坏数字不抛、按最保守分支�
   assert.equal(badNumbers.nextLastReloadAtMs >= 0, true, '坏数字不抛：lastReloadAtMs 回落 0 后按「首次崩溃」给时刻');
 
   assert.equal(crashRecovery.decideRenderCrash().action, 'reload', '无参数也不抛');
+});
+
+// A3U-03（第三轮审计·待确认）：reload() 是异步的 —— 同步 throw 之外的失败（页面没加载出来）
+// 只能靠 did-fail-load 兜底。只有「恢复重载在途 + 主框架 + 不是 ERR_ABORTED」才算真正的重载失败：
+// 子框架失败不影响界面主体，-3 是我们自己打断 / 导航的正常路径。
+test('R6 重载失败异步上报：只认「恢复重载在途 + 主框架 + 非 ERR_ABORTED」', () => {
+  const should = (input) => crashRecovery.shouldReportReloadFailure(input);
+  assert.equal(should({ reloading: true, isMainFrame: true, errorCode: -6 }), true, '主框架真的加载失败要弹出口');
+  assert.equal(should({ reloading: true, isMainFrame: true, errorCode: -3 }), false, 'ERR_ABORTED 是正常打断，不报');
+  assert.equal(should({ reloading: true, isMainFrame: false, errorCode: -6 }), false, '子框架失败不影响界面主体');
+  assert.equal(should({ reloading: false, isMainFrame: true, errorCode: -6 }), false, '不是恢复重载不套用这个出口');
+  assert.equal(should({ reloading: true, isMainFrame: true, errorCode: 'not-a-number' }), true, '坏码按失败处理（宁可见一次出口）');
+  assert.equal(should(), false, '无参数不抛，按不处理');
 });

@@ -47,14 +47,16 @@ test('B1 全局兜底：init 最先挂 unhandledrejection，且提示是一句�
   assert.match(guard, /if \(failureGuardInstalled\) return;/, '重复安装要直接返回');
   assert.match(guard, /window\.addEventListener\('unhandledrejection',/, '必须注册 unhandledrejection');
   assert.match(guard, /reportBackgroundFailure\('unhandledrejection'/, '监听器里必须留痕');
-  // 提示文案写死：绝不能把 event.reason（可能含正文 / 本机路径）拼进界面
+  // 提示文案写死：绝不能把 event.reason（可能含正文 / 本机路径）拼进界面。
+  // A4-RENDER-01：兜底在模块装配之前就要装（那时 toast 还没建），提示出口改走 notifyFailure，
+  // 文案与「只在真的留痕了才弹」的语义不变。
   assert.match(
     guard,
-    /toast\('有一项后台操作失败了，已写进日志。写作和保存不受影响。', 'warn'\)/,
-    '必须给一句固定文案的 toast'
+    /notifyFailure\('有一项后台操作失败了，已写进日志。写作和保存不受影响。'\)/,
+    '必须给一句固定文案的提示'
   );
-  assert.doesNotMatch(guard, /toast\(`/, '提示文案不许是模板串（会拼进事件内容）');
-  assert.doesNotMatch(guard, /toast\([^)]{0,120}?reason/, '提示里不许出现 event.reason');
+  assert.doesNotMatch(guard, /notifyFailure\(`/, '提示文案不许是模板串（会拼进事件内容）');
+  assert.doesNotMatch(guard, /notifyFailure\([^)]{0,120}?reason/, '提示里不许出现 event.reason');
   // 连击不刷屏：留痕自带 1 秒节流，提示只在真的上报了那一次弹
   assert.match(guard, /if \(reported\) \{/, '只在真的留痕了才弹提示');
   assert.match(functionBody(RENDERER, 'reportBackgroundFailure'), /FAILURE_REPORT_MIN_GAP_MS/, '留痕必须有节流');
@@ -68,10 +70,10 @@ test('REDT-A-01：同步异常（window error）也进同一条留痕通道，�
   assert.match(guard, /reportBackgroundFailure\('uncaught-error'/, '同步异常必须复用同一留痕通道');
   assert.match(
     guard,
-    /toast\('界面出现了一个异常，已写进日志。写作和保存不受影响。', 'warn'\)/,
+    /notifyFailure\('界面出现了一个异常，已写进日志。写作和保存不受影响。'\)/,
     '同步异常也要给一句固定文案（不许拼 event.message）'
   );
-  assert.equal((guard.match(/toast\(`/g) || []).length, 0, '提示文案不许是模板串');
+  assert.equal((guard.match(/notifyFailure\(`/g) || []).length, 0, '提示文案不许是模板串');
   // 资源加载错误（img/script 404）没有 Error / message：不许刷日志
   assert.match(guard, /if \(!err && !message\) return;/, '资源加载错误不写诊断日志');
   // 主进程白名单必须收这个 kind，否则 sanitizeFailureReport 会整条丢弃

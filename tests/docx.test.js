@@ -303,3 +303,36 @@ test('敌意书名 / 章名只进 document.xml，进不了条目名（zip-slip �
   assert.ok(!/[\\/:*?"<>|]/.test(docx.docxFileName(meta)));
   assert.ok(!docx.docxFileName(meta).startsWith('.'));
 });
+
+// A4U-01（待确认→确认）：styles.xml 的 pPr 子元素顺序必须符合 ECMA-376 CT_PPr sequence。
+// 旧实现写的是 jc 在 spacing 前、ind 在 spacing 前 —— Word 容忍，但 POI / python-docx / 部分移动端
+// 的严格 schema 校验会报错。这里按 sequence 的偏序（keepNext < spacing < ind < jc）逐块断言。
+test('A4U-01：styles.xml 的 pPr 子元素按 CT_PPr sequence 排列', () => {
+  const files = docx.docxFiles({
+    meta: metaOf(),
+    texts: ['第一章正文', '第二章正文'],
+    modified: FIXED,
+    zipDate: ZIP_DATE
+  });
+  // docxFiles() 返回 [{ name, data }]；按名字取 styles 段。
+  const stylesEntry = files.find((entry) => entry && entry.name === 'word/styles.xml');
+  assert.ok(stylesEntry, '必须有 word/styles.xml 那一段');
+  const styles = Buffer.isBuffer(stylesEntry.data) ? stylesEntry.data.toString('utf8') : String(stylesEntry.data);
+  const ORDER = ['keepNext', 'keepLines', 'pageBreakBefore', 'widowControl', 'spacing', 'ind', 'jc', 'rPr'];
+  const blocks = [...styles.matchAll(/<w:pPr>([\s\S]*?)<\/w:pPr>/g)].map((m) => m[1]);
+  assert.ok(blocks.length >= 4, '样式里应有多个 pPr');
+  for (const inner of blocks) {
+    const names = [...inner.matchAll(/<w:([A-Za-z]+)\b/g)].map((m) => m[1]);
+    const positions = names.map((name) => {
+      const at = ORDER.indexOf(name);
+      assert.notEqual(at, -1, '未登记的 pPr 子元素：' + name);
+      return at;
+    });
+    for (let i = 1; i < positions.length; i += 1) {
+      assert.ok(
+        positions[i] >= positions[i - 1],
+        'pPr 子元素顺序不符合 CT_PPr sequence：' + names.join(' → ')
+      );
+    }
+  }
+});

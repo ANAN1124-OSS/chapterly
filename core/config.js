@@ -195,9 +195,10 @@ function sanitizeBookDisplayEntry(raw) {
     out.editorLetterSpacing = clampFloat(raw.editorLetterSpacing, 0, 0.2, DEFAULTS.editorLetterSpacing);
   }
   if (has('editorPageWidth')) {
-    const width = Number(raw.editorPageWidth);
-    out.editorPageWidth = Number.isFinite(width) && width > 0
-      ? clampRoundedInt(width, 600, 1600, DEFAULTS.editorPageWidth)
+    // A3-CONFIG-04（2026-11-30 第三轮审计）：与全局同口径 —— 只认 number 的有限正值，
+    // true / [900] / '900' 这类坏类型一律回 0（跟随全局通栏），不再被 Number() 悄悄夹成 600 / 900。
+    out.editorPageWidth = typeof raw.editorPageWidth === 'number' && Number.isFinite(raw.editorPageWidth) && raw.editorPageWidth > 0
+      ? clampRoundedInt(raw.editorPageWidth, 600, 1600, DEFAULTS.editorPageWidth)
       : 0;
   }
   if (has('editorPaddingX')) out.editorPaddingX = clampRoundedInt(raw.editorPaddingX, 16, 200, DEFAULTS.editorPaddingX);
@@ -248,6 +249,26 @@ function sanitizeBookDisplay(raw) {
 function setOwnEntry(target, key, value) {
   Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
   return target;
+}
+
+// A3-CONFIG-01（2026-11-30 第三轮审计）：config:set 的按书补丁（options.bookDisplayPatch）必须
+// 逐字段并进写队列内 current 的最新条目 —— 旧实现整条目覆盖，快照之后别的窗口刚写进同一本书的
+// 字段会被静默回退。touched 只收「清洗后仍有字段」的书，供写盘后核对是否被 BOOK_DISPLAY_MAX 截断
+// （清洗会丢掉「自定义字体但没路径」这类空条目；按合并后的原始键判会把它误当成被截断 → 假 BOOK_DISPLAY_FULL）。
+function mergeBookDisplayPatch(currentMap, patch) {
+  const base =
+    currentMap && typeof currentMap === 'object' && !Array.isArray(currentMap) ? currentMap : {};
+  const map = { ...base };
+  const touched = [];
+  for (const [bookId, entry] of Object.entries(patch || {})) {
+    const key = typeof bookId === 'string' ? bookId.trim() : '';
+    if (!key || !entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const existing = map[key] && typeof map[key] === 'object' && !Array.isArray(map[key]) ? map[key] : {};
+    const merged = { ...existing, ...entry };
+    setOwnEntry(map, key, merged);
+    if (Object.keys(sanitizeBookDisplayEntry(merged)).length) touched.push(key);
+  }
+  return { map, touched };
 }
 
 // C28（v1.8.0 WP-26）：最近书去重窗口。打开书时 open + set-last 会连着报同一个位置，
@@ -431,6 +452,50 @@ function sanitizeBookGroups(raw) {
   return out;
 }
 
+// RNDS-03（低）：bookGroups 的增量写。两个窗口各自「读整表 → 追加 → 整表写回」时，后写者
+// 会用自己那份旧快照把先写者刚加的空分组静默盖掉。add / remove 两个操作放进 configStore
+// 的写队列，用队列内刚读到的 current 重算（与五-L2 的 bookDisplayPatch 同一套做法）；
+// 改名 / 合并由「remove 旧名 + add 新名」组合表达，不需要单列 rename 操作。
+function takeBookGroupsPatch(patch) {
+  if (!patch || typeof patch !== 'object') return null;
+  const hasAdd = Object.prototype.hasOwnProperty.call(patch, 'bookGroupsAdd');
+  const hasRemove = Object.prototype.hasOwnProperty.call(patch, 'bookGroupsRemove');
+  if (!hasAdd && !hasRemove) return null;
+  const rest = { ...patch };
+  const add = Array.isArray(rest.bookGroupsAdd) ? rest.bookGroupsAdd : [];
+  const remove = Array.isArray(rest.bookGroupsRemove) ? rest.bookGroupsRemove : [];
+  delete rest.bookGroupsAdd;
+  delete rest.bookGroupsRemove;
+  return { add, remove, rest };
+}
+
+function mergeBookGroups(currentRaw, patch) {
+  const remove = new Set();
+  for (const item of patch.remove) {
+    const name = sanitizeBookGroups([item])[0];
+    if (name) remove.add(name.toLowerCase());
+  }
+  const out = [];
+  const seen = new Set();
+  const push = (item) => {
+    const name = sanitizeBookGroups([item])[0];
+    if (!name) return;
+    const key = name.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(name);
+  };
+  for (const name of sanitizeBookGroups(currentRaw)) {
+    if (!remove.has(name.toLowerCase())) push(name);
+  }
+  for (const item of patch.add) {
+    // A4-CONFIG-01：到上限即停 —— 不再「先展开整段 add，再被 sanitize 静默截断」。
+    if (out.length >= MAX_BOOK_GROUPS) break;
+    push(item);
+  }
+  return out;
+}
+
 // CSTO-B-01（2026-11-21 第五轮审计）：sanitize 可选 { unknownKeysFrom }。
 // 默认（读盘归一）保留「这份配置里」的未知键；config:set 这种不可信输入通道必须传 current ——
 // 只保留磁盘上本来就有、且版本本来就更高的未知键，patch 新带进来的未知键一律丢弃。
@@ -476,8 +541,10 @@ function sanitize(raw, options = {}) {
   // 显示排版：行距 / 字距 / 正文宽度 / 左右边距 / 背景主题
   cfg.editorLineHeight = clampFloat(cfg.editorLineHeight, 1.2, 3, DEFAULTS.editorLineHeight);
   cfg.editorLetterSpacing = clampFloat(cfg.editorLetterSpacing, 0, 0.2, DEFAULTS.editorLetterSpacing);
-  const pageWidth = Number(cfg.editorPageWidth);
-  cfg.editorPageWidth = Number.isFinite(pageWidth) && pageWidth > 0
+  // KNOWN-CONFIG（2026-11-26 复核）：只认真正的数字 —— Number(true) = 1、Number([900]) = 900
+  // 会把「布尔 / 数组」这类坏值悄悄夹成一个可用宽度；这类值一律当「没设置」（0 = 通栏）。
+  const pageWidth = cfg.editorPageWidth;
+  cfg.editorPageWidth = typeof pageWidth === 'number' && Number.isFinite(pageWidth) && pageWidth > 0
     ? clampRoundedInt(pageWidth, 600, 1600, DEFAULTS.editorPageWidth)
     : 0;
   cfg.editorPaddingX = clampRoundedInt(cfg.editorPaddingX, 16, 200, DEFAULTS.editorPaddingX);
@@ -597,7 +664,14 @@ function createConfigStore(userDataDir, deps = {}) {
   const enqueue = writeQueue.enqueue;
 
   function defaults() {
-    return { ...DEFAULTS, windowBounds: { ...DEFAULTS.windowBounds }, bookDisplay: {}, findBookmarks: [] };
+    return {
+      ...DEFAULTS,
+      windowBounds: { ...DEFAULTS.windowBounds },
+      bookDisplay: {},
+      findBookmarks: [],
+      // A3U-08：数组字段逐份复制，读失败回落的默认值不许和 DEFAULTS 共享引用
+      bookGroups: []
+    };
   }
 
   // 审计修复 #52（E25）：损坏配置的归档名与归档动作。errorCode 非空 = 改名失败：
@@ -750,6 +824,9 @@ function createConfigStore(userDataDir, deps = {}) {
     copy.proofreadWordlists = Array.isArray(cfg.proofreadWordlists)
       ? cfg.proofreadWordlists.slice()
       : cfg.proofreadWordlists;
+    // A3U-08：bookGroups 与上面几项同口径 —— get() 的返回值不许和 cache / DEFAULTS 共享数组。
+    // 注意空清单在 sanitize 里被删掉（「有分组才落盘」），所以只有源对象真的带这个键时才补一份。
+    if (Array.isArray(cfg.bookGroups)) copy.bookGroups = cfg.bookGroups.slice();
     copy.findBookmarks = (Array.isArray(cfg.findBookmarks) ? cfg.findBookmarks : []).map((item) => ({ ...item }));
     const bookDisplay = {};
     for (const [bookId, entry] of Object.entries(cfg.bookDisplay || {})) {
@@ -879,29 +956,69 @@ function createConfigStore(userDataDir, deps = {}) {
       options && options.bookDisplayPatch && typeof options.bookDisplayPatch === 'object'
         ? options.bookDisplayPatch
         : null;
+    // RNDS-03（低）：bookGroupsAdd / bookGroupsRemove 不是配置键（sanitize 会当未知键丢掉），
+    // 必须先在这里剥出来，进写队列后用队列内 current 重算整份清单。
+    const groupsPatch = takeBookGroupsPatch(patch);
     return enqueue(async () => {
       await gateWrite(auto);
       const current = await get();
+      const basePatch = groupsPatch ? groupsPatch.rest : patch;
       // CSTO-B-01（中）：config:set 的 patch 来自渲染层（威胁模型见 S4），两条不可信入口都要封：
       //   ① configVersion 只允许由 load() 读盘归一产生（或磁盘上本来就更高的版本）——
       //      patch 带 999999 不能把本版配置「升」到 D-7 的前向兼容通道；
       //   ② 未知顶层键只看 current（磁盘上已经存在的高版本键），patch 新带进来的未知键一律丢弃。
       // 这样渲染层无论传什么，config.json 都不会多出本版不认识的键，也不会留下假版本号。
+      const mergedBookDisplay = bookDisplayPatch
+        ? mergeBookDisplayPatch(current.bookDisplay, bookDisplayPatch)
+        : null;
       const next = sanitize(
         {
           ...current,
-          ...(patch || {}),
+          ...(basePatch || {}),
+          ...(groupsPatch ? { bookGroups: mergeBookGroups(current.bookGroups, groupsPatch) } : {}),
           configVersion: current.configVersion,
-          ...(bookDisplayPatch
-            ? { bookDisplay: { ...(current.bookDisplay || {}), ...bookDisplayPatch } }
-            : {})
+          ...(mergedBookDisplay ? { bookDisplay: mergedBookDisplay.map } : {})
         },
         { unknownKeysFrom: current }
       );
+      // A4-CONFIG-01（第四轮审计·低）：增量添加的组没进最终清单 = 超出上限（或名字清洗后为空之外
+      // 的异常）—— 旧实现让 sanitize 在 200 条按插入序截断，set() 照样回成功，界面 toast「已新建分组」
+      // 而磁盘上没有这个组。这里在写盘之前如实拒绝，一个字节都不写。
+      if (groupsPatch) {
+        const present = new Set((next.bookGroups || []).map((name) => name.toLowerCase()));
+        const missing = [];
+        for (const item of groupsPatch.add) {
+          const name = sanitizeBookGroups([item])[0];
+          if (name && !present.has(name.toLowerCase())) missing.push(name);
+        }
+        if (missing.length) {
+          const err = new Error(
+            `分组数量已达上限（${MAX_BOOK_GROUPS} 个），这次新建的分组没有保存；可以先删掉不用的分组再试。`
+          );
+          err.code = 'BOOK_GROUPS_FULL';
+          throw err;
+        }
+      }
       if (beforeWrite) await beforeWrite({ current, next });
       // 先写盘：失败就抛出，cache 保持旧值（内存不再「假装已保存」）
       await writeJson(file, next);
       cache = next;
+      // A3-CONFIG-02（2026-11-30 第三轮审计）：bookDisplay 满额时 sanitize 按插入序截断，新书条目
+      // 在末尾被静默丢掉。写盘后核对该书条目是否真的存活；被截断就如实抛软错误（与 T-18 的
+      // setBookDisplay 同口径），不再回成功 + 广播 changed。
+      if (mergedBookDisplay && mergedBookDisplay.touched.length) {
+        const missing = mergedBookDisplay.touched.filter(
+          (key) => !cache.bookDisplay || !Object.prototype.hasOwnProperty.call(cache.bookDisplay, key)
+        );
+        if (missing.length) {
+          const err = new Error(
+            `按书显示设置的条目已达上限（${BOOK_DISPLAY_MAX} 本），这次保存的按书显示设置没有落盘；` +
+              '可以先清理不再打开的书的显示覆盖后重试。'
+          );
+          err.code = 'BOOK_DISPLAY_FULL';
+          throw err;
+        }
+      }
       return cloneConfig(cache);
     });
   }
@@ -955,6 +1072,67 @@ function createConfigStore(userDataDir, deps = {}) {
       await writeJson(file, next);
       cache = next;
       return true;
+    });
+  }
+
+  // A3-IPC-01（2026-11-30 第三轮审计）：校对词表「添加」的读-改-写必须在写队列内完成 —— 旧实现
+  // 在 ipc 层拿队列外快照拼 [...current, picked] 整份写回，两个窗口同时添加时后者会把前者刚写进
+  // 的路径静默盖掉。这里用队列内刚读到的 current 判重复 / 上限 / expectedCount（点击时看到的份数，
+  // 对不上说明列表已在别处变过），返回软结果由 IPC 层映射成 WORDLIST_* 文案；不抛错，避免把一次
+  // 可解释的拒绝变成通用内部错误。
+  async function addProofreadWordlist(filePath, options = {}) {
+    return enqueue(async () => {
+      await gateWrite(false);
+      const cfg = await get();
+      const current = Array.isArray(cfg.proofreadWordlists) ? cfg.proofreadWordlists.slice() : [];
+      const expected = options && options.expectedCount;
+      if (Number.isInteger(expected) && expected >= 0 && expected !== current.length) {
+        return { ok: false, code: 'WORDLIST_CHANGED', list: current.slice() };
+      }
+      const target = typeof filePath === 'string' ? filePath.trim() : '';
+      if (!target || target.length > 1000 || !path.isAbsolute(target)) {
+        return { ok: false, code: 'WORDLIST_MISSING', list: current.slice() };
+      }
+      const key = pathUtils.pathKey(target);
+      if (current.some((item) => pathUtils.pathKey(item) === key)) {
+        return { ok: false, code: 'WORDLIST_DUPLICATE', list: current.slice() };
+      }
+      if (current.length >= WORDLIST_MAX) {
+        return { ok: false, code: 'WORDLIST_LIMIT', list: current.slice() };
+      }
+      const next = sanitize({ ...cfg, proofreadWordlists: [...current, target] });
+      await writeJson(file, next);
+      cache = next;
+      return { ok: true, config: cloneConfig(cache), list: (cache.proofreadWordlists || []).slice() };
+    });
+  }
+
+  // A4-IPC-02（第四轮审计·低）：校对词表的「移除」与添加同一条纪律 —— 读-改-写整段在配置写队列内，
+  // 用队列内刚读到的 current 判份数 / 索引再 splice。以前 IPC 层拿队列外快照 splice 后整份 set，
+  // 并发的添加 / 移除会互相盖掉（刚添加的路径被静默丢弃，或一次移除被静默撤销）。
+  // 返回形状与 add 同族：{ ok, code, config, list }（成功）/ { ok:false, code, list }（判定失败）。
+  async function removeProofreadWordlist(index, options = {}) {
+    return enqueue(async () => {
+      await gateWrite(false);
+      const cfg = await get();
+      const current = Array.isArray(cfg.proofreadWordlists) ? cfg.proofreadWordlists.slice() : [];
+      // 审计修复 #12（E8）：判型先要求 number —— Number(null / '' / false / []) 全是 0，
+      // 不判型会把「没带索引」的坏调用当成「删第 0 份」，静默删掉作者的第一份词表。
+      const expected = options && options.expectedCount;
+      // 点击时看到的份数先判：份数已经变了时，哪怕索引也过期了，也要回「列表变了」（可重试），
+      // 而不是「不在列表里」—— 两者对界面的指引不同。
+      if (Number.isInteger(expected) && expected >= 0 && expected !== current.length) {
+        return { ok: false, code: 'WORDLIST_CHANGED', list: current.slice() };
+      }
+      const at = typeof index === 'number' && Number.isInteger(index) ? index : -1;
+      if (at < 0 || at >= current.length) {
+        return { ok: false, code: 'WORDLIST_NOT_FOUND', list: current.slice() };
+      }
+      current.splice(at, 1);
+      const next = sanitize({ ...cfg, proofreadWordlists: current });
+      await writeJson(file, next);
+      cache = next;
+      return { ok: true, config: cloneConfig(cache), list: (cache.proofreadWordlists || []).slice() };
     });
   }
 
@@ -1071,6 +1249,8 @@ function createConfigStore(userDataDir, deps = {}) {
     getBookDisplay,
     setBookDisplay,
     resetBookDisplay,
+    addProofreadWordlist,
+    removeProofreadWordlist,
     listFindBookmarks,
     upsertFindBookmark,
     removeFindBookmark,

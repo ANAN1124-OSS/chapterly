@@ -73,6 +73,49 @@
     }
     // WP-15（C36）：查找回执的世代令牌——连按回车只有最后一次算数，旧响应不许覆盖新结果。
     const findSeq = staleGuard.createSeq();
+    // A3-REPLACE-02（低）：整本替换的长操作锁 + 进度条（与 book:format 对称）。
+    // 编排器只注入编辑区锁的 begin / end / locked；进度元素由本模块自己建、自己收（右下角提示位），
+    // 宿主没给长操作锁时（旧宿主 / 单测）整条进度条都不出现，替换本身不受影响。
+    const longOp = host.longOp && typeof host.longOp === 'object' ? host.longOp : null;
+    const replaceLockBegin = longOp && typeof longOp.begin === 'function' ? longOp.begin : () => {};
+    const replaceLockEnd = longOp && typeof longOp.end === 'function' ? longOp.end : () => {};
+    const replaceLocked = longOp && typeof longOp.locked === 'function' ? longOp.locked : () => false;
+    let replaceProgressEl = null;
+    function replaceProgressContainer() {
+      if (!longOp) return null;
+      const area = $('toast-area');
+      return area && typeof area.appendChild === 'function' ? area : null;
+    }
+    function showReplaceProgress(text) {
+      if (!replaceProgressContainer()) return;
+      if (!replaceProgressEl) {
+        if (typeof document === 'undefined' || !document || typeof document.createElement !== 'function') return;
+        replaceProgressEl = document.createElement('div');
+        replaceProgressEl.className = 'toast';
+        replaceProgressContainer().appendChild(replaceProgressEl);
+      }
+      replaceProgressEl.textContent = text;
+    }
+    function hideReplaceProgress() {
+      if (replaceProgressEl && replaceProgressEl.parentNode) replaceProgressEl.remove();
+      replaceProgressEl = null;
+    }
+    // 监听只注册一次（preload 的 on() 没有退订）；在途标记不置位时收到的进度一律忽略，
+    // 别的窗口 / 迟到的回包不会在查找面板外乱刷进度条。
+    let replaceProgressBound = false;
+    function bindReplaceProgressOnce() {
+      if (replaceProgressBound) return;
+      replaceProgressBound = true;
+      if (!api || typeof api.onReplaceProgress !== 'function') return;
+      api.onReplaceProgress((progress) => {
+        if (!state.replaceBookRunning || !progress || !progress.total) return;
+        // A4U-03：进度带书身份 —— 别的书（整本替换在途时切了书 / 多窗口）的进度不画到当前进度位。
+        if (progress.bookPath && state.bookPath && String(progress.bookPath) !== String(state.bookPath)) return;
+        const total = Number(progress.total) || 0;
+        const done = Math.max(0, Math.min(Number(progress.done) || 0, total));
+        showReplaceProgress(`正在整本替换：${done}/${total} 章（编辑区已暂锁）`);
+      });
+    }
     if (typeof find !== 'object') throw new TypeError('createFindUi 的 host.find 必须是对象');
     for (const key of ['findLogic', 'editorEl', 'syncEditorOverlay', 'scrollCaretIntoView', 'onEditorInput']) {
       if (find[key] === undefined || find[key] === null) throw new TypeError('createFindUi 的 host.find 缺少 ' + key);
@@ -420,6 +463,40 @@
       row.addEventListener('click', () => jumpToFindResult(result));
       box.appendChild(row);
     }
+    // V221-FIND-01（2026-11-26 复核）：每行都是 <button> —— 整本命中 5000 章就是 5000 个 Tab 停靠点。
+    // 改成 roving tabindex：只有当前行留在 Tab 序列里，↑ / ↓ / Home / End 在结果里移动焦点，
+    // Enter / 空格仍由原生 button 激活。命中清单本身一个不少（不截断结果）。
+    applyFindResultRoving(0);
+  }
+
+  function findResultRows() {
+    const box = $('find-results');
+    return Array.from(box.children || []).filter((el) => el && el.classList && el.classList.contains('find-result'));
+  }
+
+  function applyFindResultRoving(activeIndex = 0) {
+    const rows = findResultRows();
+    rows.forEach((row, index) => {
+      row.tabIndex = index === activeIndex ? 0 : -1;
+    });
+    return rows;
+  }
+
+  function onFindResultsKeyDown(event) {
+    const key = event && event.key;
+    if (key !== 'ArrowDown' && key !== 'ArrowUp' && key !== 'Home' && key !== 'End') return;
+    const rows = findResultRows();
+    if (!rows.length) return;
+    if (event.preventDefault) event.preventDefault();
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const at = rows.indexOf(active);
+    let next = at;
+    if (key === 'Home') next = 0;
+    else if (key === 'End') next = rows.length - 1;
+    else if (key === 'ArrowDown') next = at < 0 ? 0 : Math.min(rows.length - 1, at + 1);
+    else next = at <= 0 ? 0 : at - 1;
+    applyFindResultRoving(next);
+    if (rows[next] && typeof rows[next].focus === 'function') rows[next].focus();
   }
 
   async function jumpToFindResult(result) {
@@ -428,6 +505,11 @@
       toast('这一章已经不存在了', 'warn');
       return;
     }
+    // RNDP-03：进入跳转时先快照查询 / 大小写。切章会在 loadChapterAt 末尾调
+    // restoreFindBookmarkForCurrentChapter —— 目标章有查找书签时，那里会把书签的词 / 大小写
+    // 写回查找框；等 await 回来再读就会拿书签词去 findAll（高亮 / 计数 / 提示与作者点结果时
+    // 的查询对不上）。这次落地只认发起跳转时的条件。
+    const { query, caseSensitive } = readFindOptions();
     // T-22：从结果清单跳转同样是「一次查找落地」，发起前取号。在飞的 await 期间作者可能 Ctrl+F
     // 换词回车（runFind 会正常落地新会话）；本路径的旧回包后到不许把新会话盖掉 —— 修前它不推进
     // findSeq，isCurrent 拦不住，高亮 / 摘要会被旧查询顶回。
@@ -438,11 +520,13 @@
       if (!switched || switched.ok === false) return;
       // 切章期间已经发起了新的查找：这次跳转的后续落地（高亮）让位给新查找。
       if (!findSeq.isCurrent(token)) return;
+      // RNDP-03：书签恢复改写过的查找框 / 大小写，落地时改回发起时的条件 —— 框、高亮、计数、
+      // 状态栏由此说的是同一件事。作者在切章期间真的提交了新查询的话，上面的 isCurrent 已经让位。
+      if ($('find-query').value !== query) $('find-query').value = query;
+      if ($('find-case').checked !== caseSensitive) $('find-case').checked = caseSensitive;
     }
     // 跳过来以后把这一章的命中全部高亮（v0.8-11，提案 N11）：清单是全书搜出来的，
     // 这里按「编辑区里的最新正文」重新数一遍，未保存的修改也算。
-    const query = $('find-query').value;
-    const caseSensitive = $('find-case').checked;
     if (query.trim()) {
       // T-22：与 runFind 同款三重复核（令牌 + 书 / 章身份 + 正文快照）。findAll 在飞期间换了章 /
       // 换了书或在正文里改了字，旧命中下标就不能再画到眼前的编辑区上；作废时不退回首条命中位置
@@ -478,6 +562,19 @@
     scrollCaretIntoView(start);
   }
 
+  // A2-FIND-02：整本查找单飞。每次回车都会起一趟全书读盘 + 扫描，而只有最后一趟会渲染；
+  // 等不到结果连按几次就是几趟并发的全量 I/O。发起前按「条件 + 书」去重：
+  //   - 在途期间同一条件再回车：让位给在途那趟（它落地时渲染的就是同一份结果）；
+  //   - 在途期间换了条件：只记最新一条，等在途落地后再补一趟（不再叠并发）。
+  // 当前章查找走内存里的 findAll（先发后到由 WP-15 的令牌兜底），不进单飞。
+  let bookFindBusy = false;
+  let bookFindBusyKey = '';
+  let bookFindPending = null;
+
+  function findRequestKey(options) {
+    return [options.scope, options.caseSensitive ? '1' : '0', options.query, String(state.bookPath || '')].join('\u0000');
+  }
+
   async function runFind() {
     const options = readFindOptions();
     if (!options.query.trim()) {
@@ -486,11 +583,49 @@
       clearFindSession();
       return;
     }
+    if (options.scope !== 'book') return runFindOnce(options);
+    const key = findRequestKey(options);
+    if (bookFindBusy) {
+      if (key !== bookFindBusyKey) bookFindPending = { key, bookPath: String(state.bookPath || '') };
+      return { ok: false, deduped: true };
+    }
+    bookFindBusy = true;
+    bookFindBusyKey = key;
+    try {
+      return await runFindOnce(options);
+    } finally {
+      bookFindBusy = false;
+      bookFindBusyKey = '';
+      const pending = bookFindPending;
+      bookFindPending = null;
+      if (pending) {
+        // 在途落地后补最新一次；期间条件又回到刚跑过那趟、或已经换了书，就不再补扫。
+        queueMicrotask(() => {
+          if (String(state.bookPath || '') !== pending.bookPath) return;
+          const now = readFindOptions();
+          if (!now.query.trim() || findRequestKey(now) === key) return;
+          void runFind();
+        });
+      }
+    }
+  }
+
+  async function runFindOnce(options) {
     // WP-15（C36）：发起时取号 + 记下书 / 章身份。查找在飞期间连按回车、切章、换书时，
     // 旧回执既不能盖掉新结果，也不能拿旧正文的命中位置去标现在的编辑区。
     const token = findSeq.next();
     const expectedBookPath = state.bookPath;
     const expectedChapter = staleGuard.chapterIdentity(state);
+    // A4-PANEL-02：范围也是「发起时那一拍的条件」——整本查找在途时被切成当前章（或反过来）时，
+    // 旧回执照旧会按发起时的范围画回，下拉与摘要互相矛盾。
+    const expectedScope = options.scope;
+    const scopeChanged = () => readFindOptions().scope !== expectedScope;
+    const dropForScopeChange = () => {
+      clearFindSession();
+      $('find-results').innerHTML = '';
+      $('find-summary').textContent = '查找范围已经切换，这次结果没有显示；请重新查找';
+      return { ok: false, stale: true };
+    };
     $('find-summary').textContent = '查找中…';
     try {
       if (options.scope === 'book') {
@@ -507,6 +642,7 @@
           $('find-results').innerHTML = '';
           return { ok: false, stale: true };
         }
+        if (scopeChanged()) return dropForScopeChange();
         // R4b（V9）：整本查找会跳过超过 128 MB 的章（文件没动），有跳过才在摘要里如实提示
         const skippedNote = payload.skippedTooLarge
           ? `；有 ${payload.skippedTooLarge} 章超过 128 MB，本次已跳过（文件没动）`
@@ -538,6 +674,7 @@
         $('find-results').innerHTML = '';
         return { ok: false, stale: true };
       }
+      if (scopeChanged()) return dropForScopeChange();
       if (editorEl.value !== snapshot) {
         $('find-summary').textContent = '正文刚改过，这次查找结果没有显示；请重新查找';
         $('find-results').innerHTML = '';
@@ -656,6 +793,13 @@
       return;
     }
 
+    // A3-REPLACE-02：整本整理 / 还原备份在途时编辑区已经锁着，两边都在读完整本书、都在用右下角
+    // 进度位，同时跑会互相踩进度与撤销条 —— 与 format 的 longOpLocked() 同口径，直接拒绝。
+    if (replaceLocked()) {
+      toast('另一个长操作正在进行，请等它结束再整本替换', 'warn');
+      return;
+    }
+
     // 整本替换：先处理未保存修改，再确认，替换前由主进程备份原章节
     if (state.dirty) {
       const action = await askUnsaved({
@@ -694,11 +838,25 @@
       // 备份到 _trash/替换备份-*），10 秒内可撤销（撤销 = 用这份替换备份还原）。
       // 未保存拦截仍在前一步：整本替换会直接写盘。
       closeFindPanel();
-      const result = await call(api.replaceBook, bookPath, {
-        query: options.query,
-        replacement: options.replacement,
-        caseSensitive: options.caseSensitive
-      });
+      // A3-REPLACE-02（低）：整本替换会逐章写盘、持续几十秒到几分钟。与 book:format 对称：
+      // 在途期间锁编辑区（只读 + aria-busy）、显示逐章进度，回执到达后才报结果。
+      bindReplaceProgressOnce();
+      state.replaceBookRunning = true;
+      replaceLockBegin();
+      showReplaceProgress(`正在整本替换整本书…（共 ${preview.totalMatches} 处命中，编辑区暂锁）`);
+      let result;
+      try {
+        result = await call(api.replaceBook, bookPath, {
+          query: options.query,
+          replacement: options.replacement,
+          caseSensitive: options.caseSensitive
+        });
+      } finally {
+        // 回执（成功或失败）都解锁；失败时下面的 catch 还要 reloadAfterPartialFailure。
+        state.replaceBookRunning = false;
+        hideReplaceProgress();
+        replaceLockEnd();
+      }
       // C4（v1.8.0 WP-05）：有章被单章上限截断时，回执 / 撤销条都要写清「只替换了前 N 处」，
       // 不能报成整本替换完成。
       const backupName = result.backupDir ? String(result.backupDir).split(/[\\/]/).pop() : '';
@@ -710,7 +868,13 @@
         registerUndo(
           `已整本替换 ${result.chaptersChanged} 章 / ${result.occurrences} 处${result.truncated ? '（部分章截断）' : ''}`,
           async () => {
-            if (state.bookPath !== bookPath) throw new Error('已经换了书，不能撤销');
+            // RNDP-01（高）：撤销会拿替换备份整组覆盖磁盘 + 从磁盘重载，发 IPC 之前先过两道闸。
+            // ① 书身份走 longOpLogic.sameBookPath（与历史还原 / 整本整理 / 还原前备份三条撤销同口径，
+            //    Windows 大小写不敏感、正反斜杠归一），不再裸比较字符串。
+            // ② 编辑区有未保存的字时执行，等于把作者刚写的正文连磁盘带编辑区一起盖掉；
+            //    loadChapterAt 的脏闸拦不住已经发生的写盘，必须在发 IPC 之前就拒绝。
+            if (!longOpLogic.sameBookPath(state.bookPath, bookPath)) throw new Error('已经换了书，不能撤销');
+            if (state.dirty) throw new Error('编辑区有未保存的修改，请先保存后再撤销');
             const back = await call(api.restoreReplaceBackup, bookPath, backupName);
             if (!back || !Number(back.restored)) throw new Error('替换备份里没有可还原的章节');
             await loadChapterAt(state.index);
@@ -725,9 +889,14 @@
         ? `整本替换：${result.chaptersChanged} 章 / ${result.occurrences} 处${truncatedNote}`
         : `整本替换完成：${result.chaptersChanged} 章 / ${result.occurrences} 处`;
       const backupText = result.backupDir ? ' · 原文已备份到 _trash（10 秒内可撤销）' : '';
-      const skippedText = result.skippedTooLarge
-        ? `；有 ${result.skippedTooLarge} 章超过 128 MB，本次已跳过（文件没动）`
-        : '';
+      const skippedText =
+        (result.skippedTooLarge
+          ? `；有 ${result.skippedTooLarge} 章超过 128 MB，本次已跳过（文件没动）`
+          : '') +
+        // A3-REPLACE-01：替换结果超过单章保存上限的章没写盘（写进去就再也保存不了），要如实提示。
+        (result.skippedReplaceTooLarge
+          ? `；有 ${result.skippedReplaceTooLarge} 章的替换结果超过单章保存上限，这一部分本次跳过（文件没动）`
+          : '');
       // WP-13（C2）：回执到达时再判一次——期间换了书 → 不刷新另一本的界面；期间又敲了字 →
       // 正文优先，不从磁盘重载（否则作者刚写的字被覆盖），只刷目录与书架统计。
       const decision = longOpLogic.decideAfterLongOp({
@@ -774,10 +943,14 @@
     $('find-scope').addEventListener('change', () => {
       clearFindSession();
       $('find-results').innerHTML = '';
+      // A4-PANEL-02：在途查找的回执按发起时的范围，切换后一到就会被作废 —— 这里先把话说清楚。
+      $('find-summary').textContent = '查找范围已经切换，请重新查找';
     });
     $('btn-find-replace-one').addEventListener('click', runReplaceOne);
     $('btn-find-replace').addEventListener('click', runReplaceAll);
     $('btn-find-close').addEventListener('click', closeFindPanel);
+    // V221-FIND-01：结果清单的 roving tabindex 键盘导航（列表只占一个 Tab 停靠点）。
+    $('find-results').addEventListener('keydown', onFindResultsKeyDown);
     // 查找框回车：还没查过（或换了词）就查一遍并选中第一处；已经查过就走「下一处」。
     // Shift+回车 = 上一处。stopPropagation 避免 document 上的 Enter 处理再跑一遍（那样会连跳两处）。
     const onFindQueryEnter = (event) => {

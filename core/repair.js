@@ -38,6 +38,27 @@ async function archiveCorruptMeta(bookPath, { copy = false } = {}) {
   return archived;
 }
 
+// REPAIR-01（2026-11-26 审计）：书文件夹被外部删掉（同步盘移走 / 资源管理器删除 / 盘符掉线）之后，
+// 「从目录重建」不能报成功。旧实现里 listTxtFiles 把 ENOENT 吞成「0 章」（0 章是 2026-11-25 起的
+// 合法状态），换书目的写盘又默认 ensureDir —— mkdir 把整个书文件夹重建出来、写一份只有 书目.json
+// 的影子书，界面还报「已重建书目：0 章」，作者以为修好了，实际正文早已跟着目录一起不在了。
+// 换书目之前确认目标目录仍是目录：不在了就如实报错，一个字节都不写（也不 mkdir 把它造回来）。
+async function assertBookFolderPresent(bookPath) {
+  let stat = null;
+  try {
+    stat = await fs.stat(bookPath);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  if (stat && stat.isDirectory()) return;
+  throw new storage.StorageError(
+    'BOOK_DIR_MISSING',
+    stat
+      ? `「${path.basename(bookPath)}」已经不是文件夹了，没有写书目；请检查书架里这一项`
+      : `「${path.basename(bookPath)}」的文件夹已经不在了（可能被移走或删除），没有重建书目；请先在文件管理器里把它放回书架再修复`
+  );
+}
+
 // 换书目的安全顺序（1.6.0 A3 / 审计 E-07；RECOV-01 起归档改复制）：① 新书目先写成临时文件
 // （失败 → 旧文件一个字节没动，书还看得见、还能再修一次）；② 把旧书目**复制**成归档（原文件
 // 不动）；③ 临时文件原子 rename 成 书目.json。②③ 任一步失败都删掉临时文件与归档副本 —— 旧书目
@@ -52,7 +73,10 @@ async function swapMetaFile(bookPath, nextMeta, io = {}) {
   // temp → 书目.json 走 atomic.renameWithRetry（EPERM / EBUSY / EACCES / ENOTEMPTY 重试 3 次），
   // 不再用裸 fs.rename：杀毒 / 同步盘短暂占着文件时，一次失败就把修复判死（V78）。
   const rename = typeof io.rename === 'function' ? io.rename : null;
-  await writeJson(tempPath, nextMeta);
+  // REPAIR-01：写临时文件前确认书文件夹还在；ensureDir 必须关掉 —— 默认的 mkdir 会在目录
+  // 已经被外部删掉时把它重新建出来，于是「重建成功」的其实是一本 0 章的影子书。
+  await assertBookFolderPresent(bookPath);
+  await writeJson(tempPath, nextMeta, { ensureDir: false });
   let archived = null;
   try {
     // RECOV-01：先「复制」归档旧书目（不把它挪走），再原子 rename 新书目覆盖它 —— 任意时刻磁盘上
@@ -142,6 +166,9 @@ async function rebuildFromFiles(bookPath, io = {}) {
     lastOpenChapterId: parsed.length ? `ch_${chaptersLib.pad3(1)}` : null,
     createdAt: now
   };
+  // A2-REPAIR-01 / V221-REPAIR-01：写盘前过修复出口共用的章节文件形态闸（CON.txt / 子目录路径 /
+  // 非 .txt 一律拒绝 —— 这类名字来自外部工具 / 同步盘，读侧会判整本损坏）。
+  assertRepairChapterFiles(bookPath, meta.chapters, 'rebuild');
   // 先写新书目（临时文件）→ 成功后才归档旧文件（1.6.0 A3 / 审计 E-07）
   const saved = await swapMetaFile(bookPath, storage.prepareBookMeta(meta), io);
   return {
@@ -155,22 +182,45 @@ async function rebuildFromFiles(bookPath, io = {}) {
 }
 
 // 从 书目.json.bak 恢复（.bak 是上一次成功写入前的版本）
+// A2-REPAIR-01 / V221-REPAIR-01（2026-11-26 审计）：修复出口的章节文件形态闸门。
+// 读侧 readBookMeta 只拦「章节条数超限 / 两条记录指向同一个文件 / 坏形状字段」，不逐条校验文件名
+// （那一条要等到打开这一章才 BAD_PATH）；而 validateRestorableMeta 只要求 file 是非空字符串、从
+// 目录重建直接拿 readdir 的名字 —— 这类条目能通过修复的前置校验、被写进 书目.json；书卡随即 corrupt、
+// 书依旧点不开，回执却报「已从备份恢复：N 章」/「已重建书目：N 章」，再点同结果，形成修复循环。
+// 所以两个写出口在 swapMetaFile 之前统一过同一道形态闸：整次拒绝并指出第 N 条，绝不静默剔章
+// （剔掉会让章节数悄悄变少、正文与书目错位）。
+// A3-STORAGE-03（第三轮审计·低）：判定本身下沉到 storage.chapterFileShapesProblem，与读侧的
+// 「中断恢复」第三出口共用一份 —— 三个出口各写一遍正是口径漂移的来路。
+function assertRepairChapterFiles(bookPath, chapters, mode) {
+  const problem = storage.chapterFileShapesProblem(bookPath, chapters);
+  if (!problem) return;
+  const tail = mode === 'bak'
+    ? '备份里带着读侧会拒绝的章节文件名，没有恢复；请先修正后再修复（或从目录重建）'
+    : '目录里有读侧会拒绝的章节文件名，没有重建；请重命名该文件后再修复';
+  throw new storage.StorageError(
+    mode === 'bak' ? 'BAK_INVALID' : 'INVALID_META',
+    `第 ${problem.index + 1} 条章节记录的文件名不能用作章节文件（${problem.message}）：${tail}`
+  );
+}
+
+// 从 书目.json.bak 恢复（.bak 是上一次成功写入前的版本）
 async function restoreFromBak(bookPath, io = {}) {
   const bakPath = path.join(bookPath, storage.BOOK_BAK);
   let raw;
   try {
     // V104（v1.8.0 WP-19）：.bak 也是「整份读进内存 → JSON.parse」的小文件，与 readBookMeta 同一条
-    // 独立上限。坏同步盘把 .bak 换成超大文件时先 stat 拒绝，绝不整份读进主进程；超限报
+    // 独立上限。坏同步盘把 .bak 换成超大文件时先拒绝，绝不整份读进主进程；超限报
     // BAK_TOO_LARGE（与「没有 .bak」的 NO_BAK / 「解析不了」的 BAK_INVALID 区分开）。
-    const stat = await fs.stat(bakPath);
-    const tooLarge = storage.readSizeProblem(stat.size, {
+    // STORAGE-01（2026-11-26 审计）：闸门与读盘改在同一个句柄上（open → handle.stat → 同一句柄
+    // readFile）。旧实现按路径 stat 再按路径读，两步之间被换成超大文件时上限按旧尺寸放行。
+    const { buffer } = await storage.readFileWithSizeGate(bakPath, {
       code: 'BAK_TOO_LARGE',
       label: storage.BOOK_BAK,
+      tail: '没有读进内存',
       limit: storage.MAX_META_READ_BYTES,
-      tail: '没有读进内存'
+      encoding: 'utf8'
     });
-    if (tooLarge) throw new storage.StorageError(tooLarge.code, tooLarge.message);
-    raw = await fs.readFile(bakPath, 'utf8');
+    raw = buffer;
   } catch (err) {
     // 闸门报错原样上抛（界面按 code 分支）。
     if (err instanceof storage.StorageError) throw err;
@@ -212,6 +262,9 @@ async function restoreFromBak(bookPath, io = {}) {
     }
     throw err;
   }
+  // A2-REPAIR-01：形状闸门之后再过章节文件形态闸 —— validateRestorableMeta 只要求 file 是非空串，
+  // 子目录路径 / CON.txt / 非 .txt 这类条目写盘后会立刻被读侧判整本损坏（回执却报「恢复成功」）。
+  assertRepairChapterFiles(bookPath, checked.meta.chapters, 'bak');
   // 与重建同一顺序：先写新书目（临时文件）→ 成功后才归档旧文件；.bak 一个字节都不动
   const saved = await swapMetaFile(
     bookPath,

@@ -208,7 +208,7 @@ test('preload：invoke 频道与 main.js 注册的 handle 频道一一对应（�
   assert.equal(new Set(handlers).size, handlers.length, 'main.js 里有重复注册的频道');
 });
 
-test('preload：单向通知 / 上报频道与 main.js 一一对应（14 条通知 + 2 条上报）', () => {
+test('preload：单向通知 / 上报频道与 main.js 一一对应（15 条通知 + 2 条上报）', () => {
   const { exposed, calls } = loadPreload();
   for (const fn of Object.values(exposed.api)) fn(() => {});
   const { sent, received } = mainChannels();
@@ -222,8 +222,10 @@ test('preload：单向通知 / 上报频道与 main.js 一一对应（14 条通�
   // WP6（N2）新增 config:changed（换书架根 → 各窗口刷新 / 孤岛提示）
   // 五-M32（PM-3）新增 power:suspend / power:resume（系统睡眠 / 唤醒 → 写作计时冻结 / 续算）
   // 三审 R4 新增 app:window-minimized（窗口最小化 → 停朗读；只发给发起窗口）
-  assert.equal(calls.subscribed.length, 15);
-  assert.equal(calls.sent.length, 2);
+  // A3-REPLACE-02 新增 replace:progress（整本替换逐章进度 → 编辑区长操作锁 + 进度条）
+  // A4-CRASH-02 新增 app:close-asking / app:close-saving（渲染层上报：等作者选择停表 / 开始写盘重臂）
+  assert.equal(calls.subscribed.length, 16);
+  assert.equal(calls.sent.length, 4);
 });
 
 test('R4（三审）：app:window-minimized 三头到位（最小化时发 → preload 订阅 → tts-ui 停朗读）', () => {

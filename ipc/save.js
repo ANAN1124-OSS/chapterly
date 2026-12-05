@@ -39,6 +39,24 @@ function registerSaveIpc(host) {
     statsSummaryPayload, rememberRecentBook
   } = host;
 
+  // A3-STORAGE-01（第三轮审计·中）：META_SAVE_FAILED 分支里 chars 自愈写成功后的「补记一次」。
+  // 成功路径的记账仍留在 chapter:save 体内（与 stats / statsDelta / statsError 回包同一段）；
+  // 这里只服务失败分支，口径与那段一致：saveCharsDelta → recordSaveChars → 失败只留 warn 日志。
+  // 统计写盘失败绝不抛：统计永远不能挡住正文保存。
+  async function recordSelfHealedSaveStats(cfg, meta, previousChars, chars) {
+    const charsDelta = statsLib.saveCharsDelta(previousChars, chars);
+    const recordedStats = await statsLib.recordSaveChars(getStatsStore(), {
+      day: statsLib.localDayKey(),
+      bookId: meta.id,
+      delta: charsDelta.delta
+    });
+    if (!recordedStats.ok) {
+      // MC-2（五-L21）：原始 message 只进日志（logError 自己脱敏），不跨 IPC。
+      logError('save-derived', recordedStats.error, { level: 'warn', code: 'STATS_RECORD_FAILED' });
+    }
+    return { statsDelta: charsDelta.delta };
+  }
+
   // chapter:save —— 原 main.js registerIpc() 内的保存段（只搬不改）
   handleBook('chapter:save', async (bookPath, chapterId, text, expectedMtimeMs) => {
     // A2（审计 E6）：全仓唯一漏掉正文校验的写盘通道。与 text:format / text:find / replace
@@ -125,6 +143,37 @@ function registerSaveIpc(host) {
         // WP1（E-N1）：书目在「读 meta → 写正文 → 写 meta」之间被应用外改过。正文已经落盘，
         // 但书目这次不许覆盖外部那一版；再按一次保存会读到最新书目（新 stamp）后重试。
         // META_CHANGED 进救稿出口（项 3=A）：界面给「另存 / 复制 / 留在这里」，dirty 保持。
+        // A3-STORAGE-05（第三轮审计·低）：书目被删 / 移走（META_MISSING）与「被外部改过」是两种现场：
+        // 前者再按一次保存会撞 NO_BOOK（readBookMeta 读不到书目），指引必须指向书架上的修复入口，
+        // 不许说「再按一次保存」。正文已落盘这一点与 META_CHANGED 相同，dirty 保持、进救稿出口。
+        if (metaErr.code === 'META_MISSING') {
+          // A4U-04（待确认→确认）：正文已经落盘，这次字数增量如果等到「修复 / 从目录重建」之后就再也
+          // 算不出来（重建书目没有 chars 缓存，下一次保存的基线会读成新正文 → delta=0）。先把这次
+          // 增量尽力记进当日统计（失败只留痕，不改变 META_MISSING 的救稿指引）。
+          try {
+            const lostDelta = statsLib.saveCharsDelta(previousChars, result.chars).delta;
+            const recorded = await statsLib.recordSaveChars(getStatsStore(), {
+              day: statsLib.localDayKey(),
+              bookId: meta.id,
+              delta: lostDelta
+            });
+            if (!recorded || recorded.ok !== true) {
+              logError('save-derived', (recorded && recorded.error) || new Error('统计记录失败'), {
+                level: 'warn',
+                code: 'STATS_RECORD_FAILED'
+              });
+            }
+          } catch (statsErr) {
+            logError('save-derived', statsErr, { level: 'warn', code: 'STATS_RECORD_FAILED' });
+          }
+          throw Object.assign(
+            new Error(
+              '正文已写入磁盘，但 书目.json 在保存途中被移走或删掉了，这次没有重建它；' +
+                '请先用书架上的「修复」入口从 .bak 恢复或按目录重建书目，再回来继续保存'
+            ),
+            { code: 'META_MISSING', mtimeMs: result.mtimeMs }
+          );
+        }
         if (metaErr.code === 'META_CHANGED') {
           throw Object.assign(
             new Error(
@@ -133,6 +182,20 @@ function registerSaveIpc(host) {
             ),
             { code: 'META_CHANGED', mtimeMs: result.mtimeMs }
           );
+        }
+        // A2-STORAGE-03（低）：正文已落盘、书目没写成功 —— 内存 meta 里本章 chars 已是新正文的字数，
+        // 磁盘书目还是旧值；而扫描回填只补「缺失」的章、永不重算有限值，书卡总字数会长期偏离正文。
+        // 这里复用批量失败后的同一套「定点 chars 补写」（仍持书锁、尽力而为）：短暂占用 / 杀软锁
+        // 过一会儿能写成功的，字数当场自愈；写不成也不掩盖下面的原始错误。
+        // META_CHANGED 不走这里（上面已单独回包）：外部那一版书目不许用同一个旧 stamp 二次覆盖，
+        // 作者再按一次保存会读入最新书目重试，那时 chars 自然按最新正文补上。
+        // A3-STORAGE-01：这次 chars 自愈要是真写成功了，磁盘书目里的基线已经是这次的新字数 ——
+        // 若把增量留给「再按一次保存」，重试时 previousChars 读到的是新值，delta 恒为 0，这一章
+        // 当天的码字增量永久少记。趁手里还握着落盘前的旧基线，当场记一次；自愈没成功则留给重试
+        //（那时磁盘基线还是旧的，重试按旧的算，不会双记）。
+        const charsHealed = await storage.persistCharsAfterFailure(bookPath, meta);
+        if (charsHealed) {
+          await recordSelfHealedSaveStats(cfg, meta, previousChars, result.chars);
         }
         // A7（审计 E4）：正文已经写进磁盘、书目没更新成功。不能把这次保存整体当失败——
         // 渲染层会以为正文没保存（关窗时可能让作者重写 / 丢弃刚写的内容）。回可判别的部分成功：

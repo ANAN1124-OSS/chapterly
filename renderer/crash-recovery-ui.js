@@ -63,6 +63,9 @@
     let lastSnapshotKey = '';
     let lastSnapshotAt = 0;
     let lastDraftId = '';
+    // A3-CRASH-01：已经提示过「保留草稿占着这一章」的身份键（书 + 章）—— 周期写入会一直重试，
+    // 每个身份只弹一次，不许每 30 秒打扰作者。
+    let keptBlockedKey = '';
 
     function enabled() {
       return Boolean(state.config && state.config.crashDraftEnabled === true);
@@ -75,6 +78,18 @@
       const chapter = chapters[state.index];
       if (!chapter || !chapter.id) return null;
       return chapter;
+    }
+
+    // A3-CRASH-01：主进程拒绝覆盖作者选过「先留着」的草稿位 = 这一章的崩溃兜底暂时不生效
+    // （周期写入会一直重试，直到作者恢复 / 丢弃那份保留草稿）。这是唯一一条「写不进草稿」但
+    // 必须让作者知道的失败：弹一次 warn，提示他可以先 Ctrl+S 落盘。其它失败照旧静默重试。
+    function warnIfKeptBlocked(code, snapshotKey) {
+      if (code !== 'DRAFT_KEPT' || keptBlockedKey === snapshotKey) return;
+      keptBlockedKey = snapshotKey;
+      toast(
+        '这一章有一份「先留着」的崩溃草稿还占着位置：先恢复或丢弃它，这一章才会重新写崩溃草稿；建议先 Ctrl+S 保存当前修改',
+        'warn'
+      );
     }
 
     // 周期上报（也供 E2E 钩子直接调）：成功回 draftId；被开关 / 状态挡住时回 code，页面不提示。
@@ -110,10 +125,16 @@
           at: new Date(now).toISOString()
         });
         if (!result || result.ok === false) {
-          return { ok: false, code: (result && result.code) || 'DRAFT_WRITE_FAILED' };
+          const code = (result && result.code) || 'DRAFT_WRITE_FAILED';
+          warnIfKeptBlocked(code, snapshotKey);
+          return { ok: false, code };
         }
         const data = result.data || {};
-        if (data.saved !== true) return { ok: false, code: data.code || 'DRAFT_NOT_SAVED' };
+        if (data.saved !== true) {
+          const code = data.code || 'DRAFT_NOT_SAVED';
+          warnIfKeptBlocked(code, snapshotKey);
+          return { ok: false, code };
+        }
         lastSnapshotText = text;
         lastSnapshotKey = snapshotKey;
         lastSnapshotAt = now;
@@ -149,12 +170,27 @@
       }
     }
 
+    // CRASH-03（中）：选「先留着，下次再恢复」= 让主进程把这份草稿标成保留（元数据 keep=true），
+    // 干净退出时 endSession 不再删它。返回是否真的标记上（标记失败要如实提示，别让作者以为留好了）。
+    async function keepOne(draftId) {
+      try {
+        const result = await api.keepCrashDraft(draftId);
+        if (!result || result.ok === false) return false;
+        const data = softData(result);
+        return Boolean(data && data.ok !== false && Number(data.kept) > 0);
+      } catch {
+        return false;
+      }
+    }
+
     // 旧M4（一轮·中）/ S2（三审）：恢复草稿后**不删**草稿文件——恢复出来的正文只在编辑区里
     // （仍是未保存状态）。以前这里立刻 discardOne：恢复后编辑区再崩一次 / 作者没保存就退出，
     // 这段字就只剩编辑区那一份、彻底没了。现在先把草稿标记成「本窗口已恢复」（主进程只对它
     // 自己那扇窗口放行，别的窗口不再重复提示），正文保留到：
-    //   · 成功 Ctrl+S（保存链的干净回执走 noteSaved → 按书 + 章删掉）；
-    //   · 或下一次周期草稿落盘（同一个草稿位被新正文覆盖）。
+    //   · 成功 Ctrl+S（保存链的干净回执走 noteSaved → 按书 + 章删掉）；A3-CRASH-01 起，带保留
+    //     标记的草稿除外 —— 保存别的修改不等于处理了作者明确要求「先留着」的那份；
+    //   · 或下一次周期草稿落盘（同一个草稿位被新正文覆盖）；带保留标记的草稿同样除外，主进程会
+    //     拒绝覆盖（回 DRAFT_KEPT），恢复这份草稿时由 consumed 分支清掉标记后才恢复正常。
     async function markConsumed(draftId) {
       try {
         const result = await api.discardCrashDraft({ draftId, consumed: true });
@@ -298,6 +334,12 @@
         await restoreOne(meta);
         return 'continue';
       }
+      // CRASH-03（中）：「先留着，下次再恢复」不是「什么都不做」——本次运行（渲染进程崩溃重载后）
+      // 写进草稿位的那份带的是本进程 ownerToken，主进程干净退出时默认清本进程草稿。以前这里直接
+      // return 'stop'，作者刚选的「先留着」在退出时被静默删掉。现在写显式保留标记；标记失败要如实
+      // 提示（那份正文只剩编辑区一份，退出就真没了）。
+      const kept = await keepOne(meta.draftId);
+      if (!kept) toast('这份草稿没能标记保留，退出时可能被清掉；请先恢复或另存一份', 'warn');
       return 'stop';
     }
 

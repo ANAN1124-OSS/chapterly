@@ -172,6 +172,14 @@
     }
     hideHeaderMenus();
     if (!$('find-backdrop').classList.contains('hidden')) closeFindPanel();
+    // A2-PANEL-01（低）：上一轮结果属于另一本书时，先按归属丢弃 —— 换书后 state.proofread 还留着
+    // 上一本的命中与规则计数，而 0 章书 / 忙碌的 runProofread 会早退（清空逻辑在早退之后），
+    // 旧结果就顶在面板上冒充「这本书的问题」，作者可能据此误判。
+    if (state.proofread && proofreadOwnerPath !== state.bookPath) {
+      state.proofread = null;
+      $('proofread-results').innerHTML = '';
+      $('proofread-summary').textContent = '';
+    }
     $('proofread-scope').value = state.proofreadScope === 'book' ? 'book' : 'current';
     $('proofread-backdrop').classList.remove('hidden');
     renderProofreadRules();
@@ -224,6 +232,8 @@
   let proofreadRerunPending = false;
   // RPAN-A-03：面板世代。关面板 / 重开面板各推进一次；在途回执回来时世代对不上就整份丢弃。
   let proofreadEpoch = 0;
+  // A2-PANEL-01：这一轮结果属于哪本书（换书后 state.proofread 还留着上一本的命中，打开面板要按归属丢弃）
+  let proofreadOwnerPath = '';
   // 每条规则一行「名字 + 本次命中数」，点一下临时关掉。开关只存在 state.proofreadRules
   // （本次会话内存）：不写配置、不新增字段，重开应用回默认（中英间距默认关）。
   function proofreadRuleState() {
@@ -429,7 +439,9 @@
 
   async function addProofreadWordlist() {
     try {
-      const res = await call(api.addProofreadWordlist);
+      // A3-IPC-01：把点击时看到的份数一起发去核对（列表在别处变过就明确拒绝，不按旧快照追加）
+      const expectedCount = proofreadListsOf(state.proofreadWordList).length;
+      const res = await call(api.addProofreadWordlist, expectedCount);
       if (!res || res.canceled) return { canceled: true };
       if (res.added === false) {
         toast(res.message || '这份词表不能添加', 'warn');
@@ -655,6 +667,8 @@
       let payload;
       // WP-15（V202）：发起时的书 / 章身份先记下；回执回来只对这份身份结算。
       const expectedBookPath = staleGuard.chapterIdentity(state).bookPath;
+      // A2-PANEL-01：结果归属这本书（回执丢弃时也照记，下一次打开面板按它判断要不要清旧结果）。
+      proofreadOwnerPath = expectedBookPath;
       if (scope === 'book') {
         const override = currentChapterRef();
         payload = await call(api.proofreadBook, expectedBookPath, runOptions, override);
@@ -723,6 +737,16 @@
       return { ok: false, message: err.message };
     } finally {
       setProofreadBusy(false);
+      // V221-PANEL-01（2026-11-26 复核）：重开面板撞上在途校对时，摘要先被写成「正在通读…」；
+      // 这一轮结束（回执常因关过面板被作废）后必须重新结算一次，否则会永久停在忙碌文案、按钮却已可点。
+      if (epochAtStart !== proofreadEpoch && !$('proofread-backdrop').classList.contains('hidden')) {
+        if (!state.proofread) {
+          $('proofread-summary').textContent = '上一轮校对已作废（面板重开过），请重新校对';
+        } else {
+          renderProofreadSummary();
+        }
+        renderProofreadResults();
+      }
       // 跑的过程中被点过开关（面板还开着、也没被关掉重开）：立刻按最新开关再跑一次
       if (proofreadRerunPending) {
         proofreadRerunPending = false;
@@ -788,7 +812,21 @@
   }
 
 
+    // A4-PANEL-03（第四轮审计·低）：切章链路要能作废「本章」结果 —— 校对面板默认 scope=current，
+    // 结果落地后摘要写「本章…」；切到别的章后面板还开着，上一章的可疑条目仍标成「本章」、点条目会
+    // 跳回上一章。整本结果与切章无关，不在这里动（由面板自己按书归属处理）。
+    function invalidateChapterScopedProofread() {
+      if (proofreadScope() !== 'current') return false;
+      if (!state.proofread || state.proofread.scope === 'book') return false;
+      state.proofread = null;
+      $('proofread-results').innerHTML = '';
+      $('proofread-summary').textContent =
+        '已经切到另一章：上一章的校对结果已作废，点「开始校对」重新检查这一章';
+      return true;
+    }
+
     return {
+      invalidateChapterScopedProofread,
       proofreadWordListText,
       refreshProofreadWordList,
       openProofreadPanel,

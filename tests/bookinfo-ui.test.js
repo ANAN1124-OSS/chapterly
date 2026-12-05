@@ -33,7 +33,40 @@ const openBookGuardSrc = fs.readFileSync(path.join(ROOT, 'renderer', 'open-book-
 const moduleCode = moduleSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
 
 // 假 DOM 本体：共享基线（TEST-D-02），本域只注入书卡菜单定位用的固定 getBoundingClientRect。
-const BOOKINFO_EL_SPEC = { extra: () => ({ getBoundingClientRect: () => ({ right: 400, bottom: 300, top: 0, left: 0 }) }) };
+const BOOKINFO_EL_SPEC = {
+  // A2-FOCUS-01：单卡路径要按选择器建卡 / 取卡（`holder.querySelector('.book-card[data-path]')`）；
+  // 共享假 DOM 只在 spec.query 给实现时才有 querySelector，这里补一个最小深搜。
+  query: (selector, el) => {
+    const out = [];
+    const visit = (node) => {
+      for (const child of node.children || []) {
+        if (
+          selector === '.book-card[data-path]' &&
+          String(child.className).split(/\s+/).includes('book-card') &&
+          child.dataset &&
+          child.dataset.path
+        ) {
+          out.push(child);
+        }
+        visit(child);
+      }
+    };
+    visit(el);
+    return out;
+  },
+  extra: (el) => ({
+    getBoundingClientRect: () => ({ right: 400, bottom: 300, top: 0, left: 0 }),
+    // A2-FOCUS-01：单卡增量会用 replaceWith 换卡（真实 DOM 有，共享基线刻意不实现）
+    replaceWith(node) {
+      const parent = el.parentNode;
+      const at = parent && parent.children ? parent.children.indexOf(el) : -1;
+      if (at < 0) return;
+      parent.children.splice(at, 1, node);
+      node.parentNode = parent;
+      el.parentNode = null;
+    }
+  })
+};
 const makeEl = (tag = 'div', id = '') => preambles.makeEl(tag, id, BOOKINFO_EL_SPEC);
 
 function makeDocument() {
@@ -140,7 +173,27 @@ function build(options = {}) {
     async setConfig(patch) {
       calls.setConfig.push(patch);
       if (options.setConfigError) throw new Error(options.setConfigError);
-      return { ...(state.globalConfig || {}), ...patch };
+      // RNDS-03：主进程的 config:set 现在接 bookGroupsAdd / bookGroupsRemove 增量操作，
+      // 在写队列内基于最新值重算整份清单；测试桩按同一契约合并，state 形状才不会失真。
+      const next = { ...(state.globalConfig || {}), ...patch };
+      const adding = Array.isArray(patch && patch.bookGroupsAdd);
+      const removing = Array.isArray(patch && patch.bookGroupsRemove);
+      if (adding || removing) {
+        const remove = new Set((patch.bookGroupsRemove || []).map((name) => String(name).toLowerCase()));
+        const groups = (Array.isArray(next.bookGroups) ? next.bookGroups : []).filter(
+          (name) => !remove.has(String(name).toLowerCase())
+        );
+        for (const name of patch.bookGroupsAdd || []) {
+          const value = String(name == null ? '' : name).trim();
+          if (value && !groups.some((item) => item.toLowerCase() === value.toLowerCase())) groups.push(value);
+        }
+        delete next.bookGroupsAdd;
+        delete next.bookGroupsRemove;
+        if (groups.length) next.bookGroups = groups;
+        else delete next.bookGroups;
+      }
+      state.globalConfig = next;
+      return next;
     }
   };
   const host = {
@@ -308,10 +361,46 @@ test('saveBookInfoDialog：没有变化时提示「没有变化」；失败时�
   const dom = makeDocument();
   const fail = build({ dom, saveError: '书目只读' });
   fail.state.bookInfoBook = makeBook();
+  dom.map.get('bookinfo-author').value = '新作者'; // A3-BOOKINFO-01：没改字段的保存不再发 IPC
   const res = await fail.ui.saveBookInfoDialog();
   assert.deepEqual(res, { ok: false, message: '书目只读' });
   assert.equal(dom.map.get('bookinfo-error').textContent, '保存失败：书目只读');
   assert.equal(fail.state.bookInfoBook !== null, true, '失败不关弹层');
+});
+
+// A3-BOOKINFO-01（第三轮审计·中）：保存只提交相对「开窗时那一版」改过的字段。
+// 旧实现把表单四个字段整份回写，存储层「读最新书目再合并」的防覆盖意图被废掉：另一个窗口刚存的
+// 作者 / 分组 / 标签 / 简介会被开窗快照的旧值静默盖回去（界面还报「已保存」）。
+test('A3-BOOKINFO-01：只提交改过的字段，别的窗口刚存的字段不被陈旧快照回退', async () => {
+  const dom = makeDocument();
+  const ctx = build({ dom });
+  const book = makeBook({ author: '开窗时的作者', group: '开窗时的分组', tags: ['甲'], brief: '开窗时的简介' });
+  assert.equal(ctx.ui.openBookInfoDialog(book), true);
+  assert.equal(dom.map.get('bookinfo-author').value, '开窗时的作者', '前置：表单填的是开窗快照');
+
+  // 另一个窗口把作者 / 分组 / 简介都改了（本窗口看不到）；本窗口只改标签。
+  dom.map.get('bookinfo-tags').value = '乙、丙';
+  const res = await ctx.ui.saveBookInfoDialog();
+
+  assert.deepEqual(res, { ok: true, changed: true });
+  assert.equal(ctx.calls.updateBookInfo.length, 1);
+  const [path, patch] = ctx.calls.updateBookInfo[0];
+  assert.equal(path, '/书库/书甲');
+  assert.deepEqual(
+    patch,
+    { tags: ['乙', '丙'] },
+    '没改的字段一个都不许提交（否则会把别的窗口刚存的值静默回退）'
+  );
+
+  // 只把标签写成「同样的值（带多余空格 / 重复）」不算修改 → 不写盘，提示没有变化。
+  const dom2 = makeDocument();
+  const ctx2 = build({ dom: dom2 });
+  assert.equal(ctx2.ui.openBookInfoDialog(makeBook({ tags: ['甲'] })), true);
+  dom2.map.get('bookinfo-tags').value = ' 甲、甲 ';
+  const noop = await ctx2.ui.saveBookInfoDialog();
+  assert.deepEqual(noop, { ok: true, changed: false });
+  assert.equal(ctx2.calls.updateBookInfo.length, 0, '清洗后没变化的保存不写盘');
+  assert.deepEqual(ctx2.calls.toast, [['书籍信息没有变化', undefined]]);
 });
 
 // ---------- 书架渲染 ----------
@@ -420,6 +509,122 @@ test('renderShelf 缓存（B6）：书卡内容没变就复用同一批节点，
   info.chapterHits = [{ index: 1, name: '第二章' }];
   ctx.ui.renderShelf();
   assert.notEqual(grid.children.find((el) => el.className === 'book-card'), hitCard, '章节命中变了要重建');
+});
+
+// A2-FOCUS-01（低）：shelf:changed 单卡替换书卡时，后台刷新会把焦点连旧卡一起摘掉 → activeElement
+// 掉回 body。替换前记下卡内焦点位置，换完在新卡的同一位置恢复。
+test('A2-FOCUS-01：renderShelfCard 单卡替换时卡内焦点不丢（换到新卡同一控件）', () => {
+  const book = makeBook();
+  const info = bookInfoLib.readBookInfo(book);
+  const ctx = build({ books: [book], rows: [{ book, info }] });
+  ctx.ui.renderShelf();
+  const grid = ctx.dom.map.get('book-grid');
+  const firstCard = grid.children.find((el) => el.className === 'book-card');
+  // 在卡里找一个真实按钮（卡内 ⋯ 菜单 / 修复按钮等），把它当成当前焦点
+  const findButton = (root) => {
+    for (const child of root.children || []) {
+      if (child.tagName === 'button') return child;
+      const deep = findButton(child);
+      if (deep) return deep;
+    }
+    return null;
+  };
+  const focused = findButton(firstCard);
+  assert.ok(focused, '前提：卡里要有可聚焦按钮');
+  const pathOf = (root, target) => {
+    const path = [];
+    let cursor = target;
+    while (cursor && cursor !== root) {
+      const parent = cursor.parentNode;
+      path.unshift(parent.children.indexOf(cursor));
+      cursor = parent;
+    }
+    return path;
+  };
+  const focusPath = pathOf(firstCard, focused);
+  ctx.dom.doc.activeElement = focused;
+  assert.equal(ctx.ui.renderShelfCard(book.path), true, '前提：单卡路径命中（顺序 / 筛选都没变）');
+  const freshCard = grid.children.find((el) => el.className === 'book-card');
+  assert.notEqual(freshCard, firstCard);
+  let restored = freshCard;
+  for (const index of focusPath) restored = restored.children[index];
+  assert.ok(restored && restored._focus > 0, '新卡同一位置的控件要重新拿到焦点（不许掉回 body）');
+});
+
+// A3-RENDER-01（低）：索引路径只保证「位置」，不保证「还是那个控件」。书卡子节点会随数据增减
+//（分组 / 作者 / 简介行、冲突徽标、章节命中行、修复按钮），同一索引可能落到别的按钮或不可聚焦的
+// div 上 —— 前者按 Enter 会打开错误章节，后者等于焦点掉回 body。恢复前必须核对控件身份。
+test('A3-RENDER-01：书卡多了简介行后，焦点按身份找回新卡的「⋯」，不落到同索引的 div', () => {
+  const book = makeBook();
+  const info = { ...bookInfoLib.readBookInfo(book), chapterHits: [] };
+  const ctx = build({ books: [book], rows: [{ book, info }] });
+  ctx.ui.renderShelf();
+  const grid = ctx.dom.map.get('book-grid');
+  const firstCard = grid.children.find((el) => el.className === 'book-card');
+  const more = firstCard.children.find((el) => el.className === 'book-card-more');
+  assert.ok(more, '前提：书卡要有「⋯」按钮');
+  ctx.dom.doc.activeElement = more;
+  // 另一窗口刚存了简介：新卡在 meta 前多一行 .book-card-brief，旧索引 [3] 现在指向 .book-card-time
+  book.brief = '另一窗口刚填的简介';
+  info.brief = book.brief;
+  assert.equal(ctx.ui.renderShelfCard(book.path), true, '前提：单卡路径命中（顺序 / 筛选都没变）');
+  const freshCard = grid.children.find((el) => el.className === 'book-card');
+  assert.notEqual(freshCard, firstCard);
+  const timeEl = freshCard.children.find((el) => el.className === 'book-card-time');
+  assert.ok(timeEl, '前提：新卡有 .book-card-time');
+  const freshMore = freshCard.children.find((el) => el.className === 'book-card-more');
+  assert.ok(freshMore, '前提：新卡有「⋯」按钮');
+  assert.equal(timeEl._focus, 0, '同索引落到的 div 不许拿焦点（div 拿焦点等于掉回 body）');
+  assert.equal(freshMore._focus, 1, '结构变了也要按身份找回新卡的「⋯」（报告验收口径：activeElement 仍是 ⋯）');
+  assert.equal(freshCard._focus, 0, '找得到同一控件时不必把焦点退回整张卡');
+});
+
+test('A3-RENDER-01：章节命中增删后同一索引指着另一章时，焦点跟着原章走，不打开别的章', () => {
+  const book = makeBook();
+  const info = { ...bookInfoLib.readBookInfo(book), chapterHits: [{ index: 1, name: '第一章' }, { index: 2, name: '第二章' }] };
+  const ctx = build({ books: [book], rows: [{ book, info }] });
+  ctx.ui.renderShelf();
+  const grid = ctx.dom.map.get('book-grid');
+  const firstCard = grid.children.find((el) => el.className === 'book-card');
+  const chapterButtons = (card) => {
+    const line = card.children.find((el) => el.className === 'book-card-match');
+    return line ? line.children.filter((el) => el.tagName === 'button') : [];
+  };
+  const oldButtons = chapterButtons(firstCard);
+  assert.equal(oldButtons.length, 2, '前提：旧卡两枚章名按钮');
+  ctx.dom.doc.activeElement = oldButtons[1]; // 第二章（索引 2）
+  // 另一窗口补了一章：命中行前移一位，旧索引指着的按钮变成第一章
+  info.chapterHits = [{ index: 0, name: '第零章' }, { index: 1, name: '第一章' }, { index: 2, name: '第二章' }];
+  assert.equal(ctx.ui.renderShelfCard(book.path), true, '前提：单卡路径命中');
+  const freshCard = grid.children.find((el) => el.className === 'book-card');
+  const freshButtons = chapterButtons(freshCard);
+  assert.equal(freshButtons.length, 3, '前提：新卡三枚章名按钮');
+  const oldPathNode = freshButtons[1];
+  assert.equal(oldPathNode.dataset.chapterIndex, '1', '前提：同一位置现在确实是另一章（索引 1）');
+  const sameChapterNode = freshButtons[2];
+  assert.equal(sameChapterNode.dataset.chapterIndex, '2', '前提：第二章挪到了后面');
+  assert.equal(oldPathNode._focus, 0, '指着另一章时不许聚焦（Enter 会打开错误章节）');
+  assert.equal(sameChapterNode._focus, 1, '同一索引不再是原章时按 data-chapter-index 找回原章的按钮');
+});
+
+test('A3-RENDER-01：原控件在新卡里已不存在时退回聚焦新卡本身，不猜别的控件', () => {
+  const book = makeBook();
+  const info = { ...bookInfoLib.readBookInfo(book), chapterHits: [{ index: 0, name: '第零章' }, { index: 1, name: '第一章' }] };
+  const ctx = build({ books: [book], rows: [{ book, info }] });
+  ctx.ui.renderShelf();
+  const grid = ctx.dom.map.get('book-grid');
+  const firstCard = grid.children.find((el) => el.className === 'book-card');
+  const line = firstCard.children.find((el) => el.className === 'book-card-match');
+  const oldButtons = line.children.filter((el) => el.tagName === 'button');
+  ctx.dom.doc.activeElement = oldButtons[1]; // 第一章
+  info.chapterHits = [{ index: 0, name: '第零章' }]; // 第一章被另一窗口删掉
+  assert.equal(ctx.ui.renderShelfCard(book.path), true, '前提：单卡路径命中');
+  const freshCard = grid.children.find((el) => el.className === 'book-card');
+  const freshLine = freshCard.children.find((el) => el.className === 'book-card-match');
+  const freshButtons = freshLine.children.filter((el) => el.tagName === 'button');
+  assert.equal(freshButtons.length, 1, '前提：新卡只剩一章命中');
+  assert.equal(freshButtons[0]._focus, 0, '剩下的按钮不是原控件，不许拿焦点');
+  assert.equal(freshCard._focus, 1, '找不到原控件时聚焦新卡本身（tabIndex=0，键盘仍停在这本书上）');
 });
 
 test('renderShelfGroupBar：没有分组 / 标签 → 收起并清空；有分组 → 全部分组（N）+ 未分组（N）+ 各分组（N），非法选中值回落到全部', () => {
@@ -724,8 +929,10 @@ test('setupBookinfoUi：弹层 Enter 提交 / 取消 / 保存 / 分组筛选四�
   const backdrop = dom.map.get('bookinfo-backdrop');
   assert.deepEqual(backdrop._listeners.map((l) => l.type), ['keydown']);
 
-  // Enter → 保存（先摆一个可保存的书）
+  // Enter → 保存（先摆一个可保存的书；A3-BOOKINFO-01 起「一个字段都没改」不再发 IPC，
+  // 这里先改一个字段，才是在测保存绑定本身）
   ctx.state.bookInfoBook = makeBook();
+  dom.map.get('bookinfo-author').value = '新作者';
   let saved = 0;
   const origSave = ctx.host.api.updateBookInfo;
   ctx.host.api.updateBookInfo = async (...args) => { saved += 1; return origSave(...args); };
@@ -765,6 +972,7 @@ test('setupBookinfoUi：弹层 Enter 提交 / 取消 / 保存 / 分组筛选四�
     // 再摆一本书测保存按钮——否则第二次会被守卫正确地挡掉。
     await new Promise((resolve) => setImmediate(resolve));
     ctx.state.bookInfoBook = makeBook();
+    dom.map.get('bookinfo-author').value = '又改了一个作者';
     dom.map.get('btn-bookinfo-save')._fire('click');
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(saved, before + 1, '保存按钮也触发保存');
@@ -819,7 +1027,9 @@ test('输入法组字中按 Enter 不触发 updateBookInfo（V73）', async () =
   assert.equal(prevented, 0, 'keyCode 229 的 Enter 也不该拦默认行为');
   assert.equal(dom.map.get('bookinfo-backdrop').classList.contains('hidden'), false, '弹层仍开着');
 
-  // 组字结束后的普通 Enter 仍是提交（旧行为不变）
+  // 组字结束后的普通 Enter 仍是提交（旧行为不变）；A3-BOOKINFO-01 起先改一个字段
+  //（一个字段都没改的保存不再发 IPC），这里测的是「Enter 触发保存」本身。
+  dom.map.get('bookinfo-author').value = '组字结束后填的作者';
   backdrop._fire('keydown', {
     key: 'Enter',
     target: { id: 'bookinfo-author', tagName: 'INPUT' },
@@ -843,6 +1053,7 @@ test('连按两次只调用一次 updateBookInfo（V75）', async () => {
   };
   const ctx = build({ dom, call });
   ctx.state.bookInfoBook = makeBook();
+  dom.map.get('bookinfo-author').value = '新作者';
   const first = ctx.ui.saveBookInfoDialog();
   const second = await ctx.ui.saveBookInfoDialog();
   assert.equal(ipcCount, 1, '第一次还没回来时，连按的第二次不该再发 IPC');
@@ -869,6 +1080,7 @@ test('RSHE-B-02：同一本书关掉重开时，在飞保存的收尾不许关�
   const ctx = build({ dom, call });
   const book = makeBook();
   assert.equal(ctx.ui.openBookInfoDialog(book), true);
+  dom.map.get('bookinfo-author').value = '第一次的修改';
   const first = ctx.ui.saveBookInfoDialog(); // 在飞
   assert.equal(ipcCount, 1);
   // 作者没等回来：关掉弹层、又对同一本书重开并继续输入
@@ -1337,6 +1549,7 @@ test('saveBookInfoDialog（WP-15 / C15）：A 在飞时切到 B 再保存 → B 
   const bookA = makeBook({ author: '甲作者', brief: '甲简介' });
   const bookB = makeBook({ path: '/书库/书乙', folder: '书乙', title: '书乙', author: '乙作者', brief: '乙简介' });
   assert.equal(ctx.ui.openBookInfoDialog(bookA), true);
+  dom.map.get('bookinfo-author').value = '甲作者（改过）';
   const inFlight = ctx.ui.saveBookInfoDialog();
   assert.equal(ctx.ui.openBookInfoDialog(bookB), true);
   assert.equal(dom.map.get('bookinfo-error').textContent, '', 'B 的弹层初始没有错误');
@@ -1364,6 +1577,7 @@ test('saveBookInfoDialog（WP-15 / C15）：A 的失败回执不写进 B 的弹�
   const bookA = makeBook({ author: '甲作者', brief: '甲简介' });
   const bookB = makeBook({ path: '/书库/书乙', folder: '书乙', title: '书乙', author: '乙作者', brief: '乙简介' });
   ctx.ui.openBookInfoDialog(bookA);
+  dom.map.get('bookinfo-author').value = '甲作者（改过）';
   const inFlight = ctx.ui.saveBookInfoDialog();
   ctx.ui.openBookInfoDialog(bookB);
 
@@ -1419,7 +1633,7 @@ test('新建分组：写入 config.bookGroups，空分组立即进入分组清�
   const result = await ctx.ui.createShelfGroup();
   assert.equal(result.ok, true);
   assert.equal(result.name, '短篇');
-  assert.deepEqual(ctx.calls.setConfig, [{ bookGroups: ['短篇'] }], '只写 bookGroups 一个键');
+  assert.deepEqual(ctx.calls.setConfig, [{ bookGroupsAdd: ['短篇'] }], '只提交新增操作（不再把整表写回）');
   assert.deepEqual(ctx.state.globalConfig.bookGroups, ['短篇']);
   assert.match(ctx.calls.toast.at(-1)[0], /已新建分组「短篇」/);
 
@@ -1439,7 +1653,7 @@ test('新建分组：写入 config.bookGroups，空分组立即进入分组清�
 test('删除空分组：只删配置清单；有书的分组拒绝', async () => {
   const emptyGroup = build({ books: [], globalConfig: { booksRoot: '/书库', bookGroups: ['短篇', '旧组'] } });
   assert.equal((await emptyGroup.ui.deleteEmptyShelfGroup('旧组')).ok, true);
-  assert.deepEqual(emptyGroup.calls.setConfig, [{ bookGroups: ['短篇'] }]);
+  assert.deepEqual(emptyGroup.calls.setConfig, [{ bookGroupsRemove: ['旧组'] }], '删除也只提交 remove 操作');
 
   const withBook = build({
     books: [{ path: '/库/甲', title: '甲', group: '书友' }],
@@ -1476,4 +1690,26 @@ test('分组条 / 移到分组菜单 / 管理分组：配置里的空分组也�
   assert.ok(emptyRow, '空分组要出现在管理列表');
   assert.equal(emptyRow.children.some((el) => el.dataset && el.dataset.action === 'delete'), true, '空分组能给删除');
   assert.equal(usedRow.children.some((el) => el.dataset && el.dataset.action === 'delete'), false, '有书的分组不给删除');
+});
+
+// KNOWN-FOCUS（2026-11-26 复核）：删除空分组会整表重建，刚才的焦点按钮被摘掉后焦点掉回 body。
+// 重建后把焦点交给新列表第一行的操作（列表空了交给「关闭」），键盘上下文不断。
+test('KNOWN-FOCUS：删除空分组重建列表后焦点留在管理弹层（不掉回 body）', async () => {
+  const manage = build({
+    books: [{ path: '/库/甲', title: '甲', group: '有书组' }],
+    globalConfig: { booksRoot: '/书库', bookGroups: ['空组', '有书组'] }
+  });
+  manage.ui.openGroupManageDialog();
+  const list = manage.dom.map.get('group-manage-list');
+  const row = list.children.find((el) => el.className === 'group-manage-row' && el.dataset.group === '空组');
+  const del = row.children.find((el) => el.dataset && el.dataset.action === 'delete');
+  assert.ok(del, '前提：空组带删除按钮');
+  manage.dom.doc.activeElement = del;
+  del._fire('click');
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  const rowsNow = list.children.filter((el) => el.className === 'group-manage-row');
+  const firstAction = rowsNow.length ? (rowsNow[0].children || []).find((el) => el.dataset && el.dataset.action) : null;
+  const expected = firstAction || manage.dom.map.get('btn-group-manage-close');
+  assert.ok(expected, '删除后应有一个接住焦点的控件');
+  assert.ok(expected._focus > 0, '重建后焦点要落到新列表第一行的操作（列表空了则回「关闭」），不许掉回 body');
 });

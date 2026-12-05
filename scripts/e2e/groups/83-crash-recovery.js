@@ -15,10 +15,17 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 
 module.exports = async function group83CrashRecovery(t) {
-  const { exec, check, waitFor, sleep, win, userData, storage, deleteBookWithRetry } = t;
+  const {
+    exec, check, waitFor, sleep, win, userData, storage, deleteBookWithRetry,
+    // CLOSE-02：不真的销毁窗口（后面第 55 组多窗口还要用），用主进程判定断言「这次关窗会被放行」。
+    resetCloseReady, waitCloseReady
+  } = t;
 
   const TITLE = '崩溃恢复测试书';
   const DRAFT_TEXT = '崩溃草稿正文：这段还没按 Ctrl+S，只在编辑区里。\n第二行也要逐字回来。';
+  // V221-LIMIT-01：草稿字数自 2026-11-26 起与保存链 / 状态栏同口径（UTF-16 码元、去空白），
+  // 恢复提示里的「N 字」不再等于 DRAFT_TEXT.length；lastSnapshotChars 仍是编辑区原文长度（诊断口径）。
+  const DRAFT_CHARS = DRAFT_TEXT.split('').filter((ch) => !/\s/.test(ch)).length;
   const crashDraftsDir = path.join(userData, 'crash-drafts');
   const draftFileRe = /^draft-[a-f0-9]{16}\.json$/;
   let bookPath = null;
@@ -207,12 +214,53 @@ module.exports = async function group83CrashRecovery(t) {
       dialog &&
         dialog.title === '发现上次崩溃时未保存的稿子' &&
         dialog.message.includes(TITLE) &&
-        dialog.message.includes(`${DRAFT_TEXT.length} 字`) &&
+        dialog.message.includes(`${DRAFT_CHARS} 字`) &&
         dialog.message.includes('不是自动保存') &&
         buttonValues.join(',') === 'later,discard,restore' &&
         dialog.cancelValue === 'later',
       dialog
     );
+
+    // ---------- 83e-2. 「先留着，下次再恢复」→ 写保留标记（CRASH-03） ----------
+    // 这份草稿是**本次运行**（刚崩溃重载前）写的，ownerToken 就是本进程；主进程干净退出
+    // endSession 默认清本进程草稿。「先留着」以前只是关掉对话框、什么都不写 = 作者选了保留，
+    // 退出即丢。这里点「先留着」核对三件事：草稿文件仍在、元数据有 keep:true（跨退出有效）、
+    // 正文没有进编辑区（不是恢复）。随后重跑一次恢复检查，确认它仍会被再问（下次启动同 Path）。
+    await exec("window.__cwTest.answerModal('later')");
+    let keptDraft = null;
+    let keptNames = [];
+    for (let i = 0; i < 50; i += 1) {
+      keptNames = await listDraftFiles();
+      keptDraft = null;
+      if (keptNames.length === 1) {
+        try {
+          keptDraft = JSON.parse(await fs.readFile(path.join(crashDraftsDir, keptNames[0]), 'utf8'));
+        } catch {
+          keptDraft = null;
+        }
+      }
+      if (keptDraft && keptDraft.keep === true) break;
+      await sleep(120);
+    }
+    const afterLater = await exec(`(() => ({
+      text: window.__cwTest.text(),
+      dirty: window.__cwTest.dirty(),
+      view: window.__cwTest.view()
+    }))()`);
+    check(
+      '崩溃恢复（CRASH-03）：点「先留着」写入保留标记（keep=true），草稿仍在、正文未进编辑区；重跑恢复检查仍会再问',
+      keptDraft &&
+        keptDraft.keep === true &&
+        keptDraft.draftId === draft.draftId &&
+        afterLater &&
+        afterLater.text !== DRAFT_TEXT &&
+        afterLater.dirty === false,
+      { keptNames, keep: keptDraft && keptDraft.keep, afterLater }
+    );
+
+    // 重跑恢复检查（不 await：它在等作者回答对话框）；草稿仍在 → 同一个恢复提示会再出现。
+    await exec('(() => { void window.__cwTest.crashRecoveryCheck(); return true; })()');
+    await waitFor('window.__cwTest.modalOpen() === true', 20000);
 
     // ---------- 83f. 点「恢复」→ 正文回来且 dirty=true → 草稿**保留**（旧M4） ----------
     await exec("window.__cwTest.answerModal('restore')");
@@ -266,6 +314,36 @@ module.exports = async function group83CrashRecovery(t) {
         tickAfterOff.code === 'DISABLED' &&
         configAfterOff.crashDraftEnabled === false,
       { draftsGoneAfterSave, disabled, filesAfterOff, tickAfterOff, crashDraftEnabled: configAfterOff.crashDraftEnabled }
+    );
+
+    // ---------- CLOSE-02：崩溃自动重载后主进程脏状态必须归零 ----------
+    // 复现路径：编辑区有未保存正文 → 渲染进程崩溃 → 主进程自动 reload → 新文档停在书架，init
+    // 不会再上报 app:dirty。旧实现下主进程 session.dirty 残留为 true，关窗时渲染层回 closeReady(true)，
+    // 主进程仍按 CLOSE_DIRTY 静默拦下——窗口再也关不掉（作者只能强杀进程）。
+    // 这里用主进程侧的 getCloseReady() 断言「这次关窗会被放行」，口径与第 10 / 12 组一致：
+    // 默认不真关窗（e2eRealClose=false），所以窗口还在，后面的多窗口组不受影响。
+    await exec("window.__cwTest.setText('崩溃重载后仍未保存的一段字')");
+    await waitFor('window.__cwTest.dirty() === true', 5000);
+    win.webContents.forcefullyCrashRenderer();
+    await waitFor('Boolean(window.__cwTest && window.__cwTest.ready)', 30000);
+    const freshAfterReload = await exec(`(() => ({
+      view: window.__cwTest.view(),
+      dirty: window.__cwTest.dirty(),
+      status: window.__cwTest.crashRecoveryStatus()
+    }))()`);
+    resetCloseReady();
+    win.webContents.send('app:close-requested');
+    const closeAllowedAfterReload = await waitCloseReady();
+    check(
+      '关闭回归（CLOSE-02）：崩溃自动重载后主进程脏状态已重置，关窗不再被 CLOSE_DIRTY 永久拦下（判定放行且窗口仍在）',
+      freshAfterReload &&
+        freshAfterReload.view === 'shelf' &&
+        freshAfterReload.dirty === false &&
+        freshAfterReload.status &&
+        freshAfterReload.status.enabled === false &&
+        closeAllowedAfterReload === true &&
+        win.isDestroyed() === false,
+      { freshAfterReload, closeAllowedAfterReload }
     );
 
     // ---------- 收尾：删临时书 ----------

@@ -233,9 +233,30 @@ test('显示排版配置：脏数据被夹到合理范围', () => {
 
   assert.equal(sanitize({ editorPageWidth: 99999 }).editorPageWidth, 1600);
   assert.equal(sanitize({ editorPageWidth: 900 }).editorPageWidth, 900);
+  // KNOWN-CONFIG：布尔 / 数组不是宽度，不许被 Number() 悄悄夹成 600 / 900
+  assert.equal(sanitize({ editorPageWidth: true }).editorPageWidth, 0, 'true 不是宽度');
+  assert.equal(sanitize({ editorPageWidth: [900] }).editorPageWidth, 0, '数组不是宽度');
   assert.equal(sanitize({ editorPaddingX: 8 }).editorPaddingX, 16);
   assert.equal(sanitize({ editorPaper: 'night' }).editorPaper, 'night');
   assert.equal(sanitize({ editorPaper: 'kraft' }).editorPaper, 'kraft');
+});
+
+// A3-CONFIG-04（2026-11-30 第三轮审计）：KNOWN-CONFIG 只把「全局」editorPageWidth 改成只认
+// 有限正数，按书覆盖那条还走 Number() —— true→600、[900]→900，同一坏类型在全局 / 按书两处
+// 行为不一致。按书覆盖必须同口径：不是 number 的有限正值就回 0（跟随全局）。
+test('A3-CONFIG-04：按书 editorPageWidth 与全局同口径（true / 数组 / 字符串回 0，数字照旧）', () => {
+  const cleaned = sanitize({
+    bookDisplay: {
+      'book-true': { editorPageWidth: true },
+      'book-array': { editorPageWidth: [900] },
+      'book-string': { editorPageWidth: '900' },
+      'book-number': { editorPageWidth: 900 }
+    }
+  });
+  assert.equal(cleaned.bookDisplay['book-true'].editorPageWidth, 0, 'true 不是宽度，不能夹成 600');
+  assert.equal(cleaned.bookDisplay['book-array'].editorPageWidth, 0, '数组不是宽度，不能变成 900');
+  assert.equal(cleaned.bookDisplay['book-string'].editorPageWidth, 0, '字符串不是宽度（与全局同口径）');
+  assert.equal(cleaned.bookDisplay['book-number'].editorPageWidth, 900, '合法数字照旧');
 });
 
 test('自定义字体：没有字体文件时回落内置字体', () => {
@@ -834,3 +855,197 @@ test('C29/WP-26：bookDisplay 的 __proto__ 键写成自有属性（不丢覆盖
   assert.equal(await store.resetBookDisplay('__proto__'), true);
   assert.deepEqual(await store.getBookDisplay('__proto__'), {});
 });
+
+// A3-CONFIG-01（2026-11-30 第三轮审计）：config-gate 把「快照里的完整条目」回填进 patch，set() 又
+// 整条目覆盖 —— 快照之后别的窗口刚写进同一本书的字段会被静默回退。现在 gate 只返回放行字段、
+// set() 按书写队列内 current 逐字段合并：双方字段都在。
+test('A3-CONFIG-01：config:set 的按书补丁按字段合并，不覆盖快照之后别的窗口写入的字段', async () => {
+  const configGate = require('../core/config-gate');
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  await store.set({ bookDisplay: { 'book-1': { editorFontSize: 18, editorLineHeight: 1.5 } } });
+
+  // 窗口 A 拿到快照后，窗口 B 先改了同一本书的行距
+  const snapshot = await store.get();
+  const gated = configGate.filterBookDisplayMapPatch({ 'book-1': { editorFontSize: 20 } }, { current: snapshot });
+  await store.setBookDisplay('book-1', { editorLineHeight: 1.9 });
+
+  // A 的 config:set 才落进写队列：只应改字号，不许把 B 刚写的行距回退成快照里的 1.5
+  const cfg = await store.set({}, { bookDisplayPatch: gated.patch });
+  assert.equal(cfg.bookDisplay['book-1'].editorFontSize, 20, 'A 改的字号要生效');
+  assert.equal(cfg.bookDisplay['book-1'].editorLineHeight, 1.9, 'B 刚写的行距不许被 A 的旧快照回退');
+});
+
+// A3-CONFIG-02（2026-11-30 第三轮审计）：bookDisplay 满 2000 条时 sanitize 按插入序截断，新书条目
+// 在末尾被丢，set() 却照旧回成功 + 广播 changed。现在写盘后核对该书条目是否真的存活，被截断就
+// 抛 BOOK_DISPLAY_FULL 软错误（与 T-18 的 setBookDisplay 同口径）。
+test('A3-CONFIG-02：bookDisplay 满额时 config:set 新书不再静默成功（BOOK_DISPLAY_FULL）', async () => {
+  const configGate = require('../core/config-gate');
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  const full = {};
+  for (let i = 0; i < BOOK_DISPLAY_MAX; i += 1) full[`book-${i}`] = { editorFontSize: 18 };
+  await store.set({ bookDisplay: full });
+  const snapshot = await store.get();
+  assert.equal(Object.keys(snapshot.bookDisplay).length, BOOK_DISPLAY_MAX, '前置：已满额');
+
+  const gated = configGate.filterBookDisplayMapPatch({ 'book-new': { editorFontSize: 20 } }, { current: snapshot });
+  await assert.rejects(
+    store.set({}, { bookDisplayPatch: gated.patch }),
+    (err) => err && err.code === 'BOOK_DISPLAY_FULL',
+    '新书条目被上限截断时必须报 BOOK_DISPLAY_FULL，不能静默成功'
+  );
+  const cfg = await store.get();
+  assert.equal(cfg.bookDisplay['book-new'], undefined, '新条目确实没有落盘（如实报错）');
+});
+
+// A3-CONFIG-02 回归（2026-11-30 收尾轮 E2E 58d/E1 抓出）：来源闸门拒掉伪造字体路径后，补丁里只剩
+// editorFont:'custom'，sanitizeBookDisplayEntry 会把「自定义字体但没路径」回落成空条目（不落盘）。
+// 旧实现只按「合并后非空」记 touched，于是写盘后核对找不到这本书 → 误报 BOOK_DISPLAY_FULL——
+// 明明没满额、条目本来也不该存在。touched 必须按「清洗后仍有字段」判。
+test('A3-CONFIG-02 回归：补丁清洗后为空的书不算被截断，不许误报 BOOK_DISPLAY_FULL', async () => {
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  const cfg = await store.set({}, { bookDisplayPatch: { 'book-empty': { editorFont: 'custom' } } });
+  assert.equal(cfg.bookDisplay['book-empty'], undefined, '没有字体路径的自定义字体不该落成空条目');
+  assert.deepEqual(await store.getBookDisplay('book-empty'), {}, '按书显示读回也是空（跟随全局）');
+});
+
+// A3-IPC-01（2026-11-30 第三轮审计）：校对词表「添加」以前在 ipc 层拿队列外快照拼整份数组写回，
+// 两个窗口同时添加时后者会盖掉前者。现在读-改-写在配置写队列内（addProofreadWordlist），
+// 并发两份都保留；重复 / 上限 / 点击时份数对不上都在队列内判定并回软错误码。
+test('A3-IPC-01：两个窗口并发添加校对词表，两份都保留（读-改-写在写队列内）', async () => {
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  await store.set({ proofreadWordlists: [] });
+  const [first, second] = await Promise.all([
+    store.addProofreadWordlist('D:\\词表\\甲.txt'),
+    store.addProofreadWordlist('D:\\词表\\乙.txt')
+  ]);
+  assert.equal(first.ok, true);
+  assert.equal(second.ok, true);
+  const cfg = await store.get();
+  assert.deepEqual(cfg.proofreadWordlists, ['D:\\词表\\甲.txt', 'D:\\词表\\乙.txt'], '并发添加不许互相覆盖');
+
+  // 重复 / 点击时份数对不上：队列内判定，回软错误码且不写配置
+  assert.equal((await store.addProofreadWordlist('D:\\词表\\甲.txt')).code, 'WORDLIST_DUPLICATE');
+  const changed = await store.addProofreadWordlist('D:\\词表\\丙.txt', { expectedCount: 1 });
+  assert.equal(changed.code, 'WORDLIST_CHANGED', '点击时看到 1 份、实际 2 份 → 明确拒绝');
+  assert.deepEqual((await store.get()).proofreadWordlists, ['D:\\词表\\甲.txt', 'D:\\词表\\乙.txt']);
+});
+
+// A4-IPC-02（第四轮审计·低）：校对词表「移除」以前在 ipc 层拿队列外快照 splice 后整份 set ——
+// 与并发的添加 / 移除互相覆盖（添加的路径被丢弃，或一次移除被静默撤销）。现在移除也在写队列内
+// 「读 → 判份数 / 索引 → 改 → 写」，两种并发都留下彼此不吞掉的效果。
+test('A4-IPC-02：并发移除 / 一加一减都在写队列内判定，不互相覆盖', async () => {
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  await store.set({ proofreadWordlists: ['D:\\词表\\甲.txt', 'D:\\词表\\乙.txt'] });
+
+  // ① remove + remove：两次都按「点击时看到 2 份」提交 —— 队列内第二次必须发现份数已变并拒绝
+  const [a, b] = await Promise.all([
+    store.removeProofreadWordlist(0, { expectedCount: 2 }),
+    store.removeProofreadWordlist(1, { expectedCount: 2 })
+  ]);
+  assert.equal([a, b].filter((result) => result.ok).length, 1, '并发移除只许成功一次');
+  assert.equal([a, b].filter((result) => result.code === 'WORDLIST_CHANGED').length, 1, '另一次明确回 WORDLIST_CHANGED');
+  assert.equal((await store.get()).proofreadWordlists.length, 1, '只移除一份');
+
+  // ② add + remove（不带份数）：队列化后两步都生效；旧实现会让后写的整份快照把前一步吞掉
+  await store.set({ proofreadWordlists: ['D:\\词表\\甲.txt'] });
+  const [added, removed] = await Promise.all([
+    store.addProofreadWordlist('D:\\词表\\乙.txt'),
+    store.removeProofreadWordlist(0)
+  ]);
+  assert.equal(added.ok, true);
+  assert.equal(removed.ok, true);
+  assert.deepEqual((await store.get()).proofreadWordlists, ['D:\\词表\\乙.txt'], '加乙、删甲，两步都生效');
+
+  // ③ 索引非法 / 越界：回 WORDLIST_NOT_FOUND，不改配置
+  const before = (await store.get()).proofreadWordlists.slice();
+  assert.equal((await store.removeProofreadWordlist(-1)).code, 'WORDLIST_NOT_FOUND');
+  assert.equal((await store.removeProofreadWordlist(9)).code, 'WORDLIST_NOT_FOUND');
+  assert.equal((await store.removeProofreadWordlist('0')).code, 'WORDLIST_NOT_FOUND');
+  assert.deepEqual((await store.get()).proofreadWordlists, before);
+});
+
+// RNDS-03（低）：bookGroups 的增量写。旧接口只接整表 —— 两个窗口各自「读快照 → 追加 → 整表写回」
+// 时，后写者会用自己那份旧快照把先写者刚加的空分组静默盖掉。现在 add / remove 进配置写队列，
+// 用队列内刚读到的 current 重算（改名 / 合并 = remove 旧名 + add 新名）。
+test('RNDS-03：两个窗口并发建空分组不丢，remove / rename 同样在写队列内生效', async () => {
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  await store.load();
+  await store.set({ bookGroups: ['已有组'] });
+
+  // 两个窗口同时提交各自的「新增」——旧实现若各自整表写回，后写者只剩自己那份。
+  const [first, second] = await Promise.all([
+    store.set({ bookGroupsAdd: ['甲组'] }),
+    store.set({ bookGroupsAdd: ['乙组'] })
+  ]);
+  assert.deepEqual(first.bookGroups, ['已有组', '甲组'], '先入队的那次只看到自己这一步的结果');
+  assert.deepEqual(second.bookGroups, ['已有组', '甲组', '乙组'], '后入队的基于队列内最新值重算');
+  const onDisk = JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8'));
+  assert.deepEqual(onDisk.bookGroups, ['已有组', '甲组', '乙组'], '落盘两份都在');
+
+  // 大小写不敏感去重 + 改名（remove 旧名 + add 新名）+ 删除
+  await store.set({ bookGroupsAdd: ['甲组', '丙组'] });
+  await store.set({ bookGroupsRemove: ['乙组'], bookGroupsAdd: ['乙组改'] });
+  assert.deepEqual((await createConfigStore(dir).get()).bookGroups, ['已有组', '甲组', '丙组', '乙组改']);
+  await store.set({ bookGroupsRemove: ['已有组', '甲组', '丙组'] });
+  assert.deepEqual((await store.get()).bookGroups, ['乙组改']);
+  // 删空后不落 bookGroups 键（与整表写的旧口径一致）
+  await store.set({ bookGroupsRemove: ['乙组改'] });
+  assert.equal('bookGroups' in JSON.parse(await fs.readFile(path.join(dir, 'config.json'), 'utf8')), false);
+  assert.deepEqual((await store.get()).bookGroups || [], []);
+});
+
+// A3U-08（第三轮审计·待确认）：cloneConfig 逐层复制了 windowBounds / formatOptions / bookDisplay /
+// findBookmarks 等，唯独漏了 bookGroups —— get() 的返回值与 cache（读失败时是 DEFAULTS）共享同一个
+// 数组。当前调用方都只读，属潜在污染；但「调用方就地改配置快照」一旦出现就会变成「没写盘却生效」。
+test('A3U-08：get() 的 bookGroups 是独立数组，就地改不污染缓存 / 默认值', async () => {
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  await store.set({ bookGroups: ['甲组'] });
+  const first = await store.get();
+  assert.deepEqual(first.bookGroups, ['甲组']);
+  first.bookGroups.push('调用方就地改进去的组');
+  assert.deepEqual((await store.get()).bookGroups, ['甲组'], '缓存不许被调用方就地改污染');
+
+  // 读失败回落默认值时，defaults() 里的数组也不许和 DEFAULTS 共享
+  const brokenDir = await mkTmp();
+  await fs.writeFile(path.join(brokenDir, 'config.json'), '{ 坏掉的配置', 'utf8');
+  const fallback = await createConfigStore(brokenDir).get();
+  assert.deepEqual(fallback.bookGroups || [], []);
+  if (Array.isArray(fallback.bookGroups)) fallback.bookGroups.push('污染默认值');
+  else fallback.bookGroups = ['污染默认值'];
+  const fresh = createConfigStore(await mkTmp());
+  assert.deepEqual((await fresh.get()).bookGroups || [], [], 'DEFAULTS.bookGroups 不许被就地修改污染');
+});
+
+// A4-CONFIG-01（第四轮审计·低）：bookGroupsAdd 没有体量闸 —— sanitize 在 200 条按插入序截断，新加组
+// 被静默丢掉，set() 却回成功（界面 toast「已新建分组」但实际不存在）。现在增量添加也到上限即停，
+// 写盘前发现 add 有项没进最终清单就回 BOOK_GROUPS_FULL 软错误，一个字节都不写。
+test('A4-CONFIG-01：分组满 200 后再添加 → BOOK_GROUPS_FULL，磁盘仍是 200 组', async () => {
+  const dir = await mkTmp();
+  const store = createConfigStore(dir);
+  const full = Array.from({ length: 200 }, (_, i) => '组' + String(i + 1).padStart(3, '0'));
+  await store.set({ bookGroups: full });
+  assert.equal((await store.get()).bookGroups.length, 200, '前置：先填满 200 组');
+
+  const err = await store.set({ bookGroupsAdd: ['第 201 组'] }).then(() => null, (e) => e);
+  assert.ok(err, '第 201 组必须明确失败（不许假成功）');
+  assert.equal(err.code, 'BOOK_GROUPS_FULL', '要回可判别错误码');
+  assert.match(err.message, /上限/, '文案要讲清上限');
+  const after = await store.get();
+  assert.equal(after.bookGroups.length, 200, '磁盘仍是 200 组');
+  assert.equal(after.bookGroups.includes('第 201 组'), false, '被拒的组不许落盘');
+
+  // 未满额时正常增加（199 → 200）
+  const almost = full.slice(0, 199);
+  await store.set({ bookGroups: almost });
+  const added = await store.set({ bookGroupsAdd: ['补满组'] });
+  assert.equal(added.bookGroups.length, 200);
+  assert.equal(added.bookGroups.at(-1), '补满组');
+});
+

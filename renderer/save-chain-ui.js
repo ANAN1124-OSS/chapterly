@@ -138,6 +138,9 @@
   // 脏状态 + 最近保存回执交叉判定关窗，所以这里先把脏状态如实清掉（updateStatus 会同步上报
   // app:dirty），再回 closeReady(true)；否则主进程会按「仍脏且没有保存回执」把这次关窗拦下。
   function discardUnsavedForClose() {
+    // A4-SAVEUI-01：作者明确丢弃这一版 = 之前的保存失败也跟着作废 —— 不清的话状态栏在干净状态
+    // 仍按优先级显示「保存失败：…」+ 重试（重试还会回「当前章节没有改动」）。
+    state.saveError = null;
     if (!state.dirty) return;
     state.dirty = false;
     updateStatus();
@@ -262,7 +265,19 @@
       const verify = getTestVerifyBook() || ((target) => call(api.verifyBook, target));
       const report = await verify(bookPath);
       const warn = saveLogic.verifyWarnText(report);
-      if (warn) toast(warn, 'warn');
+      // A2-SAVE-03（低）：单飞只做「同一本书合并」，落地前还要核现场 —— 千章书保存成功后立刻回
+      // 书架 / 打开另一本书时，A 书的缺章警告会弹在书架（或 B 书上），作者不知道该修哪本。
+      // 只在「还是发起时那本书 + 仍在写作页」时提示；其它现场只留一条诊断日志。
+      const notice = saveLogic.verifyWarnForView({
+        warn,
+        sameBook: sameBookPath(bookPath, state.bookPath),
+        view: state.view
+      });
+      if (!notice) {
+        if (warn) console.warn('保存后的全书校验结果不属于当前现场（已换书 / 不在写作页），提示已忽略');
+        return;
+      }
+      toast(notice, 'warn');
     } catch (err) {
       console.warn('保存后的全书校验失败（已忽略，不影响保存结果）', err);
     }
@@ -290,11 +305,17 @@
     // WP-03（V101）：保存只认「编辑区里真正载入的那一章」。索引可能已经被另一次开书 / 切章推着走，
     // 但编辑区还是别处的内容——这种情况拒绝写盘并从磁盘重载，绝不把别书 / 别章的正文写进来。
     if (state.loadedChapterId !== chapter.id) {
-      const message = '编辑区内容不属于当前章节，已拒绝保存并重新载入';
+      // A4U-13（待确认→确认）：这里以前无条件 loadChapterAt —— 编辑区若有不属于当前章的未保存
+      // 正文（程序化写入 / 载章失败残留），会被磁盘版本静默顶掉。只有编辑区确实没有未保存修改
+      // （或内容就是基线）时才自动重载；否则保留这一版正文并明确告诉作者怎么处理。
+      const canReload = !state.dirty || editorEl.value === state.baseText;
+      const message = canReload
+        ? '编辑区内容不属于当前章节，已拒绝保存并重新载入'
+        : '编辑区内容不属于当前章节，已拒绝保存；这一版正文没有写盘，请先复制留存或切回它所属的章节';
       state.saveError = message;
       updateStatus();
       if (!silent) toast(message, 'warn');
-      await loadChapterAt(state.index);
+      if (canReload) await loadChapterAt(state.index);
       return { ok: false, code: 'CHAPTER_MISMATCH', message };
     }
     // C1（审计高优先级）：await 前先拍正文快照，之后只认这一份——以前回执到达后重读活值并把
@@ -345,7 +366,9 @@
         return { ok: true, data };
       }
       state.baseText = text;
-      state.loadedMtimeMs = data.mtimeMs;
+      // A3-SAVE-02（2026-11-30 第三轮审计）：成功回包与失败回执同口径 —— 坏回包（缺 mtimeMs / 0 /
+      // 负数）保留原基线，绝不把外部改动检查静默关掉（0 是主进程的覆盖保存哨兵）。
+      state.loadedMtimeMs = saveLogic.retryMtimeMs(data && data.mtimeMs, state.loadedMtimeMs);
       state.savedAt = new Date();
       state.saveError = null;
       // 保存期间作者又敲了字：磁盘里只有快照，编辑区多出来的内容必须保持未保存（C1 的核心）
@@ -391,7 +414,9 @@
             charsText: formatChars(data.chars),
             snapshotTaken: Boolean(data.snapshot && data.snapshot.taken),
             // C0（审计 #3 / E1）：字数基线读不到时主进程会带这个标记，提示「本次字数未计入」
-            charsBaselineMissing: Boolean(data.charsBaselineMissing)
+            charsBaselineMissing: Boolean(data.charsBaselineMissing),
+            // A2-STATS-02（低）：统计写盘失败同样让这次增量没进统计（主进程带脱敏后的原因）
+            statsFailed: Boolean(data.statsError)
           })
         );
       }
@@ -405,12 +430,17 @@
       // A7（审计 E4）：部分成功——正文已落盘、只有书目更新失败。不能按「保存失败」提示：
       // 正文不会丢，dirty 保持（再按一次保存会重写正文并重试书目），字数缓存先用主进程回的值更新。
       if (err.code === 'META_SAVE_FAILED' && err.bodySaved === true) {
-        if (Number.isFinite(Number(err.chars))) {
-          const at = state.chapters.findIndex((item) => item && item.id === chapterId);
-          if (at >= 0) {
-            state.chapters[at].chars = Number(err.chars);
-            if (!syncChapterCharsAfterSave(at)) renderChapterList();
-          }
+        // A2-SAVE-02（低）：字数缓存只写回「发起时那本书」。成功路径早就先算 sameBook 再写
+        //（326-334 行），这条补丁分支以前只按 id findIndex 就写 —— 保存在途换书时，B 书里同 id
+        // 的章会被 A 书的字数覆盖并连带重画 B 书目录。跨书一律跳过（回执随后照旧只报错）。
+        const at = saveLogic.charsCacheIndexAfterPartialSave({
+          chapters: state.chapters,
+          chapterId,
+          sameBook: sameBookPath(bookPath, state.bookPath)
+        });
+        if (Number.isFinite(Number(err.chars)) && at >= 0) {
+          state.chapters[at].chars = Number(err.chars);
+          if (!syncChapterCharsAfterSave(at)) renderChapterList();
         }
         if (!sameChapter) return { ok: false, code: err.code, message: err.message, bodySaved: true };
         // WP14 E-N6（审计低批）：正文已经落盘，mtime 跟着变了；把主进程带回的落盘 mtime 同步到
@@ -424,14 +454,17 @@
       if (!sameChapter) return { ok: false, code: err.code, message: err.message };
       // WP1 补漏（M-N1）：META_CHANGED 也带回正文落盘后的新 mtime（同 META_SAVE_FAILED 口径），
       // 更新基线后下一次保存不再误报 EXTERNAL_CHANGE；冲突本身照报，dirty / 救稿语义不变。
-      if (err.code === 'META_CHANGED') state.loadedMtimeMs = saveLogic.retryMtimeMs(err, state.loadedMtimeMs);
+      // A3-STORAGE-05：META_MISSING（书目在保存途中被删 / 移走）同样正文已落盘，也要更新基线。
+      if (err.code === 'META_CHANGED' || err.code === 'META_MISSING') {
+        state.loadedMtimeMs = saveLogic.retryMtimeMs(err, state.loadedMtimeMs);
+      }
       state.saveError = err.message;
       updateStatus();
       // 审计修复 #5 / #6（V301 / V302）：救稿出口的覆盖范围与 save-rescue-ui 的 RESCUE_CODES 一致——
       //   ① EXTERNAL_CHANGE：外部改动三选（覆盖 / 先另存一份 / 放弃我的修改并重载）；
       //   ② BOOK_MISSING / CHAPTER_MISSING：另存这一章为 txt… / 复制正文 / 留在这里；
-      //   ③ META_CHANGED / BAD_PATH（WP1 / WP6 扩充）：正文已落盘但书目写失败 / 书架根被换过，
-      //      同样给「另存 / 复制」出口。
+      //   ③ META_CHANGED / META_MISSING / BAD_PATH（WP1 / WP6 / A3-STORAGE-05 扩充）：正文已落盘但
+      //      书目写失败 / 书目被删 / 书架根被换过，同样给「另存 / 复制」出口。
       // 其余失败照旧只写状态栏 + 一条 toast；救稿出口自己弹完对话框后原样上抛失败结果。
       if (saveRescueUi.rescuePlanFor(err.code)) {
         return await saveRescueUi.handleSaveFailure(err, { silent, conflictBookPath: bookPath, conflictChapterId: chapterId });
@@ -471,10 +504,19 @@
     } = options || {};
     // 询问期间可能换书（弹窗不阻塞其它入口）：脏标记属于哪本书必须按发起时这一本来判，
     // 绝不拿 A 书的「放弃修改」去清 B 书的脏标记。
-    const startBookPath = state.bookPath;
+    let startBookPath = state.bookPath;
     const sameStartBook = () => sameBookPath(state.bookPath, startBookPath);
     let silent = silentFirst === true;
     for (;;) {
+      // A3-SAVE-01（第三轮审计，中）：Ctrl+S 之后几百毫秒内按 Ctrl+N / 点删章 / 整理本书时，
+      // 在途保存还没落地 —— state.dirty 仍为 true，这里会误弹「当前章节有未保存的修改」，作者
+      // 选保存再撞 saveCurrent 的 BUSY，动作被中止。过渡前先等在途保存落定（与切章 / 回书架
+      // 同一口径），醒来后重拍书身份：等待期间可能已换书，脏标记属于新书，不能拿旧书的选择去清它。
+      if (state.saving) {
+        await waitForSavingIdle();
+        startBookPath = state.bookPath;
+        continue;
+      }
       if (!state.dirty) return { ok: true };
       if (silent) {
         silent = false;
@@ -488,6 +530,8 @@
         // 作者明确选择丢弃。只有仍是发起时那本书才清脏（换书后这份脏属于新书，见上面的身份说明）。
         if (sameStartBook()) {
           state.dirty = false;
+          // A4-SAVEUI-01：丢弃 = 之前那次保存失败也作废；否则状态栏在干净状态还显示「保存失败」。
+          state.saveError = null;
           state.baseText = editorEl.value;
           updateStatus();
         }
@@ -499,9 +543,41 @@
     }
   }
 
+  // A4-CRASH-02：马上要让作者做决定（三选一 / 保存失败框）—— 先通知主进程停 8 秒看门狗，
+  // 否则人读得慢一点就被当成「写盘卡住」弹原生框、甚至强制退出。老宿主 / 老单测没有这两个
+  // 可选 API 时静默跳过（不新增强制契约）。
+  function pauseCloseWatchdog() {
+    if (api && typeof api.closeAsking === 'function') api.closeAsking();
+  }
+  // A4-CRASH-02：真正开始写盘了 —— 重新起 8 秒，慢盘 / 挂起的保存仍然能被看门狗兜住。
+  function rearmCloseWatchdog() {
+    if (api && typeof api.closeSaving === 'function') api.closeSaving();
+  }
+
   async function handleCloseRequest() {
     // 关窗前先把写作计时里没上报的整秒记下（异步：统计写失败也不影响关窗判断）
     await flushWriteTimer();
+    // A3-REPLACE-02（低）：整本替换在途时主进程正在逐章写盘，10 秒撤销条要等回执才登记。
+    // 这时直接关窗会把书留在「替换到一半」的状态，作者也不知道替换备份在哪。先问一句；
+    // 「继续等待」不放行，「仍要退出」继续走下面的未保存拦截（有脏字仍会先问保存）。
+    if (state.replaceBookRunning) {
+      pauseCloseWatchdog();
+      const stay = await openModal({
+        title: '整本替换还没完成',
+        message:
+          '整本书正在逐章替换，现在退出会停在替换到一半的状态（已经替换的章都有替换备份，' +
+          '下次可从书架的历史里还原）。建议等它跑完再退出。',
+        buttons: [
+          { label: '继续等待（不退出）', value: 'wait', kind: 'primary' },
+          { label: '仍要退出', value: 'quit', kind: 'danger' }
+        ],
+        cancelValue: 'wait'
+      });
+      if (!stay || stay.action !== 'quit') {
+        api.closeReady(false);
+        return;
+      }
+    }
     if (state.modal) {
       api.closeReady(false);
       return;
@@ -518,6 +594,7 @@
         api.closeReady(true);
         return;
       }
+      pauseCloseWatchdog();
       const action = await askUnsaved({
         title: '退出前保存',
         message: '当前章节有未保存的修改，退出会丢失这些内容。',
@@ -533,6 +610,7 @@
         api.closeReady(true);
         return;
       }
+      rearmCloseWatchdog();
       const saved = await saveCurrent();
       if (!saved.ok) {
         // 五-M9：等过在途保存仍撞 BUSY（另一笔保存刚好又开始）——这是一句状态提示，不是「保存失败」；
@@ -542,6 +620,7 @@
           api.closeReady(false);
           return;
         }
+        pauseCloseWatchdog();
         const again = await openModal({
           title: '保存失败',
           message: `保存失败：${saved.message}\n仍要退出吗？`,
@@ -569,9 +648,36 @@
     }
   }
 
+    // V221-RENDER-02：删空 = 一次换章 —— 挂在旧章上的界面副作用按切章同一份清单收干净
+    // （查找高亮 / 朗读 / 一次性撤销快照 / 标记层 / 专注还原点）。只改界面状态，不碰正文 / 不写盘。
+    function resetChapterScopedUi() {
+      // undoUi 是可选成员（旧宿主 / 单测没给；给不给都不影响保存链本体），有就按切章口径清掉撤销条。
+      if (host.undoUi && typeof host.undoUi.clear === 'function') host.undoUi.clear();
+      setBulkWriteUndo(null);
+      setFallbackWriteUndo(null);
+      if (state.find.total) clearFindSession();
+      // A4-PANEL-03：校对 / 敏感词的「本章」明细属于旧章 —— 面板开着切章时清掉并提示重新检查
+      // （整本结果不受影响）。可选 host 成员：老宿主 / 老单测没有它就不做，不影响保存链本体。
+      if (typeof host.invalidateChapterScopedPanels === 'function') {
+        try {
+          host.invalidateChapterScopedPanels();
+        } catch {
+          /* 面板收尾失败不影响切章 */
+        }
+      }
+      if (state.focus.on) {
+        state.focus.savedScrollTop = 0;
+        state.focus.savedCaret = 0;
+        state.focus.savedCaretOffset = 0;
+      }
+      stopTtsForChapterChange();
+      scheduleMarksRender(0);
+      if (state.focus.typewriter) scheduleTypewriterAlign(0);
+    }
+
     return {
       loadChapterAt, saveCurrent, saveForTransition, updateStatus, discardUnsavedForClose,
-      setChapterMask, applyEditorEditable,
+      setChapterMask, applyEditorEditable, resetChapterScopedUi,
       waitForLoadingIdle, notifyLoadingIdle, waitForSavingIdle, notifySavingIdle,
       verifyBookInBackground, handleCloseRequest
     };

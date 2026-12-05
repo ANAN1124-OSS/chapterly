@@ -14,6 +14,8 @@
 const { assertHost } = require('../core/assert-host');
 // N-10：导出 / 救稿前的「上次导出目录还在不在」要异步 + 有界等待（见 defaultExportDir）。
 const closeGuard = require('../core/close-guard');
+// A4-IPC-01：有界读盘下沉到域间共享模块（导出 / 校对 / 查找 / 载章同一份实现）。
+const readDeadline = require('./read-deadline');
 // MAIN-01：本域 8 个 handleBook 全部是只读（导出 / 复制只读正文与书目，写的是用户选定的外部文件 /
 // 剪贴板），显式传 READ_ONLY —— 不再靠「省略第三个参数」碰巧只读，与 ipc/book-data.js 同一纪律。
 const { READ_ONLY } = require('./book-mutations');
@@ -60,6 +62,21 @@ function registerExportIpc(host) {
   const beginReadLease =
     typeof storage.beginReadLease === 'function' ? storage.beginReadLease : () => () => {};
 
+  // A3-EXPORT-02（第三轮审计·中）：逐章读盘的有界等待。映射网络盘 / 休眠 USB 在导出途中断开、
+  // SMB 读挂起时，loadChapterText 的 await 永不结束 —— finally 不执行、只读租约常驻：界面永久停在
+  // 「正在导出…」，同书删除一直 READ_LEASE_BUSY，只能重启。每章读盘给 30 秒截止（大章 + 慢盘也够），
+  // 超时抛 EXPORT_READ_TIMEOUT，错误照常回到 IPC 层；现有的 try/finally 保证租约释放。
+  // host.exportReadDeadlineMs 只给单测注入小值用（生产不传）。
+  const EXPORT_CHAPTER_READ_MS = readDeadline.resolveReadDeadlineMs(host.exportReadDeadlineMs);
+
+  async function loadChapterTextWithinDeadline(bookPath, file) {
+    return readDeadline.readWithinDeadline(() => storage.loadChapterText(bookPath, file), {
+      ms: EXPORT_CHAPTER_READ_MS,
+      code: 'EXPORT_READ_TIMEOUT',
+      message: '读取章节超时（书所在磁盘可能已断开或无响应），本次导出 / 复制已中止；请检查目录后重试'
+    });
+  }
+
   // 拼导出/复制用的正文：默认读磁盘；override 是编辑区里当前章的最新内容（未保存也算，只参与拼接不写盘）
   // chars 回报的是「正文字数」（去掉空白/换行，和编辑页字数统计同一口径），不是文件字节数
   // indexes 可选：只读选中的章（按范围导出用），没选中的位置留空字符串但保持下标对齐
@@ -89,7 +106,7 @@ function registerExportIpc(host) {
       const loaded = await mapLimit(batch, CHAPTER_READ_CONCURRENCY, async (slot) => {
         const index = entries[slot].index;
         if (index === overrideIndex) return override.text;
-        return (await storage.loadChapterText(bookPath, meta.chapters[index].file)).text;
+        return (await loadChapterTextWithinDeadline(bookPath, meta.chapters[index].file)).text;
       });
       for (let offset = 0; offset < batch.length; offset += 1) {
         const text = loaded[offset];
@@ -110,14 +127,39 @@ function registerExportIpc(host) {
   // N-11（二次审查）：缓存缺失的章不再在对话框出现前读盘现算（旧实现 8 路 loadChapterText 读整本），
   // 否则「点导出」会先读完缺缓存的大书才弹框，与「确认后才读正文」的纪律冲突、网络盘上像假死。
   // 缺缓存的章回 charsPending，界面标「另有 N 章字数待统计」；正式导出仍在确认后读全文。
+  // A3-EXPORT-03（2026-11-30 第三轮审计）：override 的正文闸要在「范围解析之后」才判 —— 旧实现
+  // 先 sanitizeOverride（>500 万字直接 TEXT_TOO_LARGE）再解析范围，选另一卷导出 / 复制整本时
+  // 当前卷里那章 5M–30M 的未保存正文会把整次操作封死（错误只说正文太长，用户不知道换范围就能导）。
+  // 现在先按章身份（chapterId / chapterFile）算 override 章在不在本次范围内：不在就整个忽略
+  // （回 includedUnsaved:false）；在范围内才校验正文 —— 超 5M 仍按 TEXT_TOO_LARGE 拒绝，正文类型
+  // 不对仍按 BAD_TEXT 拒绝（IPC 边界的既有契约，不许因为「先看范围」被顺手放过）。
+  // 不能拿 exporter.chapterIndexOf 判范围：它要求 text 是字符串，坏类型会先被判成「没匹配到」而
+  // 静默忽略，等于把范围内的坏 override 放过去（收尾轮 E2E 61f 抓出）。
+  function gateOverrideForPlan(meta, override, indexes) {
+    const index = exporter.chapterRefIndex(meta, override);
+    if (index < 0 || !indexes.includes(index)) return { index: -1, override: null };
+    const safeOverride = ipcLimits.sanitizeOverride(override);
+    if (!safeOverride || typeof safeOverride.text !== 'string') return { index: -1, override: null };
+    // A4-EXPORT-01（第四轮审计·低）：上面用**原始**身份找到了章，但 sanitizeOverride 会按 200 字上限
+    // 丢掉超长 chapterId（安全边界），下游导出 / 复制再用清洗后的身份重算 chapterIndexOf 就变成 -1，
+    // 退回磁盘旧正文 —— 预览说「含当前章未保存内容」、产物却是旧版。这里用书目里那一章的真实身份
+    // 回填（id 必填，file 有就给），下游解析与上游命中共用同一份事实。
+    const chapter = meta && Array.isArray(meta.chapters) ? meta.chapters[index] : null;
+    if (!chapter || typeof chapter.id !== 'string' || !chapter.id) return { index: -1, override: null };
+    const stamped = { ...safeOverride, chapterId: chapter.id };
+    if (typeof chapter.file === 'string' && chapter.file) stamped.chapterFile = chapter.file;
+    return { index, override: stamped };
+  }
+
   // v0.9 C-5：override / range 先过 core/ipc-limits.js——正文超过 500 万字报 TEXT_TOO_LARGE，
   // 坏形状按旧行为降级（override 当没有、range 当全书 / 越界收紧）。
   handleBook('book:export-plan', async (bookPath, override, range) => {
     const meta = await storage.readBookMeta(bookPath);
-    const safeOverride = ipcLimits.sanitizeOverride(override);
     const safeRange = ipcLimits.sanitizeRange(range);
     const plan = exporter.resolveExportRange(meta, safeRange);
-    const overrideIndex = exporter.chapterIndexOf(meta, safeOverride);
+    const gatedOverride = gateOverrideForPlan(meta, override, plan.indexes);
+    const safeOverride = gatedOverride.override;
+    const overrideIndex = gatedOverride.index;
     let chars = 0;
     let charsPending = 0;
     for (const index of plan.indexes) {
@@ -186,26 +228,90 @@ function registerExportIpc(host) {
     return typeof outcome.value === 'string' ? outcome.value : '';
   }
 
+  // A3-EXPORT-01（第三轮审计·中）：映射盘 / UNC / \\localhost\D$ 这类共享别名下，realpath 只解
+  // 目录联接与符号链接，不归并卷 / 共享的别名 —— 字符串与真实路径两层都可能判不出落点在书库内，
+  // 保存对话框经别名选中已有章节 txt 并确认替换，就能用整本导出内容覆盖章节正文（章节没有自动备份）。
+  // 补一层文件身份判定：从落点本身（可能是还不存在的文件名）逐级上溯到已存在的祖先，任一级的
+  // (dev, ino) 与书库根 / 本书目录相同，就说明它是同一个目录的另一种拼法 → 拒绝。
+  // stat 失败（目录还没建 / 断开的网络盘）一律放弃，保持现有判定，绝不误拦普通外部目录。
+  const EXPORT_IDENTITY_MAX_HOPS = 48;
+
+  // 身份归一：优先用 { bigint: true } 的 stat —— Windows 的 NTFS 文件 ID 是 64 位，默认 stat 把它
+  // 装进 double，超过 2^53 会四舍五入；两个不同目录可能得到同一个 Number(ino)，身份闸就会把书库外
+  // 的合法落点误判成书库（全量并发跑单测时可复现的随机红）。老宿主 / 测试桩只回 number 时退回
+  // Number 口径，保持既有行为。
+  function fileIdentityKey(stat) {
+    if (!stat) return '';
+    const dev = typeof stat.dev === 'bigint' ? String(stat.dev) : Number(stat.dev);
+    const ino = typeof stat.ino === 'bigint' ? String(stat.ino) : Number(stat.ino);
+    if (typeof dev === 'number' && !Number.isFinite(dev)) return '';
+    if (typeof ino === 'number' && !Number.isFinite(ino)) return '';
+    // ino=0 在部分文件系统上表示「拿不到」，不能当身份依据（否则任意两份都可能相等）。
+    if (ino === '0' || ino === 0) return '';
+    return `${dev}:${ino}`;
+  }
+
+  function sameFileIdentity(left, right) {
+    const leftKey = fileIdentityKey(left);
+    if (!leftKey) return false;
+    return leftKey === fileIdentityKey(right);
+  }
+
+  async function targetSharesIdentityWithDir(targetPath, dir) {
+    let rootStat = null;
+    try {
+      rootStat = await fs.stat(dir, { bigint: true });
+    } catch {
+      return false;
+    }
+    const isDir = (stat) => typeof stat.isDirectory !== 'function' || stat.isDirectory();
+    if (!rootStat || !isDir(rootStat)) return false;
+    let current = path.resolve(String(targetPath == null ? '' : targetPath));
+    for (let hop = 0; hop < EXPORT_IDENTITY_MAX_HOPS; hop += 1) {
+      let currentStat = null;
+      try {
+        currentStat = await fs.stat(current, { bigint: true });
+      } catch {
+        currentStat = null;
+      }
+      if (currentStat && isDir(currentStat) && sameFileIdentity(currentStat, rootStat)) return true;
+      const parent = path.dirname(current);
+      if (parent === current) return false;
+      current = parent;
+    }
+    return false;
+  }
+
   async function assertExportTargetOutsideLibraryBounded(filePath, cfg, bookPath) {
     // 字面判定先挡（旧行为与文案一字不变），再做真实路径复核。
     assertExportTargetOutsideLibrary(filePath, cfg, bookPath);
-    const parent = path.dirname(filePath);
-    const realParent = await realpathWithinDeadline(parent);
-    if (!realParent) return; // 父目录解析不出来：保持字面判定，绝不误拦
-    const realTarget = path.join(realParent, path.basename(filePath));
     const literalRoots = [];
     if (cfg && cfg.booksRoot) literalRoots.push(cfg.booksRoot);
     if (bookPath) literalRoots.push(bookPath);
-    const roots = [...literalRoots];
-    for (const root of literalRoots) {
-      const realRoot = await realpathWithinDeadline(root);
-      if (realRoot) roots.push(realRoot);
+    const parent = path.dirname(filePath);
+    const realParent = await realpathWithinDeadline(parent);
+    if (realParent) {
+      const realTarget = path.join(realParent, path.basename(filePath));
+      const roots = [...literalRoots];
+      for (const root of literalRoots) {
+        const realRoot = await realpathWithinDeadline(root);
+        if (realRoot) roots.push(realRoot);
+      }
+      for (const root of roots) {
+        if (!isPathInside(realTarget, root)) continue;
+        throw new storage.StorageError(
+          'EXPORT_TARGET_IN_LIBRARY',
+          '这个位置（按真实路径解析后）在书库里，保存会覆盖章节正文；请换一个书库外的目录'
+        );
+      }
     }
-    for (const root of roots) {
-      if (!isPathInside(realTarget, root)) continue;
+    // A3-EXPORT-01：真实路径归并不了共享别名（映射盘 / UNC）时，用文件身份兜底。放在真实路径复核
+    // 之后：能靠 realpath 认出来的（目录联接 / 符号链接）仍走上面那条既有提示，判定顺序与文案不变。
+    for (const root of literalRoots) {
+      if (!(await targetSharesIdentityWithDir(filePath, root))) continue;
       throw new storage.StorageError(
         'EXPORT_TARGET_IN_LIBRARY',
-        '这个位置（按真实路径解析后）在书库里，保存会覆盖章节正文；请换一个书库外的目录'
+        '这个位置（按文件身份识别）在书库里，保存会覆盖章节正文；请换一个书库外的目录'
       );
     }
   }
@@ -243,9 +349,9 @@ function registerExportIpc(host) {
   // 三个导出与下面的复制 / 校对 / 敏感词预检共用同一套口径，避免某个入口漏掉。
   async function prepareExport(bookPath, override, range) {
     const meta = await storage.readBookMeta(bookPath);
-    const safeOverride = ipcLimits.sanitizeOverride(override);
     const safeRange = ipcLimits.sanitizeRange(range);
     const plan = exporter.resolveExportRange(meta, safeRange);
+    const safeOverride = gateOverrideForPlan(meta, override, plan.indexes).override;
     if (!plan.count) {
       throw new storage.StorageError(
         'EMPTY_EXPORT_RANGE',
@@ -283,7 +389,7 @@ function registerExportIpc(host) {
           convertText: s2tLib.convertText,
           readText: async (index, chapter) => {
             if (index === overrideIndex) return override.text;
-            return (await storage.loadChapterText(bookPath, chapter.file)).text;
+            return (await loadChapterTextWithinDeadline(bookPath, chapter.file)).text;
           },
           onChunk: (chunk) => write(chunk)
         });
@@ -361,7 +467,7 @@ function registerExportIpc(host) {
       const text =
         index === overrideIndex
           ? prepared.override.text
-          : (await storage.loadChapterText(bookPath, chapter.file)).text;
+          : (await loadChapterTextWithinDeadline(bookPath, chapter.file)).text;
       if (!countedChapters.has(index)) {
         countedChapters.add(index);
         chars += chaptersLib.countChars(text);
@@ -382,6 +488,14 @@ function registerExportIpc(host) {
             meta: exportMeta,
             range: safeRange,
             labels,
+            // A4U-02：用**转换前**的书目身份做 identifier 种子 —— 没有 meta.id 时，简繁两档
+            // 不能因为 title 被转换而得到两个 dc:identifier。
+            identitySeed: String(meta.id || meta.title || ''),
+            // A2-EPUB-01（低）：EPUB 的 dc:language 以前恒为 zh-CN —— core/epub 认 language 入参，
+            // 但这里一直没传。简体→繁体档导出后正文是繁体、元数据还写 zh-CN，阅读器会按简体规则
+            // 选字形 / 断行 / 朗读。现在按转换档位给（s2t → zh-TW，其余 zh-CN）；DOCX 的 w:lang
+            // 仍是固定模板（见 core/docx.js 的 V115 说明），这个字段它不读。
+            language: conversion === 's2t' ? 'zh-TW' : 'zh-CN',
             // 每章只读一次：override 章用编辑区最新内容（不写盘），其余读磁盘；chars 按原始正文计。
             readText: async (index, chapter) => prefetch.read(index, chapter)
           },
@@ -458,7 +572,6 @@ function registerExportIpc(host) {
         '这本书还没有章节：先点「＋ 新建章节」写第一章，再复制 / 导出'
       );
     }
-    const safeOverride = ipcLimits.sanitizeOverride(override);
     // 1.5.0 功能-1：可选第三参数 = 只复制这些章（章节多选「复制选中章」）。
     // 没传 = 整本复制，行为与 1.4.0 逐字节一致；传了空数组 = 什么都不写（不拿空数组当整本）。
     const selected = ipcLimits.sanitizeChapterIndexes(indexes, { total: meta.chapters.length });
@@ -469,6 +582,9 @@ function registerExportIpc(host) {
     const releaseLease = beginReadLease(bookPath);
     let collected;
     try {
+      // A3-EXPORT-03：先确定要复制的章集合，再决定 override 要不要参与 / 过 5M 闸。
+      const copyIndexes = selected || meta.chapters.map((_, index) => index);
+      const safeOverride = gateOverrideForPlan(meta, override, copyIndexes).override;
       // N-12：逐块拼装（读一章 → 拼一块 → 丢正文），不再先物化整本 texts 数组
       collected = await collectCopyBlocks(bookPath, meta, safeOverride, selected);
     } finally {
@@ -488,13 +604,15 @@ function registerExportIpc(host) {
     // 上限与「能打开」同口径（core/limits.js 的 MAX_CHAPTER_RESCUE_CHARS）。
     const safeRef = ipcLimits.sanitizeOverride(ref, { maxText: ipcLimits.MAX_CHAPTER_RESCUE_CHARS });
     const meta = await storage.readBookMeta(bookPath);
-    const index = exporter.chapterRefIndex(meta, safeRef);
+    // A4-EXPORT-01：身份用**原始** ref 解析（sanitizeOverride 会按 200 字上限丢掉超长 chapterId，
+    // 拿清洗后的身份再算下标会 -1、报「找不到这一章」）。正文仍只认清洗过的 safeRef。
+    const index = exporter.chapterRefIndex(meta, ref);
     if (index < 0) throw new storage.StorageError('CHAPTER_NOT_FOUND', '找不到这一章（可能刚被删除）');
     const chapter = meta.chapters[index];
     const fromEditor = Boolean(safeRef && typeof safeRef.text === 'string');
     const text = fromEditor
       ? safeRef.text
-      : (await storage.loadChapterText(bookPath, chapter.file)).text;
+      : (await loadChapterTextWithinDeadline(bookPath, chapter.file)).text;
     const result = exporter.platformChapterText(text);
     const title = chaptersLib.formatTitle(meta, index, chapter.name);
     if (result.empty) {

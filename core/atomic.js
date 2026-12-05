@@ -100,6 +100,16 @@ async function cleanupOrphanTmpFiles(dir, { olderThanMs = ORPHAN_TMP_MIN_AGE_MS,
 let diagnosticLogError = null;
 let dirSyncUnsupported = false;
 
+// A3-ATOMIC-01（第三轮审计·低）：只有**确定这台机器 / 这个平台不支持目录 fsync** 的码才允许记进
+// dirSyncUnsupported（Windows 普遍 EPERM / EISDIR / EINVAL）。EACCES / EBADF 是「这一次这个路径失败」
+//（ACL 拒绝、句柄状态），把它们也记忆下来，会把全进程之后所有保存的「rename 后目录持久化」永久关掉 ——
+// 断电 / 硬崩溃可能回退旧版本。非平台码只记诊断、下次照常尝试。
+const DIR_SYNC_PLATFORM_UNSUPPORTED = new Set(['EPERM', 'EISDIR', 'EINVAL', 'ENOTSUP']);
+
+function isPlatformDirSyncUnsupported(code) {
+  return DIR_SYNC_PLATFORM_UNSUPPORTED.has(String(code == null ? '' : code));
+}
+
 // 启动时由 main 注入现成的 logError（与 core/storage 的 setDiagnostics 同一口径）；没注入 / 写失败都静默。
 function setDiagnostics(io = {}) {
   diagnosticLogError = io && typeof io.logError === 'function' ? io.logError : null;
@@ -129,11 +139,9 @@ async function syncParentDir(filePath, { fsImpl = fs } = {}) {
     await handle.sync();
     return true;
   } catch (err) {
-    // EPERM / EISDIR / EINVAL / EBADF / ENOTSUP：Windows 等平台不支持对目录 fsync，之后不再尝试。
-    // 其它错误（目录被移走 / 权限变化）也只是一次尽力而为的持久化，不阻断写入。
-    if (err && ['EPERM', 'EISDIR', 'EINVAL', 'EBADF', 'ENOTSUP', 'EACCES'].includes(err.code)) {
-      dirSyncUnsupported = true;
-    }
+    // 只有平台不支持的码才记忆「以后不再尝试」；EACCES / EBADF / 目录被移走之类的一次性失败只记诊断，
+    // 下一次保存照常做目录 fsync（A3-ATOMIC-01）。
+    if (isPlatformDirSyncUnsupported(err && err.code)) dirSyncUnsupported = true;
     reportDirSyncFailure(filePath, err);
     return false;
   } finally {
@@ -153,11 +161,15 @@ async function atomicWriteFile(filePath, data, encoding = 'utf8', { ensureDir = 
     `.${base}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   );
   let handle = null;
+  // A3U-04：只有 open('wx') 真的成功过，tmp 才是「我们创建的临时文件」。撞名（EEXIST）说明
+  // 同名文件属于别人 / 残留旧文件，失败路径绝不许 unlink 它。
+  let createdTmp = false;
   try {
     if (ensureDir) await fs.mkdir(dir, { recursive: true });
     // C6（审计 S8）：'wx' = 只在临时文件不存在时创建（撞名 / 残留旧临时文件直接失败，
     // 绝不覆盖别人的文件；名字里已经有 pid + 时间 + 随机，正常不会撞）。
     handle = await fs.open(tmp, 'wx');
+    createdTmp = true;
     await handle.writeFile(data, encoding);
     await handle.sync();
     await handle.close();
@@ -173,7 +185,9 @@ async function atomicWriteFile(filePath, data, encoding = 'utf8', { ensureDir = 
     if (handle) {
       try { await handle.close(); } catch { /* 忽略 */ }
     }
-    try { await fs.unlink(tmp); } catch { /* 忽略 */ }
+    if (createdTmp) {
+      try { await fs.unlink(tmp); } catch { /* 忽略 */ }
+    }
     throw err;
   }
 }
@@ -190,10 +204,13 @@ async function atomicWriteFileStream(filePath, produce, { ensureDir = true, sync
     `.${base}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   );
   let handle = null;
+  // A3U-04：与 atomicWriteFile 同口径 —— 只有自己创建成功的临时文件才允许在失败路径清理。
+  let createdTmp = false;
   try {
     if (ensureDir) await fs.mkdir(dir, { recursive: true });
     // C6（审计 S8）：和 atomicWriteFile 一样用 'wx'，撞名 / 残留临时文件直接失败。
     handle = await fs.open(tmp, 'wx');
+    createdTmp = true;
     const write = async (chunk) => {
       if (chunk == null) return;
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
@@ -216,7 +233,9 @@ async function atomicWriteFileStream(filePath, produce, { ensureDir = true, sync
     if (handle) {
       try { await handle.close(); } catch { /* 忽略 */ }
     }
-    try { await fs.unlink(tmp); } catch { /* 忽略 */ }
+    if (createdTmp) {
+      try { await fs.unlink(tmp); } catch { /* 忽略 */ }
+    }
     throw err;
   }
 }
@@ -263,6 +282,8 @@ module.exports = {
   // ATOMIC-01：rename 之后的父目录 fsync（失败只记日志），以及启动时注入日志钩子 / 单测用的注入点
   syncParentDir,
   setDiagnostics,
+  // A3-ATOMIC-01：哪些码代表「平台不支持目录 fsync」的唯一判定（只这些才记进进程级 latch）
+  isPlatformDirSyncUnsupported,
   // X8（WP-40）：孤儿临时文件回收（启动 / 打开书时），以及给单测用的命名解析
   ORPHAN_TMP_MIN_AGE_MS,
   parseTmpName,

@@ -100,7 +100,7 @@ const api = {
   // 校对词表（v0.8-6）：作者自己的错别字 / 禁用词；主进程只读，渲染层只拿数量与状态
   proofreadWordsInfo: () => invoke('proofread:words-info'),
   pickProofreadWords: () => invoke('proofread:pick-words'),  // 多份校对词表（1.7.0 F3b2）：添加只能走系统对话框（渲染层给不了路径），移除只给索引
-  addProofreadWordlist: () => invoke('proofread:wordlists-add'),
+  addProofreadWordlist: (expectedCount) => invoke('proofread:wordlists-add', expectedCount),
   removeProofreadWordlist: (index, expectedCount) => invoke('proofread:wordlists-remove', index, expectedCount),
   // 敏感词预检（只报告、不改动）：词表由作者指定，主进程只读词表；渲染层拿不到词表内容
   sensitiveWordsInfo: () => invoke('sensitive:words-info'),
@@ -211,6 +211,8 @@ const api = {
   crashRecovery: () => invoke('crash:recovery'),
   readCrashDraft: (draftId) => invoke('crash:read-draft', draftId),
   discardCrashDraft: (target) => invoke('crash:discard-draft', target),
+  // CRASH-03：「先留着，下次再恢复」= 给这份草稿写保留标记（独立频道，与 discard 语义分开）。
+  keepCrashDraft: (draftId) => invoke('crash:keep-draft', draftId),
   // 正文全文搜索（提案 7.3）：索引在 userData，渲染层只拿状态和搜索结果（拿不到正文文件）
   // searchIndexStatus 只被自检取用（renderer/test-hooks.js 的测试钩子），产品界面用
   // ensureSearchIndex / searchContent；留着是为了自检能单独问「索引现在什么状态」。
@@ -232,6 +234,8 @@ const api = {
   onConfigChanged: (cb) => on('config:changed', cb),
   onImportProgress: (cb) => on('import:progress', cb),
   onFormatProgress: (cb) => on('format:progress', cb),
+  // A3-REPLACE-02：整本替换的逐章进度（与 format:progress 同形状：{ done, total, index, name }）
+  onReplaceProgress: (cb) => on('replace:progress', cb),
   // 全局快捷键 / 界面按钮触发捕获：主进程已读好剪贴板纯文本，渲染层只负责弹确认面板
   onCaptureTriggered: (cb) => on('capture:triggered', cb),
   // b8：后台监听发现「新复制的一段文字」——只带字数（派生信息），不带正文；渲染层只弹轻提示
@@ -253,7 +257,11 @@ const api = {
   // 避免误触最小化后声音还在响。只发空通知，是否在朗读由朗读状态机自己判。
   onWindowMinimized: (cb) => on('app:window-minimized', cb),
   reportDirty: (dirty) => ipcRenderer.send('app:dirty', Boolean(dirty)),
-  closeReady: (allowed) => ipcRenderer.send('app:close-ready', Boolean(allowed))
+  closeReady: (allowed) => ipcRenderer.send('app:close-ready', Boolean(allowed)),
+  // A4-CRASH-02：等作者选择（close-asking）= 主进程停 8 秒看门狗；真正开始写盘（close-saving）=
+  // 重新计时 —— 看门狗只量保存，不量人。
+  closeAsking: () => ipcRenderer.send('app:close-asking'),
+  closeSaving: () => ipcRenderer.send('app:close-saving')
 };
 
 // E5：4 个自检 API 只在自动化启动（process.argv 带 TEST_HOOKS_SWITCH）时挂上去。

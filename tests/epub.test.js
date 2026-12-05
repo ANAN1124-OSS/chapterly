@@ -92,6 +92,16 @@ test('OPF：书名 / 语言 / 唯一标识 / 修改时间都写对了', async ()
   assert.match(opf, /<dc:identifier id="pub-id">urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}<\/dc:identifier>/);
 });
 
+// A2-EPUB-01（低）：dc:language 以前恒为 zh-CN —— language 入参有实现但没有调用方，简体→繁体档
+// 导出后正文是繁体、元数据还写 zh-CN（阅读器按简体规则选字形 / 断行 / 朗读）。导出层现在按档位传。
+test('A2-EPUB-01：dc:language 随 language 入参（繁体档 zh-TW），缺省仍 zh-CN', async () => {
+  const zhTw = textOf((await build({ language: 'zh-TW' })).byName, 'OEBPS/content.opf');
+  assert.ok(zhTw.includes('<dc:language>zh-TW</dc:language>'), '繁体档元数据要写 zh-TW');
+  assert.equal(zhTw.includes('<dc:language>zh-CN</dc:language>'), false);
+  const fallback = textOf((await build({ language: '  ' })).byName, 'OEBPS/content.opf');
+  assert.ok(fallback.includes('<dc:language>zh-CN</dc:language>'), '空 / 坏值回落 zh-CN');
+});
+
 test('OPF：manifest 与 spine 一致（idref 都有 item、href 都有文件、id/href 不重复）', async () => {
   const { byName, zip } = await build();
   const opf = textOf(byName, 'OEBPS/content.opf');
@@ -499,4 +509,44 @@ test('敌意书名 / 卷名 / 章名只进正文，进不了 zip 条目名（zip
     assert.ok(!/[\\/:*?"<>|]/.test(name), `默认文件名里还有非法字符：${name}`);
     assert.ok(!name.startsWith('.'), `默认文件名不该以点开头：${name}`);
   }
+});
+
+// A4U-02（待确认→确认）：没有 meta.id 的书导出简 / 繁两档时，title 会被 convertMeta 转换，
+// dc:identifier 也跟着漂 —— 阅读器当成两本书重复导入。调用方传 identitySeed（转换前的身份）后稳定。
+test('A4U-02：无 meta.id 时 identifier 不随简繁转换漂移（identitySeed 取转换前的身份）', async () => {
+  const simplified = {
+    title: '测试书',
+    chapters: [{ id: 'c1', file: '001.txt', name: '第一章' }]
+  };
+  const traditional = {
+    title: '測試書',
+    chapters: [{ id: 'c1', file: '001.txt', name: '第一章' }]
+  };
+  const texts = ['第一章正文'];
+  const zh = await epub.buildEpub({ meta: simplified, texts, identitySeed: '测试书', modified: FIXED });
+  const tw = await epub.buildEpub({ meta: traditional, texts, identitySeed: '测试书', modified: FIXED });
+  assert.equal(zh.identifier, tw.identifier, '同一本书的简 / 繁导出必须共用 identifier');
+  assert.match(zh.identifier, /^urn:uuid:/);
+
+  // 不传 identitySeed 时保留旧口径（按当前 title）—— 旧调用不受影响
+  const legacyZh = await epub.buildEpub({ meta: simplified, texts, modified: FIXED });
+  const legacyTw = await epub.buildEpub({ meta: traditional, texts, modified: FIXED });
+  assert.notEqual(legacyZh.identifier, legacyTw.identifier, '旧调用仍按传入 title 生成（兼容）');
+
+  // 范围种子仍参与：同身份、不同范围不能共用 identifier
+  const volumeMeta = {
+    id: 'b1',
+    title: '测试书',
+    volumes: [{ id: 'v1', name: '上卷' }],
+    chapters: [{ id: 'c1', file: '001.txt', name: '一', volumeId: 'v1' }]
+  };
+  const volume = await epub.buildEpub({
+    meta: volumeMeta,
+    texts,
+    range: { mode: 'volume', volumeId: 'v1' },
+    identitySeed: 'b1',
+    modified: FIXED
+  });
+  const full = await epub.buildEpub({ meta: volumeMeta, texts, identitySeed: 'b1', modified: FIXED });
+  assert.notEqual(volume.identifier, full.identifier, '按卷导出不能和整本共用 identifier');
 });

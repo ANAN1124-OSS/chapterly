@@ -256,6 +256,33 @@ test('moveToTrash：移文件入口自己就挡越界文件名（删章 / 撤销
 });
 
 
+// A3-STORAGE-02（第三轮审计·低）：书文件夹被外部移走 / 改名后，moveToTrash 以前的 ensureDir 会把整条
+// 路径递归重建（书库根留下一个只含 _trash 的同名影子目录），随后 rename ENOENT 又被当成「章节文件
+// 不见了」—— 文案把「整本书没了」误导成「这一章的 txt 没了」，还会继续写书目。现在与整本替换 /
+// 整理同一道 ensureBookTrashDir 闸：书不在 → BOOK_MISSING，一个字节的副作用都没有。
+test('A3-STORAGE-02：书文件夹已不在时移文件按 BOOK_MISSING 拒绝，不重建影子 _trash', async () => {
+  const root = await mkTmp();
+  const { path: bookPath } = await storage.createBook(root, '移走后的书');
+  const meta = await storage.readBookMeta(bookPath);
+  const file = meta.chapters[0].file;
+  const moved = `${bookPath}-已移走`;
+  await fs.rename(bookPath, moved);
+
+  await assert.rejects(() => storage.moveToTrash(bookPath, file), (err) => err.code === 'BOOK_MISSING');
+  await assert.rejects(() => fs.access(bookPath), '书已不在：不许把书文件夹重建出来');
+
+  // 删章入口在更早的 readBookMeta 就拒绝（NO_BOOK），同样零副作用（两处口径都钉住）。
+  await assert.rejects(() => storage.deleteChapter(bookPath, meta.chapters[0].id), (err) => err.code === 'NO_BOOK');
+  await assert.rejects(() => fs.access(bookPath), '删章入口同样不许留影子目录');
+
+  // 书还在、只是这一章的 txt 不见了：仍是「只从书目移除」的 sourceMissing，语义不变。
+  await fs.rename(moved, bookPath);
+  await fs.unlink(path.join(bookPath, file));
+  const removed = await storage.deleteChapter(bookPath, meta.chapters[0].id);
+  assert.equal(removed.sourceMissing, true, '书在、章文件不在 → 照旧从书目移除并如实回 sourceMissing');
+  assert.equal(removed.meta.chapters.length, 0);
+});
+
 test('并发写操作串行化：改名不会被「记住上次章节」覆盖', async () => {
   const root = await mkTmp();
   const { path: bookPath } = await storage.createBook(root, '并发测试');

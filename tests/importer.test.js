@@ -13,6 +13,24 @@ const tmpCleanup = require('./tmp-cleanup');
 // TB-02：临时目录统一经 tests/tmp-cleanup.js 的 mkTmp（mkdtemp + 登记回收）。
 const mkTmp = (prefix = 'cw-import-') => tmpCleanup.mkTmp(prefix);
 
+// Node 22 的 node:test 在事件循环先清空时，会把仍挂起的用例判成 cancelledByParent
+//（「Promise resolution is still pending but the event loop has already resolved」）。
+// close-guard 的截止计时器是 unref 的（生产主进程始终有事件循环，不受影响），所以当用例
+// 只等「注入的永不返回 stat + unref 截止」时没有任何 ref'd handle —— Node 24 的测试运行器
+// 恰好替我们撑住循环，Node 22 会直接收工。这里加一个会自清理的 ref'd 看门狗（与 8c71b39
+// 修 SEARCH-02/03 同款）：真超时按失败抛错，不是放宽断言。
+const LOOP_GUARD_TIMEOUT = Symbol('importer-loop-guard-timeout');
+async function awaitWithLoopGuard(promise, timeoutMs, label) {
+  let timer = null;
+  const guard = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(LOOP_GUARD_TIMEOUT), timeoutMs);
+  });
+  const result = await Promise.race([promise, guard]);
+  if (timer) clearTimeout(timer);
+  if (result === LOOP_GUARD_TIMEOUT) throw new Error(`${label || '等待'}超过 ${timeoutMs}ms 仍未结束`);
+  return result;
+}
+
 test('导入现成的章回书：整本复制、内容一致、源文件夹保留', async () => {
   const base = await mkTmp();
   const externalRoot = path.join(base, '外部');
@@ -190,6 +208,19 @@ test('C30/WP-26：isInside 大小写不敏感（书架根守卫与 storage.asser
   assert.equal(importer.isInside(base, `${base}2`), false, '前缀相同但不是子目录');
   // 相对路径先 resolve 再比较（旧实现同样先 resolve）
   assert.equal(importer.isInside(path.resolve('书架'), path.resolve(path.join('书架', '书'))), true);
+});
+
+// A3-IMPORT-03（第三轮审计·低）：父路径是盘符根时 normalizePath 会保留尾反斜杠（`d:\`），旧实现拼成
+// `d:\\` 前缀 —— `d:\书架` 不以它开头，于是「盘根书架 / 盘根来源」的两道导入守卫恒假（同一本书被
+// 重复复制进来，且上级目录守卫失守）。盘根是唯一保留尾分隔符的路径形态，必须按同一口径归一。
+test('A3-IMPORT-03：盘符根作为父路径时包含判定仍然成立', () => {
+  const root = path.parse(os.tmpdir()).root; // 形如 `C:\`（保留尾分隔符）
+  assert.ok(/[\\/]$/.test(root), '前置：盘符根确实带尾分隔符');
+  assert.equal(importer.isInside(root, path.join(root, '书架')), true, '盘根书架里的书必须判「已在书架目录」');
+  assert.equal(importer.isInside(root, root), true, '根包含自身');
+  assert.equal(importer.isInside(path.join(root, '书架'), path.join(root, '书架', '书')), true, '普通父路径同样成立');
+  assert.equal(importer.isInside(path.join(root, 'x'), path.join(root, 'y')), false, '不同目录不算包含');
+  assert.equal(importer.isInside(root, path.join(root, '书架', '子')), true, '更深层同样成立');
 });
 
 test('没有书也没有 txt 的文件夹被跳过', async () => {
@@ -684,6 +715,63 @@ test('全部超限 → failed=0 / skipped=1 / code=FILE_TOO_LARGE / 文案含「
   assert.ok(!res.skipped[0].reason.includes(base), '提示里不该带本机目录');
   // 一个能导入的文件都不剩时不留一本空书
   assert.deepEqual(await fs.readdir(booksRoot), []);
+});
+
+// A3-IMPORT-01（第三轮审计·中）：章节目录形态以前只闸 128 MB 字节，不闸解码后的字数 —— 约 20 MB 的
+// 中文合卷 txt（≈690 万字）会被整本抄进书库当成一章：书能打开，但 chapter:save / 救稿永远
+// TEXT_TOO_LARGE，作者对这一章的编辑无法落盘。复制后按暂存副本复核解码字数（只读 >5,000,000 字节
+// 的文件：任何编码解码出的 UTF-16 码元数都不会超过字节数），超限的删掉这一份并记 skipped。
+test('A3-IMPORT-01：章节目录里超过 500 万字的 txt 跳过该章、记 TEXT_TOO_LARGE，其余章节照常导入', async () => {
+  const base = await mkTmp();
+  const src = path.join(base, '合卷目录');
+  await fs.mkdir(src);
+  await fs.writeFile(path.join(src, '001-单章.txt'), '第1章 单章\n\n正文一。', 'utf8');
+  const volume = `第2章 合卷\n\n${'字'.repeat(5000001)}`;
+  await fs.writeFile(path.join(src, '002-合卷.txt'), volume, 'utf8');
+
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [src]);
+
+  assert.equal(res.imported.length, 1, JSON.stringify(res));
+  assert.equal(res.imported[0].kind, 'chapter-folder');
+  assert.equal(res.failed.length, 0, JSON.stringify(res.failed));
+  assert.equal(res.skipped.length, 1, JSON.stringify(res.skipped));
+  assert.equal(res.skipped[0].code, 'TEXT_TOO_LARGE');
+  assert.equal(res.skipped[0].source, '002-合卷.txt');
+  assert.equal(res.skipped[0].tooLarge, true);
+  assert.match(res.skipped[0].reason, /单章上限/);
+  assert.match(res.skipped[0].reason, /5,000,000/);
+  assert.ok(!res.skipped[0].reason.includes(base), '提示里不该带本机目录');
+  assert.equal(res.skippedTooLarge, 1);
+
+  const importedPath = res.imported[0].path;
+  assert.equal(res.imported[0].chapters, 1, '只重建可保存的章节');
+  assert.deepEqual(await storage.listTxtFiles(importedPath), ['001-单章.txt'], '超字数的合卷章不许进书库');
+  // 导进来的章必须真能保存（不是「能打开但保存不了」）
+  const meta = await storage.readBookMeta(importedPath);
+  assert.equal(meta.chapters.length, 1);
+  await storage.saveChapterText(importedPath, meta.chapters[0].file, '第1章 单章\n\n正文一（改过）。');
+  assert.equal((await storage.loadChapterText(importedPath, meta.chapters[0].file)).text.includes('改过'), true);
+});
+
+test('A3-IMPORT-01：整个章节目录都超过 500 万字 → 不建书、skipped 记 TEXT_TOO_LARGE（不是 128 MB）', async () => {
+  const base = await mkTmp();
+  const src = path.join(base, '全是合卷');
+  await fs.mkdir(src);
+  await fs.writeFile(path.join(src, '001-合卷.txt'), '第1章 合卷\n\n' + '字'.repeat(5000001), 'utf8');
+
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [src]);
+
+  assert.equal(res.imported.length, 0, '不留一本永远保存不了的书');
+  assert.equal(res.failed.length, 0, JSON.stringify(res.failed));
+  assert.equal(res.skipped.length, 1, JSON.stringify(res.skipped));
+  assert.equal(res.skipped[0].code, 'TEXT_TOO_LARGE', '字数超限要说成字数超限，不能误导成 128 MB 字节超限');
+  assert.equal(res.skipped[0].tooLarge, true);
+  assert.match(res.skipped[0].reason, /单章上限/);
+  assert.ok(!res.skipped[0].reason.includes('128 MB'), res.skipped[0].reason);
+  assert.ok(!res.skipped[0].reason.includes('复制失败'), res.skipped[0].reason);
+  assert.deepEqual(await fs.readdir(booksRoot), [], '被拒绝的导入不该在书架里留下任何东西');
 });
 
 // V57（1.7.2 D3）：文件夹形态导入是 fs.cp 递归复制，子目录里的 txt 也在复制范围内 ——
@@ -1335,11 +1423,14 @@ test('T3：整本一章超 500 万字 → 写盘前拒绝、不留半本书，�
   const leftovers = await fs.readdir(booksRoot).catch(() => []);
   assert.deepEqual(leftovers, [], '拒绝导入不产生暂存残留 / 正式书目录');
 
-  // 走 importFolders 的整批路径：失败如实进 failed（界面汇总显示原因），不会静默丢
+  // 走 importFolders 的整批路径：A4-IMPORT-02 起与分类表同口径 —— TEXT_TOO_LARGE 是「跳过」，
+  // 不是「失败」（界面汇总仍显示原因，不会静默丢）。
   const throughFolders = await importer.importFolders(booksRoot, [src], { mode: 'raw' });
   assert.equal(throughFolders.imported.length, 0);
-  assert.equal(throughFolders.failed.length, 1);
-  assert.match(throughFolders.failed[0].message, /超过单章上限/);
+  assert.equal(throughFolders.failed.length, 0, '体量超限归「跳过」，不再是「失败」');
+  assert.equal(throughFolders.skipped.length, 1);
+  assert.equal(throughFolders.skipped[0].tooLarge, true);
+  assert.match(throughFolders.skipped[0].reason, /超过单章上限/);
   assert.deepEqual((await fs.readdir(booksRoot)).filter((name) => !name.startsWith('.import-')), [], '书架里没有书');
 });
 
@@ -1409,7 +1500,7 @@ test('N2：超长文件名导入 → 书名截到唯一上限并回报 titleTrun
 
 test('T-03：导入提交段的 BAD_PATH 原样上抛，不被改写成「复制失败」IMPORT_FAILED', () => {
   // 行为侧「撞名重试耗尽 → BAD_PATH」由 import-concurrency.test.js 的 X-N2 C3 覆盖；
-  // 这里钉住上层 catch 的放行清单：BAD_PATH 来自 commitStagedFolder / uniqueFolderName 的原子提交段，
+  // 这里钉住上层 catch 的放行口径：BAD_PATH 来自 commitStagedFolder / uniqueFolderName 的原子提交段，
   // 那时复制早已完成 —— 包成 IMPORT_FAILED 会把排障方向误指向复制环节。
   const source = require('node:fs').readFileSync(path.join(__dirname, '..', 'core', 'importer.js'), 'utf8');
   const start = source.indexOf('async function importBookFolder');
@@ -1418,11 +1509,102 @@ test('T-03：导入提交段的 BAD_PATH 原样上抛，不被改写成「复制
   const catchAt = block.lastIndexOf('} catch (err) {');
   assert.ok(catchAt > 0, '提交段必须有 catch 兜底（复制失败要转成 IMPORT_FAILED）');
   const catchBlock = block.slice(catchAt, catchAt + 900);
-  assert.match(catchBlock, /err\.code === 'BAD_PATH'/, 'BAD_PATH 必须在放行清单里');
+  // A3-IMPORT-05（第三轮审计·低）：放行清单不再是手写码表，统一查 import 错误码分类表。
+  assert.match(catchBlock, /if \(classifyImportError\(err && err\.code\)\) throw err;/, '已知码原样放行（查唯一分类表）');
+  assert.match(source, /BAD_PATH: 'skipped'/, 'BAD_PATH 必须归「跳过」：提交段重试耗尽不是复制环节失败');
   for (const code of ['FILE_TOO_LARGE', 'SOURCE_LINK', 'IMPORT_FAILED']) {
-    assert.match(catchBlock, new RegExp("code === '" + code + "'"), '既有放行项 ' + code + ' 不许丢');
+    assert.match(source, new RegExp(code + ": '"), '既有分类项 ' + code + ' 不许丢');
   }
   assert.match(catchBlock, /new storage\.StorageError\('IMPORT_FAILED'/, '真正的复制失败仍包成 IMPORT_FAILED');
+});
+
+// A3-IMPORT-05（第三轮审计·低）：内层「不重复包成 IMPORT_FAILED」的放行清单与外层「哪些码算跳过」的
+// 码表以前各维护一份，分类必然漂移 —— RESERVED_NAME / INVALID_META 先被内层包成「复制失败：…」，
+// 外层按原码分类的分支永远不可达（命名被拒却说成复制失败）。现在只有一张表：
+// import 错误码 → skipped / failed，两处都查它。
+test('A3-IMPORT-05：导入错误码只有一张分类表，RESERVED_NAME 保留原文案且仍归 failed', async () => {
+  assert.equal(typeof importer.classifyImportError, 'function', '分类表要有唯一出口（两处 catch 共用）');
+  for (const code of ['FILE_TOO_LARGE', 'SOURCE_LINK', 'IMPORT_INVALID', 'INVALID_META', 'BAD_PATH', 'TEXT_TOO_LARGE']) {
+    assert.equal(importer.classifyImportError(code), 'skipped', `${code} 是「这一份来源跳过」`);
+  }
+  for (const code of ['RESERVED_NAME', 'IMPORT_FAILED']) {
+    assert.equal(importer.classifyImportError(code), 'failed', `${code} 仍是失败（要作者改名 / 重试）`);
+  }
+  for (const code of ['EPERM', '', null, undefined]) {
+    assert.equal(importer.classifyImportError(code), null, `${String(code)} 是未知码（内层才包 IMPORT_FAILED）`);
+  }
+
+  // 行为：书名以 _ 开头的来源仍归 failed（作者要看到具体原因），文案保留原文、不再被包成「复制失败：」
+  const base = await mkTmp();
+  const src = path.join(base, '_废稿');
+  await fs.mkdir(src);
+  await fs.writeFile(path.join(src, '001-甲.txt'), '甲的正文', 'utf8');
+  const res = await importer.importFolders(path.join(base, '书架'), [src]);
+  assert.equal(res.imported.length, 0);
+  assert.equal(res.failed.length, 1, JSON.stringify(res));
+  assert.equal(res.skipped.length, 0, '命名被拒不是「跳过」：要留在失败里让作者改名');
+  assert.ok(!res.failed[0].message.startsWith('复制失败：'), `别把命名问题说成复制环节失败：${res.failed[0].message}`);
+  assert.match(res.failed[0].message, /以 _ 或 \. 开头/, '原始可操作文案必须保留');
+
+  // 静态：内外两处 catch 都只走这张表（不许再各写一份手写码表）
+  const source = require('node:fs').readFileSync(path.join(__dirname, '..', 'core', 'importer.js'), 'utf8');
+  const uses = source.match(/classifyImportError\(/g) || [];
+  assert.ok(uses.length >= 3, `内外层都要查同一张表（实际 ${uses.length} 处）`);
+  const innerStart = source.indexOf('async function importBookFolder');
+  const innerEnd = source.indexOf('async function importNovelFile', innerStart);
+  assert.ok(innerStart > 0 && innerEnd > innerStart, '找不到 importBookFolder 本体');
+  assert.equal(
+    source.slice(innerStart, innerEnd).includes("err.code === 'SOURCE_LINK'"),
+    false,
+    '内层不许再留一份手写放行清单（只查分类表）'
+  );
+});
+
+// A3-IMPORT-04（第三轮审计·低）：章节目录超过单本上限时，以前先把整目录复制进暂存、再由
+// rebuildFromFiles 的章数闸门抛 TOO_MANY_CHAPTERS —— 白复制 2 万个文件，错误码还被内层包成
+// 「复制失败」。现在复制前按同一上限（storage.MAX_META_CHAPTERS）预检，直接按「跳过」记录。
+test('A3-IMPORT-04：20,001 章的目录在复制前就按跳过拒绝（不产生暂存 / 不复制）', async () => {
+  const limits = require('../core/limits');
+  const base = await mkTmp('cw-import-many-');
+  const src = path.join(base, '两万章');
+  await fs.mkdir(src);
+  const total = limits.MAX_META_CHAPTERS + 1;
+  for (let start = 0; start < total; start += 500) {
+    const batch = [];
+    for (let i = start; i < Math.min(total, start + 500); i += 1) {
+      batch.push(fs.writeFile(path.join(src, `${String(i + 1).padStart(5, '0')}-章.txt`), '正文', 'utf8'));
+    }
+    await Promise.all(batch);
+  }
+  const booksRoot = path.join(base, '书架');
+  await fs.mkdir(booksRoot, { recursive: true });
+  const res = await importer.importFolders(booksRoot, [src]);
+  assert.equal(res.imported.length, 0);
+  assert.equal(res.failed.length, 0, JSON.stringify(res.failed));
+  assert.equal(res.skipped.length, 1, JSON.stringify(res));
+  assert.equal(res.skipped[0].code, 'TOO_MANY_CHAPTERS');
+  assert.match(res.skipped[0].reason, /超过单本上限 20,000/);
+  assert.deepEqual(await fs.readdir(booksRoot), [], '复制前就该拒绝：书架根里不留暂存 / 正式目录');
+});
+
+// A3-IMPORT-06（第三轮审计·低）：顶层只有同步冲突副本、真章节在子目录里时，以前整源记 failed
+//（「只有同步冲突副本」），作者被告知没有可用章节 —— 事实上子目录里有真章节，A2-IMPORT-01 承诺的
+// 子目录清单也不出现。现在按「跳过」记录，并在文案里如实说明子目录里有几个 txt。
+test('A3-IMPORT-06：顶层只有冲突副本 + 子目录有真章节 → 按跳过说明子目录数量，不报失败', async () => {
+  const base = await mkTmp();
+  const src = path.join(base, '混合来源');
+  await fs.mkdir(path.join(src, '第一卷'), { recursive: true });
+  await fs.writeFile(path.join(src, '001-起风（冲突副本）.txt'), '冲突副本正文', 'utf8');
+  await fs.writeFile(path.join(src, '第一卷', '001-起风.txt'), '子目录里的真章节', 'utf8');
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [src]);
+  assert.equal(res.imported.length, 0, '子目录里的章节不会被复制进来：不建书');
+  assert.equal(res.failed.length, 0, `这不是「复制失败」：${JSON.stringify(res.failed)}`);
+  assert.equal(res.skipped.length, 1, JSON.stringify(res));
+  assert.equal(res.skipped[0].code, 'NO_FILES');
+  assert.match(res.skipped[0].reason, /子目录/, '要说清真章节在哪：子目录');
+  assert.match(res.skipped[0].reason, /1 个/, '要如实说明子目录里有几个 txt');
+  assert.deepEqual(await fs.readdir(booksRoot).catch(() => []), [], '不建书、无 .import- 残留');
 });
 
 test('#8：导入章名与书目其它入口同一口径（limitChapterName）', async () => {
@@ -1482,4 +1664,405 @@ test('DATA-01：导入来源以 _ / . 开头的文件夹或书名 → 明确拒�
     (err) => err.code === 'RESERVED_NAME' && /保留/.test(err.message)
   );
   assert.equal(importer.safeFolderName('正常书名'), '正常书名');
+});
+
+// IO-02（低）：导入崩溃留下的 `.import-*` 隐藏暂存目录以前只在「下一次导入」时才清 ——
+// 不导入就一直占盘。这里钉两半：① 回收函数要从模块导出、判龄 / pid 规则不变；
+// ② 主进程启动链在建窗之前对当前书架根真的跑一次，且书架根可能断开时要有截止时间。
+test('IO-02：清理过期导入暂存（判龄 / pid 规则不变）', async () => {
+  assert.equal(typeof importer.cleanupStaleStaging, 'function', '启动回收要复用同一个回收函数（必须导出）');
+  const base = await mkTmp('cw-io02-');
+  const booksRoot = path.join(base, '书架');
+  await fs.mkdir(booksRoot, { recursive: true });
+  const old = new Date(Date.now() - 2 * 3600 * 1000);
+  const stale = path.join(booksRoot, '.import-99999999-stale');
+  const fresh = path.join(booksRoot, `.import-${process.pid}-fresh`);
+  const samePidOld = path.join(booksRoot, `.import-${process.pid}-old`);
+  const unrelated = path.join(booksRoot, '.keepme');
+  for (const dir of [stale, fresh, samePidOld, unrelated]) {
+    await fs.mkdir(dir);
+    await fs.writeFile(path.join(dir, '正文.txt'), 'x');
+  }
+  // 两个「旧的」目录：目录本身与里面文件都拨到 2 小时前（判龄取暂存树内最新 mtime）。
+  for (const dir of [stale, samePidOld]) {
+    await fs.utimes(path.join(dir, '正文.txt'), old, old);
+    await fs.utimes(dir, old, old);
+  }
+
+  await importer.cleanupStaleStaging(booksRoot);
+  assert.deepEqual(
+    (await fs.readdir(booksRoot)).sort(),
+    ['.keepme', `.import-${process.pid}-fresh`, `.import-${process.pid}-old`].sort(),
+    '只删「没有任何写入超过 1 小时且 pid 不复用」的暂存；1 小时内的新目录、当前进程（24 小时宽限）与普通目录都不动'
+  );
+});
+
+test('IO-02：启动链在建窗之前对书架根跑一次暂存回收', async () => {
+  const main = await fs.readFile(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const whenReady = main.slice(main.indexOf('app.whenReady()'));
+  assert.ok(whenReady.indexOf('importer.cleanupStaleStaging(') > 0, '启动链（whenReady）必须调用暂存回收');
+  assert.ok(
+    whenReady.indexOf('importer.cleanupStaleStaging(') < whenReady.indexOf('createWindow({ runAutomationFlow: true })'),
+    '回收排在建窗之前（与导出目录回收、userData 孤儿回收同一段启动链）'
+  );
+  assert.match(main, /const STAGING_SWEEP_DEADLINE_MS = 2000;/, '书架根可能在断开的网络盘上，要与其他启动回收同口径给 2 秒截止');
+  assert.match(whenReady, /stagingRoot = config[^\r\n]*booksRoot/, '扫的是当前生效的书架根（含 --books-root 覆盖后的配置）');
+  assert.match(whenReady, /closeGuard\.withDeadline\([\s\S]{0,160}?cleanupStaleStaging/, '回收整段要有截止时间，到点照常建窗');
+});
+
+// A2-IMPORT-03（2026-11-26 审计）：导入开头的暂存回收先全量串行 stat 且无截止时间 ——
+// 慢盘 / 网络盘 / 上次崩溃留下的大暂存树会让导入停在「正在分析」20-100 秒。
+// 修法：回收整段包 2 秒截止（到点照常进入分析）；判龄扫描改有界并发 + 先 stat 根做快速判活。
+test('A2-IMPORT-03：暂存判龄卡在断盘时，导入入口 2 秒截止后照常分析', async () => {
+  const closeGuard = require('../core/close-guard');
+  const base = await mkTmp('cw-a2import03-');
+  const booksRoot = path.join(base, '书架');
+  await fs.mkdir(booksRoot, { recursive: true });
+  const old = new Date(Date.now() - 2 * 3600 * 1000);
+  const stale = path.join(booksRoot, '.import-99009900-stuck');
+  await fs.mkdir(stale);
+  const hung = path.join(stale, '大文件.txt');
+  await fs.writeFile(hung, 'x');
+  await fs.utimes(hung, old, old);
+  await fs.utimes(stale, old, old);
+
+  const src = path.join(base, '来源');
+  await fs.mkdir(src, { recursive: true });
+  await fs.writeFile(path.join(src, '小说.txt'), '第1章 起风\n\n正文。\n', 'utf8');
+
+  const originalStat = fs.stat;
+  let hungStatCalled = 0;
+  fs.stat = async (target, ...rest) => {
+    if (path.resolve(String(target)) === path.resolve(hung)) {
+      hungStatCalled += 1;
+      return new Promise(() => {}); // 永不返回：模拟断网盘 / 被占用的 stat
+    }
+    return originalStat(target, ...rest);
+  };
+  let outcome = null;
+  const startedAt = Date.now();
+  try {
+    // Node 22：导入入口内部的截止计时器是 unref 的，注入的 stat 永不返回时循环里没有
+    // ref'd handle —— 用看门狗撑住循环，让 2 秒截止真的触发（真超时则按失败抛错）。
+    outcome = await awaitWithLoopGuard(
+      closeGuard.withDeadline(() => importer.importFolders(booksRoot, [src]), { ms: 5000 }),
+      15000,
+      '导入入口的暂存回收截止'
+    );
+  } finally {
+    fs.stat = originalStat;
+  }
+  const elapsed = Date.now() - startedAt;
+  assert.equal(outcome.timedOut, false, '导入入口不许被暂存回收无限拖住（2 秒截止后必须继续）');
+  assert.equal(outcome.error, undefined, `导入不该抛错：${outcome.error && outcome.error.message}`);
+  assert.equal(hungStatCalled, 1, '用例前提：判龄扫描真的卡在注入的 stat 上');
+  assert.equal(outcome.value.imported.length, 1, '截止到点后照常分析并导入来源');
+  assert.ok(elapsed < 4500, `2 秒截止 + 正常导入不应超过 4.5 秒，实际 ${elapsed}ms`);
+
+  // 静态闸：回收整段要有截止时间；判龄扫描要有界并发（不再逐层串行）。
+  const importerSrc = await fs.readFile(path.join(__dirname, '..', 'core', 'importer.js'), 'utf8');
+  assert.match(
+    importerSrc,
+    /withDeadline\(\(\) => cleanupStaleStaging\(root\), \{ ms: STAGING_SWEEP_DEADLINE_MS \}\)/,
+    '导入入口的暂存回收必须有 2 秒截止'
+  );
+  assert.match(importerSrc, /mapLimit\(level, MTIME_SCAN_CONCURRENCY/, '判龄扫描必须按层有界并发');
+});
+
+// A2-IMPORT-01（2026-11-26 审计）：章节目录形态只看顶层 txt —— 按卷分文件夹的来源
+//（我的书/第一卷/001-起风.txt）子目录里的章既不被导入、也不进回包；整源只有子目录 txt 时
+// 还误报「既没有书目也没有 txt 文件」。修法：子目录 txt 不参与导入，但必须如实进 skipped /
+// 整源跳过时说明原因（绝不静默消失，也不产出一本 0 章空书）。
+test('A2-IMPORT-01：章节目录导入不再静默吞掉子目录 txt（整源只有子目录 → 跳过说明；混合 → 逐条进 skipped）', async () => {
+  const base = await mkTmp();
+  const booksRoot = path.join(base, '书架');
+
+  // ① 整源只有子目录 txt：整源跳过 + 说明，不产出 0 章空书
+  const onlyNested = path.join(base, '只有子目录');
+  await fs.mkdir(path.join(onlyNested, '第一卷'), { recursive: true });
+  await fs.writeFile(path.join(onlyNested, '第一卷', '001-起风.txt'), '起风正文', 'utf8');
+  const res1 = await importer.importFolders(booksRoot, [onlyNested]);
+  assert.equal(res1.imported.length, 0, '子目录 txt 不许被静默忽略后报导入成功');
+  assert.equal(res1.failed.length, 0);
+  assert.equal(res1.skipped.length, 1);
+  assert.match(res1.skipped[0].reason, /子目录/);
+  assert.equal(
+    (await fs.readdir(booksRoot).catch(() => [])).some((name) => name.includes('只有子目录')),
+    false,
+    '不许产出一本 0 章空书'
+  );
+
+  // ② 顶层一章 + 子目录其余：顶层照常导入，子目录文件逐条进 skipped（回包与磁盘一致）
+  const mixed = path.join(base, '混合');
+  await fs.mkdir(path.join(mixed, '第二卷'), { recursive: true });
+  await fs.writeFile(path.join(mixed, '001-楔子.txt'), '楔子正文', 'utf8');
+  await fs.writeFile(path.join(mixed, '第二卷', '002-夜雨.txt'), '夜雨正文', 'utf8');
+  const res2 = await importer.importFolders(booksRoot, [mixed]);
+  assert.equal(res2.imported.length, 1);
+  assert.equal(res2.imported[0].kind, 'chapter-folder');
+  assert.equal(res2.imported[0].chapters, 1, '只导顶层那一章（章数与磁盘一致）');
+  const nestedSkip = res2.skipped.find((entry) => entry.code === 'NESTED_TXT');
+  assert.ok(nestedSkip, '子目录 txt 必须进 skipped');
+  assert.match(nestedSkip.source, /第二卷/);
+  assert.match(nestedSkip.reason, /子目录/);
+  assert.equal(nestedSkip.tooLarge, false);
+  // 源文件原样保留
+  await fs.access(path.join(mixed, '第二卷', '002-夜雨.txt'));
+});
+
+// A3-IMPORT-02（第三轮审计·中）：「未导入项绝不静默消失」只做了一半 —— 章节目录形态的同步冲突副本、
+// novels 来源子目录里的 txt 既不导入、也不进 skipped，回包看起来「选中的内容都进来了」。
+// 两处都必须如实记 skipped（CONFLICT_COPY / NESTED_TXT），与 A2-IMPORT-01 同一口径。
+test('A3-IMPORT-02：章节目录里的同步冲突副本进 skipped（CONFLICT_COPY），不静默漏导', async () => {
+  const base = await mkTmp();
+  const src = path.join(base, '带冲突副本');
+  await fs.mkdir(src);
+  await fs.writeFile(path.join(src, '001-甲.txt'), '甲的正文章节。', 'utf8');
+  await fs.writeFile(path.join(src, '002-乙.txt'), '乙的正文章节。', 'utf8');
+  await fs.writeFile(path.join(src, '002-乙-冲突副本.txt'), '乙的冲突版本。', 'utf8');
+
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [src]);
+
+  assert.equal(res.imported.length, 1, JSON.stringify(res));
+  assert.equal(res.imported[0].kind, 'chapter-folder');
+  assert.equal(res.failed.length, 0, JSON.stringify(res.failed));
+  const conflict = res.skipped.find((entry) => entry.code === 'CONFLICT_COPY');
+  assert.ok(conflict, `冲突副本必须进 skipped（回包与磁盘一致）：${JSON.stringify(res.skipped)}`);
+  assert.equal(conflict.source, '002-乙-冲突副本.txt');
+  assert.equal(
+    res.skipped.filter((entry) => entry.source === '002-乙-冲突副本.txt').length,
+    1,
+    `同一个冲突副本只许记一条（章节目录形态由 importBookFolder 记，外层不再重复）：${JSON.stringify(res.skipped)}`
+  );
+  assert.match(conflict.reason, /冲突副本/);
+  assert.equal(conflict.tooLarge, false, '冲突副本不是体量超限');
+  // 冲突副本不复制进新书、真章节照常导入
+  const files = (await storage.listTxtFiles(res.imported[0].path)).sort();
+  assert.deepEqual(files, ['001-甲.txt', '002-乙.txt']);
+  assert.equal(res.imported[0].chapters, 2);
+  // 源文件原样保留
+  await fs.access(path.join(src, '002-乙-冲突副本.txt'));
+});
+
+test('A3-IMPORT-02：novels 来源子目录里的 txt 进 skipped（NESTED_TXT），顶层小说照常导入', async () => {
+  const base = await mkTmp();
+  const src = path.join(base, '小说收藏夹');
+  await fs.mkdir(path.join(src, '旧版'), { recursive: true });
+  await fs.writeFile(path.join(src, '长夜.txt'), '第一章 起点\n\n正文一。\n', 'utf8');
+  await fs.writeFile(path.join(src, '旧版', '别的.txt'), '第一章 别的\n\n正文二。\n', 'utf8');
+
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [src]);
+
+  assert.equal(res.imported.length, 1, JSON.stringify(res));
+  assert.equal(res.imported[0].kind, 'novel');
+  assert.equal(res.failed.length, 0, JSON.stringify(res.failed));
+  const nested = res.skipped.find((entry) => entry.code === 'NESTED_TXT');
+  assert.ok(nested, `子目录 txt 必须进 skipped：${JSON.stringify(res.skipped)}`);
+  assert.equal(nested.source, path.join('旧版', '别的.txt'));
+  assert.match(nested.reason, /子目录/);
+  assert.equal(nested.tooLarge, false);
+  // 子目录文件不导入、源文件原样保留
+  await fs.access(path.join(src, '旧版', '别的.txt'));
+});
+
+// V221-IMPORT-01（上一轮 verdicts，partial）：现成书来源的书目里带着读侧会拒绝的章节文件名
+//（子目录路径 / CON.txt / 非 .txt）时，旧实现照常复制并报导入成功 —— 书架卡立刻 corrupt
+//（bookStats → assertChapterFile 抛 BAD_PATH，chapterCount:0）。修法：复制后在暂存里过同一道
+// 章节文件形态闸，整源按「跳过」记录并说明原因，绝不产出一本打不开的书。
+test('V221-IMPORT-01：现成书书目带读侧会拒绝的章节文件名 → 整源跳过，不产出立刻损坏的书', async () => {
+  const base = await mkTmp();
+  const externalRoot = path.join(base, '外部坏书');
+  await fs.mkdir(externalRoot);
+  const created = await storage.createBook(externalRoot, '坏书');
+  await storage.createChapter(created.path, 1, '第一章');
+  // 造一个子目录章节文件，并把书目改成指向它（读侧只认 basename；书架上这本书会显示损坏）
+  await fs.mkdir(path.join(created.path, '第一卷'), { recursive: true });
+  await fs.writeFile(path.join(created.path, '第一卷', '001-起风.txt'), '起风正文', 'utf8');
+  const meta = await storage.readBookMeta(created.path);
+  const badMeta = {
+    ...meta,
+    chapters: [{ ...meta.chapters[0], file: path.join('第一卷', '001-起风.txt') }]
+  };
+  await fs.writeFile(path.join(created.path, '书目.json'), `${JSON.stringify(badMeta, null, 2)}\n`, 'utf8');
+
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [created.path]);
+  assert.equal(res.imported.length, 0, '不许再导入一本立刻损坏的书');
+  assert.equal(res.failed.length, 0, '来源形态问题按「跳过」记，不是复制失败');
+  const skip = res.skipped.find((entry) => entry.code === 'IMPORT_INVALID');
+  assert.ok(skip, '要指出是来源书目形态问题');
+  assert.match(skip.reason, /读侧会拒绝|损坏/);
+  assert.equal(
+    (await fs.readdir(booksRoot).catch(() => [])).some((name) => name.includes('坏书')),
+    false,
+    '书库里不许出现这本书'
+  );
+});
+
+// V221-IMPORT-02（2026-11-26 复核）：导入闸门的尺寸统计以前逐文件串行 stat（2 万章的书要等
+// 2 万次 RTT）；现在固定 8 路并发（保序），与 listTxtFilesDeep / copyAsTexts 同一量级。
+test('V221-IMPORT-02：闸门尺寸统计按有界并发（不再逐文件串行 stat）', async () => {
+  const base = await mkTmp('cw-a2import02-');
+  const booksRoot = path.join(base, '书架');
+  const src = path.join(base, '章节目录');
+  await fs.mkdir(src, { recursive: true });
+  for (let i = 1; i <= 12; i += 1) {
+    await fs.writeFile(path.join(src, `${String(i).padStart(3, '0')}-第${i}章.txt`), `第${i}章正文`, 'utf8');
+  }
+  const realStat = fs.stat;
+  const srcPrefix = path.resolve(src) + path.sep;
+  let active = 0;
+  let peak = 0;
+  let calls = 0;
+  fs.stat = async (target, ...rest) => {
+    if (path.resolve(String(target)).startsWith(srcPrefix)) {
+      calls += 1;
+      active += 1;
+      peak = Math.max(peak, active);
+      try {
+        return await realStat(target, ...rest);
+      } finally {
+        active -= 1;
+      }
+    }
+    return realStat(target, ...rest);
+  };
+  let res;
+  try {
+    res = await importer.importFolders(booksRoot, [src]);
+  } finally {
+    fs.stat = realStat;
+  }
+  assert.equal(res.imported.length, 1);
+  assert.ok(calls >= 12, `用例前提：每个来源文件都要 stat 一次（实际 ${calls}）`);
+  assert.ok(peak > 1 && peak <= 8, `闸门统计应 >1 且 <=8 路并发，实际 ${peak}`);
+});
+// A4-IMPORT-03（第四轮审计·低）：2 万章导入复制后的两趟超限复核以前是 for...await fs.stat 串行 ——
+// 本地 SSD 多 1–2 秒，SMB / 机械盘按 2–10ms/次多等 80–400 秒，界面停在「正在收尾」且没有取消。
+// 模块里早就有 IMPORT_STAT_CONCURRENCY = 8 的口径，这两处是漏接；现在断言并发峰值不超过 8、且确实 >1。
+test('A4-IMPORT-03：复制后的超限复核按 8 路并发 stat（两趟都不再串行）', async () => {
+  const dir = await mkTmp();
+  const files = [];
+  for (let i = 0; i < 24; i += 1) {
+    const name = `${String(i + 1).padStart(3, '0')}-章.txt`;
+    files.push(name);
+    await fs.writeFile(path.join(dir, name), '短章正文', 'utf8');
+  }
+  const realStat = fs.stat;
+  let inFlight = 0;
+  let peak = 0;
+  fs.stat = async (...args) => {
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return await realStat(...args);
+    } finally {
+      inFlight -= 1;
+    }
+  };
+  try {
+    peak = 0;
+    const bytes = await importer.removeOversizedCopies(dir, files);
+    assert.deepEqual(bytes, [], '都是小文件：不该删任何一份');
+    assert.ok(peak <= 8, '并发必须封顶在 8，实际峰值 ' + peak);
+    assert.ok(peak > 1, '不许退回串行（实际峰值 ' + peak + '）');
+
+    peak = 0;
+    const chapters = await importer.removeOversizedChapterCopies(dir, files);
+    assert.deepEqual(chapters, [], '都远低于单章上限：不该删任何一份');
+    assert.ok(peak <= 8, '第二趟同样封顶 8，实际峰值 ' + peak);
+    assert.ok(peak > 1, '第二趟不许退回串行（实际峰值 ' + peak + '）');
+  } finally {
+    fs.stat = realStat;
+  }
+});
+
+// A4-IMPORT-02（第四轮审计·低）：novels 逐文件 catch 以前无条件 failed.push，不查 IMPORT_ERROR_CLASS ——
+// 128MB 超限的 FILE_TOO_LARGE 被记成「失败」，回包说失败、文案却说「已跳过」，skippedTooLarge 也不计数。
+// 整源全跳过时还只有「全字数 / 其它一律字节」两态，混合原因统一说「全部超过 128MB」。
+test('A4-IMPORT-02：novels 混批里 129MB 文件按「跳过」回包（不是失败）', async () => {
+  const base = await mkTmp();
+  const source = path.join(base, '小说收藏');
+  await fs.mkdir(source);
+  await fs.writeFile(path.join(source, '正常小说.txt'), '第一章\n正文一段。', 'utf8');
+  const huge = path.join(source, '超大日志.txt');
+  await fs.writeFile(huge, '', 'utf8');
+  // 稀疏文件：只改文件长度，瞬间到位（导入的大小闸门在 readFile 之前，不会真读 129MB）
+  await fs.truncate(huge, 129 * 1024 * 1024);
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [source]);
+  assert.equal(res.imported.length, 1, '正常小说照常导入');
+  assert.equal(res.failed.length, 0, '超限不是失败（分类表里是 skip）');
+  const skippedHuge = res.skipped.find((entry) => String(entry.source).includes('超大日志'));
+  assert.ok(skippedHuge, '超限文件要如实进 skipped');
+  assert.equal(skippedHuge.code, 'FILE_TOO_LARGE');
+  assert.equal(skippedHuge.tooLarge, true, 'skippedTooLarge 要把它算进去');
+});
+
+test('A4-IMPORT-02：章节目录整源全跳过时，混合原因不再说「全部超过 128MB」', async () => {
+  const base = await mkTmp();
+  const source = path.join(base, '章节书');
+  await fs.mkdir(source);
+  // 一个字节超限（稀疏 129MB）、一个字数超限（超过单章 500 万字，~15MB 文本）
+  const huge = path.join(source, '001-超大.txt');
+  await fs.writeFile(huge, '', 'utf8');
+  await fs.truncate(huge, 129 * 1024 * 1024);
+  await fs.writeFile(path.join(source, '002-超长.txt'), '字'.repeat(5_000_001), 'utf8');
+  const booksRoot = path.join(base, '书架');
+  const res = await importer.importFolders(booksRoot, [source]);
+  assert.equal(res.imported.length, 0);
+  assert.equal(res.skipped.length, 1);
+  const reason = String(res.skipped[0].reason);
+  assert.match(reason, /单章|拆/, '要提到字数超限（混合原因）');
+  assert.equal(/全部超过单本导入上限/.test(reason), false, '混合原因不许一律说成字节超限');
+});
+
+// A4-IMPORT-01（第四轮审计·低）：listSourceLinks 只接「现成书」分支；章节目录 / novels 按 Dirent 过滤
+// 时把链接当「不是文件」静默丢弃 —— 链接内容不导入也不进 skipped，整源只有链接时报「没有 txt」。
+// 现在所有形态都扫一次链接，命中的逐条进 skipped（不跟随），整源只有链接时文案说明原因。
+test('A4-IMPORT-01：章节目录里的目录联接进 skipped（不静默丢弃）', async () => {
+  const base = await mkTmp();
+  const outside = path.join(base, '另一块盘');
+  await fs.mkdir(outside, { recursive: true });
+  await fs.writeFile(path.join(outside, '003-外链.txt'), '外链章节正文', 'utf8');
+  const source = path.join(base, '章节书');
+  await fs.mkdir(source, { recursive: true });
+  await fs.writeFile(path.join(source, '001-起风.txt'), '第一章正文', 'utf8');
+  await fs.writeFile(path.join(source, '002-落雨.txt'), '第二章正文', 'utf8');
+  const link = path.join(source, '外链目录');
+  await fs.symlink(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+  try {
+    const res = await importer.importFolders(path.join(base, '书架'), [source]);
+    assert.equal(res.imported.length, 1, '真章节照常导入');
+    const skip = res.skipped.find((entry) => String(entry.source).includes('外链目录'));
+    assert.ok(skip, '链接要如实进 skipped（' + JSON.stringify(res.skipped) + '）');
+    assert.equal(skip.code, 'SOURCE_LINK');
+    assert.match(String(skip.reason), /链接/);
+  } finally {
+    await fs.rm(link, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('A4-IMPORT-01：整源只有链接 → skipped 文案说明「不跟随链接」', async () => {
+  const base = await mkTmp();
+  const outside = path.join(base, '外部小说');
+  await fs.mkdir(outside, { recursive: true });
+  await fs.writeFile(path.join(outside, '某本小说.txt'), '正文', 'utf8');
+  const source = path.join(base, '只有链接');
+  await fs.mkdir(source, { recursive: true });
+  const link = path.join(source, '小说链接');
+  await fs.symlink(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+  try {
+    const res = await importer.importFolders(path.join(base, '书架'), [source]);
+    assert.equal(res.imported.length, 0);
+    assert.equal(res.skipped.length, 1);
+    const reason = String(res.skipped[0].reason);
+    assert.match(reason, /链接/, '要说明是链接（不是「没有 txt」）');
+    assert.match(reason, /不跟随/, '说明导入口径');
+  } finally {
+    await fs.rm(link, { recursive: true, force: true }).catch(() => {});
+  }
 });

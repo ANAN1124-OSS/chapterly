@@ -287,14 +287,15 @@ test('host 契约：10 个成员 + 分组内每个真实依赖；缺任何一个
   assert.throws(() => proofreadUi.create({ ...ctx.host, peers: 'x' }), /host\.peers 必须是对象/);
 });
 
-test('create() 只建表：不碰 DOM / 不注册事件 / 不建定时器，交出 10 个入口', () => {
+test('create() 只建表：不碰 DOM / 不注册事件 / 不建定时器，交出 11 个入口（A4-PANEL-03 增作废出口）', () => {
   const dom = makeDocument();
   const ctx = build({ dom });
   assert.equal(dom.lookups, 0, 'create() 一次 $ 都不该调');
   assert.deepEqual(Object.keys(ctx.ui).sort(), [
-    'addProofreadWordlist', 'closeProofreadPanel', 'currentChapterRef', 'matchRangeAt', 'openProofreadPanel',
-    'pickProofreadWords', 'proofreadScope', 'proofreadWordListText', 'refreshProofreadWordList',
-    'removeProofreadWordlist', 'renderProofreadWordList', 'runProofread', 'setupProofreadUi', 'toggleProofreadList'
+    'addProofreadWordlist', 'closeProofreadPanel', 'currentChapterRef', 'invalidateChapterScopedProofread',
+    'matchRangeAt', 'openProofreadPanel', 'pickProofreadWords', 'proofreadScope', 'proofreadWordListText',
+    'refreshProofreadWordList', 'removeProofreadWordlist', 'renderProofreadWordList', 'runProofread',
+    'setupProofreadUi', 'toggleProofreadList'
   ]);
   assert.equal(moduleCode.includes('setInterval'), false);
 });
@@ -549,6 +550,11 @@ test('RPAN-A-03：busy 期间重开面板 → 显示忙碌态，不停在旧结�
   await pending;
   assert.equal(ctx.state.proofread, null, '旧一轮结果被作废');
   assert.equal(ctx.state.proofreadBusy, false);
+  // V221-PANEL-01：回执作废后摘要也要从「正在通读…」结算掉，按钮恢复可点（不许永久忙碌文案）
+  assert.doesNotMatch(ctx.dom.map.get('proofread-summary').textContent, /正在通读全书|正在检查当前章/);
+  assert.equal(ctx.dom.map.get('proofread-summary').textContent, '上一轮校对已作废（面板重开过），请重新校对');
+  assert.equal(ctx.dom.map.get('btn-proofread-run').disabled, false, '这一轮结束后按钮要可点');
+  assert.equal(ctx.dom.map.get('proofread-results').innerHTML, '', '作废结果不许画回列表');
 });
 
 test('runProofread：整本 0 处 / 跳过缺文件章节 的摘要文案', async () => {
@@ -1260,4 +1266,41 @@ test('五-M12：主进程拒绝错位移除（WORDLIST_CHANGED）→ 按回包�
   assert.deepEqual(ctx.state.proofreadListsEnabled, {}, '列表变过：会话启用表按旧索引不可信，回到默认全开');
   assert.equal(dom.map.get('proofread-wordlists').children.length, 2, '按回包的最新列表重画');
   assert.deepEqual(ctx.calls.toast.at(-1), [changed.message, 'warn']);
+});
+
+// A2-PANEL-01（低）：书 A 跑过校对 → 换到 0 章书 B → 打开校对面板沿用 A 的结果与规则计数
+// （打开面板与「没有章节」早退两条路径都没把上一轮 payload 当书切换处理）。
+test('A2-PANEL-01：换书后打开校对面板不许沿用上一本书的结果', async () => {
+  const dom = makeDocument();
+  const ctx = build({ dom, bookPath: '/书库/书甲' });
+  const first = await ctx.ui.runProofread();
+  assert.equal(first.ok, true);
+  assert.ok(ctx.state.proofread, '前提：书甲有一轮结果');
+  // 换到 0 章书乙（开书流程会改 state；这里直接模拟）
+  ctx.state.bookPath = '/书库/书乙';
+  ctx.state.chapters = [];
+  assert.equal(await ctx.ui.openProofreadPanel(), true);
+  assert.equal(ctx.state.proofread, null, '上一本书的结果不许留在面板上');
+  assert.equal(dom.map.get('proofread-results').children.length, 0, '结果列表要清空');
+  assert.equal(dom.map.get('proofread-summary').textContent, '这本书里还没有章节');
+});
+// A4-PANEL-03（第四轮审计·低）：校对面板（默认当前章）结果出来后切章，面板仍开着 —— 上一章的可疑
+// 条目继续标成「本章」、点条目会跳回上一章。切章链路现在会调这里的作废出口：清结果 + 提示重新检查。
+// （整本结果按书归属，不受切章影响。）
+test('A4-PANEL-03：切章后「本章」校对结果作废并提示重新检查（整本结果不动）', async () => {
+  const ctx = build({ scope: 'current' });
+  const summary = ctx.dom.map.get('proofread-summary');
+  ctx.state.proofread = { scope: 'current', issues: [], chapters: [], total: 2 };
+  summary.textContent = '本章共 2 处可疑：半角标点 2';
+  assert.equal(ctx.ui.invalidateChapterScopedProofread(), true);
+  assert.equal(ctx.state.proofread, null, '旧章的明细必须清掉');
+  assert.equal(ctx.dom.map.get('proofread-results').children.length, 0);
+  assert.match(summary.textContent, /已经切到另一章/, '摘要要说明结果为什么没了');
+  assert.match(summary.textContent, /重新检查/, '给出下一步');
+
+  // 整本结果与切章无关：不清理
+  const book = build({ scope: 'book' });
+  book.state.proofread = { scope: 'book', issues: [], chapters: [], total: 2 };
+  assert.equal(book.ui.invalidateChapterScopedProofread(), false);
+  assert.ok(book.state.proofread, '整本结果保留');
 });

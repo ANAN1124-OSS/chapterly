@@ -147,3 +147,81 @@ test('CI-F4/F5：kill-tree 的 taskkill 失败兜底可达，POSIX 走进程组�
   }
   assert.equal((read('scripts/kill-tree.js').match(/taskkill/g) || []).length >= 1, true);
 });
+
+// A2-GATE-06（测试闸门）：码字日历 / 连续天数的统计种子在应用启动前按「写盘那一刻」的本地日期写盘，
+// 而第 44 组断言时以前又用 new Date() 重建一份种子 —— 跑一轮跨过本地午夜（概率 ≈ 运行时长 / 86400）
+// 后「昨天 / 种子月」整体位移，streak 与日历断言必然假红，与产品行为无关。
+// 现在时间戳只取一次：run-e2e 写盘时取，经环境变量交给应用进程，组内断言用同一个时刻重建种子；
+// 「今天 / 本月」这类产品侧断言改用产品此刻的本地日期（跨天后可以和种子写盘那天不是同一天）。
+test('A2-GATE-06：统计种子时间戳只有一个来源，跨午夜不再两边各取「现在」', () => {
+  const runner = read('scripts/run-e2e.js');
+  assert.match(runner, /const statsSeedNow = new Date\(\);/, 'run-e2e 写盘前先取一次种子时间');
+  assert.match(runner, /buildSeed\(statsSeedNow\)/, '写盘必须用这个时间戳');
+  assert.match(
+    runner,
+    /env\.CW_E2E_STATS_SEED_TS = String\(statsSeedNow\.getTime\(\)\)/,
+    '同一时间戳要交给应用进程（组内断言用）'
+  );
+
+  const scenario = read('scripts/e2e-scenario.js');
+  assert.match(scenario, /process\.env\.CW_E2E_STATS_SEED_TS/, 'harness 要读回种子时间戳');
+  assert.match(scenario, /\bstatsSeedNow,/, 'groupContext 要把种子时间戳交给组');
+
+  const group = read('scripts/e2e/groups/44-stats-goal.js');
+  assert.match(group, /statsSeedLib\.buildSeed\(statsSeedNow/, '组内用种子时间戳重建种子');
+  assert.equal(/buildSeed\(\)/.test(group), false, '组内不许再出现无参数（= 现在）的 buildSeed');
+  assert.match(group, /const todayKeyNow = statsLib\.localDayKey\(new Date\(\)\)/, '「今天」用产品此刻的本地日期');
+  assert.match(group, /calendarNow\.today === todayKeyNow/, '产品今天 = 当前本地日期');
+  assert.equal(/calendarNow\.today === calendarSeed\.todayKey/.test(group), false, '种子写盘那天不许冒充产品今天');
+
+  // 行为面：同一个时间戳重建的种子必须逐字段相同（写盘那份与断言那份是同一份）。
+  const seedLib = require('../scripts/e2e-stats-seed');
+  const at = new Date(2026, 0, 1, 23, 59, 30);
+  assert.deepEqual(seedLib.buildSeed(at), seedLib.buildSeed(at), '同一时刻重建 = 同一份种子');
+  const nextDay = seedLib.buildSeed(new Date(2026, 0, 2, 0, 0, 30));
+  assert.notEqual(nextDay.todayKey, seedLib.buildSeed(at).todayKey, '跨午夜后「现在」已是另一天（旧实现的假红来源）');
+});
+
+// A4-GATE-01（第四轮审计·低）：调用方（run-e2e / electron-run）把 logic.killPlan 的输出当 plan 传进来，
+// 那份「决策」只有 useTreeKill/command/args、没有 pid；kill-tree 第一道守卫按自家 plan 的 pid 判活，
+// 于是直接 return method:'none' —— taskkill 不 spawn、组杀不执行、child.kill 也不补，父进程退出而
+// Electron 子孙进程留活。这里钉住：缺 pid 时从 child 回填，两种平台都真的杀。
+test('A4-GATE-01：只传 killPlan 决策（无 pid）也真杀 —— pid 从 child 回填', () => {
+  const { EventEmitter } = require('node:events');
+  const killTree = require('../scripts/kill-tree');
+  const logic = require('../scripts/e2e-runner-logic');
+
+  const spawned = [];
+  const emitter = new EventEmitter();
+  const winChild = { pid: 4242, calls: [], kill(signal) { this.calls.push(signal); } };
+  const r1 = killTree.killProcessTree(winChild, {
+    platform: 'win32',
+    plan: logic.killPlan({ platform: 'win32', pid: 4242 }),
+    spawnImpl: (command, args) => {
+      spawned.push([command, args]);
+      return emitter;
+    }
+  });
+  assert.equal(r1.method, 'taskkill', '必须真的起 taskkill（不是 method:none）');
+  assert.deepEqual(spawned, [['taskkill', ['/PID', '4242', '/T', '/F']]], 'taskkill 参数带真实 pid');
+
+  const groupCalls = [];
+  const posixChild = { pid: 5151, calls: [], kill(signal) { this.calls.push(signal); } };
+  const r2 = killTree.killProcessTree(posixChild, {
+    platform: 'linux',
+    plan: logic.killPlan({ platform: 'linux', pid: 5151 }),
+    groupKill: (pid) => groupCalls.push(pid)
+  });
+  assert.equal(r2.method, 'process-group', 'POSIX 要真杀进程组');
+  assert.deepEqual(groupCalls, [5151], '组杀用回填后的真实 pid');
+});
+
+// A4-GATE-03：失败 / 半截运行不许写全量计数锚（旧实现只看 --skip-visual）。
+test('A4-GATE-03：countRecordDecision 只在成功且未跳视觉时算全量', () => {
+  const logic = require('../scripts/e2e-runner-logic');
+  assert.deepEqual(logic.countRecordDecision({ skipVisual: false, ok: true }), { full: true });
+  assert.deepEqual(logic.countRecordDecision({ skipVisual: true, ok: true }), { full: false }, '跳视觉不是全量');
+  assert.deepEqual(logic.countRecordDecision({ skipVisual: false, ok: false }), { full: false }, '失败运行不是全量');
+  assert.deepEqual(logic.countRecordDecision({ skipVisual: true, ok: false }), { full: false });
+  assert.deepEqual(logic.countRecordDecision({}), { full: false }, '缺字段按不完整处理');
+});

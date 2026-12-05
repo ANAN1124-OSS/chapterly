@@ -24,6 +24,8 @@ const { assertHost } = require('../core/assert-host');
 const { READ_ONLY } = require('./book-mutations');
 // I7（三审）：软错误包络的唯一构造器（成功回包里的「这次没做成」统一成 { ok:false, code, message }）。
 const { softFailure } = require('./soft-error');
+// A4-IPC-01：整本校对 / 敏感词预检逐章读盘有界（网络盘挂起时租约不能常驻、面板不能永远转圈）。
+const readDeadline = require('./read-deadline');
 
 const REQUIRED_HOST = [
   'handle',
@@ -41,7 +43,6 @@ const REQUIRED_HOST = [
   'WORDLIST_MAX',
   'path',
   'fs',
-  'pathUtils',
   'getConfig',
   'getConfigStore',
   'applyConfig',
@@ -55,10 +56,17 @@ function registerProofreadIpc(host) {
     handle, handleBook, storage, exporter,
     proofreadLib, glossaryLib, sensitiveLib, ipcLimits,
     assertText, mapLimit, CHAPTER_READ_CONCURRENCY, CHAPTER_BATCH_SIZE,
-    WORDLIST_MAX, path, fs, pathUtils,
+    WORDLIST_MAX, path, fs,
     getConfig, getConfigStore, applyConfig, showOpenDialog,
     rememberPickedConfigPath
   } = host;
+
+  // A3-IPC-02（2026-11-30 第三轮审计）：整本检查的两条只读长流程会登记在途读租约，但本模块的
+  // REQUIRED_HOST 里没有 beginReadLease —— 没注入该成员的假宿主 / 二次装配要到点频道才炸
+  // 「is not a function」，再被 fail() 包成通用内部错误。这里与 ipc/book-data.js 同口径：没注入就
+  // 退化成空实现（租约是「尽力登记」，不该让整本校对 / 敏感词检查因缺成员整体不可用）。
+  const beginReadLease =
+    typeof storage.beginReadLease === 'function' ? storage.beginReadLease : () => () => {};
 
   // 校对（提案 5.1 / N6）：只报告、不改动。当前章正文由渲染层传上来（和查找一样，不读盘）；
   // 整本版走 book:proofread，逐章只读磁盘。index 是归一 CRLF 后的字符位置，可直接选中。
@@ -134,7 +142,7 @@ function registerProofreadIpc(host) {
   // 1.7.2 D4（V53）：先校验（stat / 重复 / 上限）再读词表；picked 是 path.resolve 的结果、恒为绝对
   // 路径，原来那条 path.isAbsolute 死分支已删。拒绝分支仍回最新 info（渲染层据此重画列表），
   // 但读取都发生在校验之后，不再先把全部词表读一遍才发现路径不能用。
-  handle('proofread:wordlists-add', async () => {
+  handle('proofread:wordlists-add', async (expectedCount) => {
     const { canceled, filePaths } = await showOpenDialog({
       title: '添加校对词表（每行一个词，可写「错词 → 建议」）',
       buttonLabel: '添加这份词表',
@@ -146,42 +154,43 @@ function registerProofreadIpc(host) {
     });
     if (canceled || !filePaths || !filePaths.length) return { canceled: true };
     const picked = path.resolve(filePaths[0]);
-    const cfg = await getConfig();
-    const current = Array.isArray(cfg.proofreadWordlists) ? cfg.proofreadWordlists.slice() : [];
+    // V53：先 stat 再读词表；不存在直接拒，不先把全部词表读一遍才发现路径不能用。
     const stat = await fs.stat(picked).catch(() => null);
     if (!stat || !stat.isFile()) {
-      return { ...softFailure('WORDLIST_MISSING', '这个词表文件不存在（可能被移动或删除了）'), canceled: false, added: false, ...(await proofreadWordlistInfoNow()) };
+      // IPC-01：info 自带 ok / message（配置里只要有一份可读词表，info.ok 就是 true），必须放在
+      // softFailure 之前 —— 包络的 ok / code / message 只能由 softFailure 给，否则失败会被盖成成功。
+      return { ...(await proofreadWordlistInfoNow()), canceled: false, added: false, ...softFailure('WORDLIST_MISSING', '这个词表文件不存在（可能被移动或删除了）') };
     }
-    if (current.some((item) => pathUtils.pathKey(item) === pathUtils.pathKey(picked))) {
-      return { ...softFailure('WORDLIST_DUPLICATE', '这份词表已经在列表里了'), canceled: false, added: false, ...(await proofreadWordlistInfoNow()) };
+    // A3-IPC-01（2026-11-30 第三轮审计）：读-改-写进配置写队列 —— 旧实现拿队列外快照拼
+    // [...current, picked] 整份覆盖，两个窗口同时添加时后者会把前者刚写进的路径静默盖掉。
+    // 重复 / 上限 / expectedCount 全部在队列内用刚读到的 current 判定，被拒时回最新列表。
+    const added = await getConfigStore().addProofreadWordlist(picked, { expectedCount });
+    if (!added.ok) {
+      const messages = {
+        WORDLIST_DUPLICATE: '这份词表已经在列表里了',
+        WORDLIST_LIMIT: `最多 ${WORDLIST_MAX} 份校对词表`,
+        WORDLIST_CHANGED: '词表列表已经变了（可能在另一个窗口改过），请确认后再添加',
+        WORDLIST_MISSING: '这个词表文件不存在（可能被移动或删除了）'
+      };
+      return { ...(await proofreadWordlistInfoNow()), canceled: false, added: false, ...softFailure(added.code, messages[added.code] || '这份词表没有添加成功') };
     }
-    if (current.length >= WORDLIST_MAX) {
-      return { ...softFailure('WORDLIST_LIMIT', `最多 ${WORDLIST_MAX} 份校对词表`), canceled: false, added: false, ...(await proofreadWordlistInfoNow()) };
-    }
-    const next = await getConfigStore().set({ proofreadWordlists: [...current, picked] });
-    applyConfig(next);
+    applyConfig(added.config);
     return { canceled: false, added: true, ...(await proofreadWordlistInfoNow()) };
   });
-
   handle('proofread:wordlists-remove', async (index, expectedCount) => {
-    const cfg = await getConfig();
-    const current = Array.isArray(cfg.proofreadWordlists) ? cfg.proofreadWordlists.slice() : [];
-    // 审计修复 #12（E8）：判型先要求 number —— Number(null / '' / false / []) 全是 0，会通过下面的
-    // 整数与边界检查，把「没带索引」的坏调用当成「删第 0 份」，静默删掉作者的第一份词表。
-    // 非 number 一律记 -1（走同一条 WORDLIST_NOT_FOUND，不新增错误码，界面文案不变）。
-    const at = typeof index === 'number' && Number.isInteger(index) ? index : -1;
-    if (at < 0 || at >= current.length) {
-      return { ...softFailure('WORDLIST_NOT_FOUND', '这一份词表不在列表里，可能已经被移除了'), canceled: false, removed: false, ...(await proofreadWordlistInfoNow()) };
+    // A4-IPC-02（第四轮审计·低）：判定与 splice 全部进配置写队列（removeProofreadWordlist）——
+    // 以前这里拿队列外快照 splice 后整份 set，并发的添加 / 移除会被这一份旧数组静默盖掉。
+    // 索引判型 / 越界（E8）与「点击时看到的份数」（五-M12）仍由队列内实现判定，错误码 / 文案不变。
+    const removed = await getConfigStore().removeProofreadWordlist(index, { expectedCount });
+    if (!removed.ok) {
+      const messages = {
+        WORDLIST_NOT_FOUND: '这一份词表不在列表里，可能已经被移除了',
+        WORDLIST_CHANGED: '词表列表已经变了（可能在另一个窗口改过），请确认后再移除'
+      };
+      // IPC-01：info 先展开、softFailure 最后，包络三字段不被词表信息覆盖。
+      return { ...(await proofreadWordlistInfoNow()), canceled: false, removed: false, ...softFailure(removed.code, messages[removed.code] || '这一份词表没有移除成功') };
     }
-    // 五-M12（PR-02）：索引只是渲染时看到的列表位置。两次移除交叠（快速连点 / 双窗口）时配置已经
-    // 前移，仅判边界会删到下一份。渲染层把「点击时看到的份数」一起发来；对不上就明确拒绝并回最新
-    // 列表（渲染层据此重画），绝不再按错位索引 splice。旧调用不带份数时保持既有行为。
-    if (Number.isInteger(expectedCount) && expectedCount >= 0 && expectedCount !== current.length) {
-      return { ...softFailure('WORDLIST_CHANGED', '词表列表已经变了（可能在另一个窗口改过），请确认后再移除'), canceled: false, removed: false, ...(await proofreadWordlistInfoNow()) };
-    }
-    current.splice(at, 1);
-    const next = await getConfigStore().set({ proofreadWordlists: current });
-    applyConfig(next);
+    applyConfig(removed.config);
     return { canceled: false, removed: true, ...(await proofreadWordlistInfoNow()) };
   });
 
@@ -222,17 +231,50 @@ function registerProofreadIpc(host) {
   // P2-2（1.5.0）：再按 CHAPTER_BATCH_SIZE 章一批读（批内仍限并发、批间串行）——一批的回调跑完，
   // 这批正文就可以回收，整本书的正文不再同时常驻。回调顺序 / 跳过计数与「一次读完再逐章」完全一致；
   // 读盘抛错仍然整本失败（整本检查只读，失败时上层不产出任何结果，不会留下半份统计）。
+  // A4-IPC-01：单章读的截止（host.readDeadlineMs 只给单测注入小值，生产默认 30 秒）。
+  const READ_DEADLINE_MS = readDeadline.resolveReadDeadlineMs(host.readDeadlineMs);
+  // A4U-05：整本批读的单批字数预算（≈16MB UTF-16）；宿主可用 chapterBatchChars 注入更小值（单测）。
+  const DEFAULT_BATCH_CHARS = 8000000;
+
   async function walkChapterTexts(bookPath, meta, override, onChapter) {
     const overrideIndex = exporter.chapterIndexOf(meta, override);
     const chapters = meta.chapters;
     let skippedChapters = 0;
-    for (let start = 0; start < chapters.length; start += CHAPTER_BATCH_SIZE) {
-      const batch = chapters.slice(start, start + CHAPTER_BATCH_SIZE);
+    // A4U-05（待确认→确认）：批大小只按章数（32）时，32 章 × 500 万字的病态书一批就要常驻
+    // 上亿字符。再按书目里的字数缓存加一条「单批累计字数预算」（默认 800 万字 ≈ 16MB UTF-16），
+    // 至少 1 章；缓存缺失按 0 不阻塞。批内仍是 CHAPTER_READ_CONCURRENCY 路并发，回调顺序不变。
+    const batchBudget = Number(host.chapterBatchChars) > 0 ? Number(host.chapterBatchChars) : DEFAULT_BATCH_CHARS;
+    const takeBatch = (start) => {
+      const picked = [];
+      let budgetUsed = 0;
+      for (let index = start; index < chapters.length; index += 1) {
+        const size = Math.max(0, Number(chapters[index].chars) || 0);
+        if (picked.length && budgetUsed + size > batchBudget) break;
+        picked.push(index);
+        budgetUsed += size;
+        if (picked.length >= CHAPTER_BATCH_SIZE) break;
+      }
+      return picked;
+    };
+    for (let start = 0, batchLen = 0; start < chapters.length; start += batchLen) {
+      const indexes = takeBatch(start);
+      batchLen = indexes.length;
+      const batch = indexes.map((index) => chapters[index]);
       const loaded = await mapLimit(batch, CHAPTER_READ_CONCURRENCY, async (chapter, offset) => {
         const index = start + offset;
         if (index === overrideIndex) return { text: override.text };
         try {
-          return { text: (await storage.loadChapterText(bookPath, chapter.file)).text };
+          // A4-IPC-01：单章读放截止 —— 网络盘挂起时整次检查在 30 秒内失败，finally 照常释放租约，
+          // 面板不会永远停在「正在检查…」。
+          return {
+            text: (
+              await readDeadline.readWithinDeadline(() => storage.loadChapterText(bookPath, chapter.file), {
+                ms: READ_DEADLINE_MS,
+                code: 'CHAPTER_READ_TIMEOUT',
+                message: '读取章节超时（整本校对途中磁盘可能已断开或无响应），本次检查已中止；请检查目录后重试'
+              })
+            ).text
+          };
         } catch (err) {
           if (err.code === 'CHAPTER_MISSING') {
             // I4（三审）：缺一章并跳过是既有语义（书里本来就没有这一章的 txt）；但**整本书都不在了**
@@ -268,7 +310,7 @@ function registerProofreadIpc(host) {
   // 期间同窗口「回书架 → 删同书」会被 storage.assertBookNotBusy(action=delete) 拒 READ_LEASE_BUSY，
   // 不再出现「删书后读到一半、面板给出 0 命中 + N 章跳过」的失真完成态。成功 / 失败都在 finally 释放。
   handleBook('book:proofread', async (bookPath, options, override) => {
-    const releaseLease = storage.beginReadLease(bookPath);
+    const releaseLease = beginReadLease(bookPath);
     try {
       const meta = await storage.readBookMeta(bookPath);
       // v0.9 C-5：当前章未保存内容（override）先过边界（坏形状当没有；正文超 500 万字拒绝）
@@ -365,7 +407,7 @@ function registerProofreadIpc(host) {
   // I4（三审·低）：与 book:proofread 同一份在途租约 —— 校对 / 敏感词都是逐章读整本的长流程，
   // 期间「回书架 → 删同书」必须被 book:delete 的 READ_LEASE_BUSY 闸门拦下。
   handleBook('book:sensitive-check', async (bookPath, options, override) => {
-    const releaseLease = storage.beginReadLease(bookPath);
+    const releaseLease = beginReadLease(bookPath);
     try {
       const cfg = await getConfig();
       const list = await sensitiveLib.readWordListFile(cfg.sensitiveWordsPath);
@@ -381,6 +423,8 @@ function registerProofreadIpc(host) {
       const byWordMap = new Map();
       let total = 0;
       let truncated = false;
+      // A4U-10：任一章正文超过 100 万字时只检查了前缀，整本回包如实汇总。
+      let tooLarge = false;
       // B5（审计 #14）：整本明细预算（1500 条）用完后，后面的章只需要 total / byWord ——
       // scanText 走 details:false（不建明细 / 不算行号 / 不拼片段），计数口径完全不变。
       let detailsWanted = true;
@@ -405,6 +449,7 @@ function registerProofreadIpc(host) {
           });
         }
         if (result.truncated) truncated = true;
+        if (result.tooLarge) tooLarge = true;
         for (const match of result.issues) {
           if (matches.length >= sensitiveLib.BOOK_ISSUE_LIMIT) {
             truncated = true;
@@ -436,6 +481,8 @@ function registerProofreadIpc(host) {
         chapterHitCount: chapters.length,
         skippedChapters,
         truncated: truncated || total > matches.length,
+        // A4U-10：有章超过 100 万字（只检查了前 100 万字）时如实告知，界面据此说明。
+        tooLarge,
         wordList,
         options: limits
       };

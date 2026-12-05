@@ -224,8 +224,12 @@ test('X-N2 C6：并发同名导入、一方失败 → 成功的书完整，失�
   assert.equal(goodMeta.chapters.length, 6, '成功方不许被失败方的清理删掉内容');
 
   assert.equal(bad.imported.length, 0);
-  assert.equal(bad.failed.length, 1, '失败方要如实记 failed');
-  assert.match(bad.failed[0].message, /同步冲突副本/);
+  // A3-IMPORT-06（第三轮审计·低）：只含同步冲突副本的来源是「跳过」（NO_FILES 归 skipped），
+  // 不是「复制失败」—— 文案仍要保留「同步冲突副本」这条可操作线索。
+  assert.equal(bad.failed.length, 0, `这是跳过，不是复制失败：${JSON.stringify(bad.failed)}`);
+  assert.equal(bad.skipped.length, 1, `失败方要如实记跳过：${JSON.stringify(bad.skipped)}`);
+  assert.equal(bad.skipped[0].code, 'NO_FILES');
+  assert.match(bad.skipped[0].reason, /同步冲突副本/);
   assert.deepEqual(await stagingLeftovers(booksRoot), [], '失败方只许清自己的暂存');
   const books = await storage.listBooks(booksRoot);
   assert.equal(books.length, 1, '书架上只有成功的那一本');
@@ -269,6 +273,50 @@ test('X-N2 C8：静态接线（暂存 + rename / 失败只清暂存 / ipc 预检
   const bookSrc = read(path.join('ipc', 'book.js'));
   assert.match(bookSrc, /guardTarget/, 'book:import 必须把 guardTarget 传给 importFolders');
   assert.match(bookSrc, /findOpenBookWindow/, '预检要查跨窗口打开登记');
+});
+
+// C10（A2-IMPORT-02）：现成书「同 id 换新 id」是 read-then-act —— 两个窗口同时导入同一本书时，
+// 双方都在对方提交之前读到「id 空闲」，最终书库里出现两本同 id 的书（按书显示覆盖 / 书签 /
+// 统计分桶 / 删书清理全部以 meta.id 为 key，会互相命中）。判重、换 id、提交必须在同一把
+// 书库级互斥里；后到者一定看到先到者已提交的 id 再决定换不换。
+test('A2-IMPORT-02：同一本现成书并发导入 → 两本书的 meta.id 不同（判重与提交同一临界区）', async () => {
+  const base = await mkTmp();
+  const booksRoot = path.join(base, '书架');
+  const src = await makeChapterSource(path.join(base, '来源'), '来源书', chapterFiles('甲', 8));
+  const chapters = [];
+  for (let i = 1; i <= 8; i += 1) {
+    const file = `${String(i).padStart(3, '0')}-甲${i}.txt`;
+    chapters.push({ id: `ch_${i}`, name: `甲${i}`, file });
+  }
+  await fs.writeFile(
+    path.join(src, '书目.json'),
+    JSON.stringify({ version: 1, id: 'b_same_id', title: '来源书', chapters, lastOpenChapterId: 'ch_1' }),
+    'utf8'
+  );
+
+  const [resA, resB] = await Promise.all([
+    importer.importFolders(booksRoot, [src]),
+    importer.importFolders(booksRoot, [src])
+  ]);
+  for (const result of [resA, resB]) {
+    assert.equal(result.failed.length, 0, `并发导入不该失败：${JSON.stringify(result.failed)}`);
+    assert.equal(result.imported.length, 1);
+  }
+  const ids = [];
+  for (const result of [resA, resB]) {
+    const meta = await storage.readBookMeta(result.imported[0].path);
+    ids.push(meta.id);
+    assert.equal(meta.chapters.length, 8, '每本都必须是完整的一份副本');
+  }
+  assert.equal(new Set(ids).size, 2, `并发导入同一本现成书必须产出两个不同 id，实际：${ids.join(' / ')}`);
+
+  // 静态接线闸：判重 + 提交必须在同一段 withBookLock(booksRoot, …) 里，不能拆回 read-then-act。
+  const importerSrc = read(path.join('core', 'importer.js'));
+  const lockAt = importerSrc.indexOf('withBookLock(booksRoot');
+  assert.ok(lockAt > 0, '现成书 id 判重 / 提交必须包进书库级 withBookLock(booksRoot)');
+  const lockBody = importerSrc.slice(lockAt, lockAt + 600);
+  assert.match(lockBody, /listBookIds\(booksRoot\)/, 'id 判重必须在临界区里重新读一次');
+  assert.match(lockBody, /commitStagedFolder\(booksRoot/, '提交必须在同一临界区里');
 });
 
 // C9（复核缺口 / WP7 补漏）：暂存书目录 mkdir 失败 → 只清自己刚建的暂存根，不留 .import- 残留。

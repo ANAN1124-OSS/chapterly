@@ -215,10 +215,12 @@ test('A3-Cβ / C3：机械保真——搬走的实现保留原有行为注释与
   }
   assert.match(MODULE_SRC, /\n  async function deleteChapterAt\(index, skipConfirm = false\) \{/, 'deleteChapterAt 形参默认值保留');
   assert.match(MODULE_SRC, /\n  async function deleteVolumeFlow\(volumeId, skipConfirm = false\) \{/, 'deleteVolumeFlow 形参默认值保留');
-  // 红线语义原样：一次性撤销凭证 / 原下标插回 / 自动补空章只在仍空着时收走。
+  // 红线语义原样：一次性撤销凭证 / 原下标插回；V221-RENDER-03 起删空不再自动补章，
+  // 渲染层不再有 autoChapterFile / newChapter 死分支（storage 侧仍保留旧客户端的兼容参数）。
   assert.match(MODULE_SRC, /undoToken: typeof data\.undoToken === 'string' \? data\.undoToken : ''/);
   assert.match(MODULE_SRC, /undoToken: info\.undoToken \|\| ''/);
-  assert.match(MODULE_SRC, /autoChapterFile: canRemoveAuto \? autoFile : null/);
+  assert.equal(/autoChapterFile/.test(MODULE_SRC), false, '删除撤销的死分支要清理（不再发送 autoChapterFile）');
+  assert.equal(/newChapter: data\.newChapter/.test(MODULE_SRC), false, 'deleteChapter 固定回 newChapter=null，不许再存死字段');
   assert.match(MODULE_SRC, /neighborBeforeId/, '删除撤销要保留左右邻居 id 重算落点');
 });
 
@@ -229,7 +231,7 @@ function makeHost(overrides = {}) {
     toast: [], renderList: 0, renderHeader: 0, status: 0, commandsDirty: 0,
     save: [], load: [], refreshShelf: 0, flush: 0, undo: [], drop: [], exportDialog: [],
     input: 0, fallback: [], scroll: [], placeMenuAt: 0, syncFilter: 0, syncItem: [],
-    createChapter: [], prompt: [], askUnsaved: []
+    createChapter: [], prompt: [], askUnsaved: [], emptied: 0
   };
   const state = {
     bookPath: 'C:/书架/书 名 带 空格',
@@ -418,7 +420,9 @@ function makeHost(overrides = {}) {
     onEditorInput: () => { counts.input += 1; },
     recordFallbackWrite: (info) => { counts.fallback.push(info); },
     scrollCaretIntoView: (pos) => { counts.scroll.push(pos); },
-    placeMenuAt: () => { counts.placeMenuAt += 1; }
+    placeMenuAt: () => { counts.placeMenuAt += 1; },
+    // V221-RENDER-02：删空后由渲染层注入的统一清理（朗读 / 高亮 / 快照 / 标记层）
+    onBookEmptied: () => { counts.emptied += 1; }
   };
   Object.assign(host, overrides.host || {});
 
@@ -713,6 +717,7 @@ test('A3-Cβ / B4：deleteChapterAt——非当前章不问未保存；当前脏
   assert.equal(rtLast.state.chapters.length, 0);
   assert.equal(rtLast.state.index, -1);
   assert.equal(rtLast.state.dirty, false);
+  assert.equal(rtLast.counts.emptied, 1, 'V221-RENDER-02：删空要跑一次旧章副作用清理');
   assert.ok(rtLast.counts.toast.some(([message]) => /已删除最后一章/.test(message)), '提示「这本书现在没有章节」');
   assert.equal(rtLast.counts.lastMask[0], true, '编辑区切只读空态');
   assert.equal(rtLast.counts.undo.length, 1, '仍登记撤销（10 秒内能放回）');
@@ -722,6 +727,30 @@ test('A3-Cβ / B4：deleteChapterAt——非当前章不问未保存；当前脏
   assert.equal(await rtErr.ui.deleteChapterAt(0), false);
   assert.match(rtErr.counts.toast[0][0], /^删除失败：磁盘满了/);
   assert.equal(rtErr.counts.undo.length, 0);
+});
+
+test('V221-RENDER-02：删空清理清单与切章副作用同源（渲染层委托 save-chain 的统一入口）', () => {
+  const read = (rel) => require('node:fs').readFileSync(path.join(__dirname, '..', rel), 'utf8');
+  const rendererSrc = read('renderer/renderer.js');
+  assert.match(
+    rendererSrc,
+    /onBookEmptied: \(\) => saveChainUi\.resetChapterScopedUi\(\)/,
+    'renderer 装配 chapterOpsUi 时把删空清理委托给 save-chain'
+  );
+  const chainSrc = read('renderer/save-chain-ui.js');
+  const at = chainSrc.indexOf('function resetChapterScopedUi()');
+  assert.ok(at > 0, 'save-chain-ui 要提供 resetChapterScopedUi');
+  const block = chainSrc.slice(at, at + 900);
+  for (const marker of [
+    'clearFindSession()',
+    'stopTtsForChapterChange()',
+    'setBulkWriteUndo(null)',
+    'setFallbackWriteUndo(null)',
+    'host.undoUi.clear()',
+    'scheduleMarksRender(0)'
+  ]) {
+    assert.ok(block.includes(marker), `删空清理清单缺 ${marker}`);
+  }
 });
 
 test('REDT-C-04：删非当前章后当前章从回包书目消失 → 重载编辑区并清脏（不许跨章覆盖）', async () => {
@@ -760,7 +789,7 @@ test('A3-Cβ / B5：批量删除——从后往前删、部分失败仍登记已
   assert.equal(rt.state.selectedIds.size, 0, '一次性动作上下文执行完收起');
   assert.equal(rt.state.selectAnchorId, null);
   assert.equal(rt.state.dirty, false);
-  assert.deepEqual(rt.counts.load, [0], '当前章被删 → 回落到第一个原下标重新载章');
+  assert.deepEqual(rt.counts.load, [], 'RNDC-01：删空后不再拿 0 号章硬载，改走与单章删除同一份空态收尾');
   assert.equal(rt.counts.undo.length, 1);
   assert.equal(rt.counts.undo[0].title, '已删除 3 章');
   assert.match(rt.counts.toast.at(-1)[0], /^已把 3 章移到本书 _trash，10 秒内可撤销/);
@@ -814,6 +843,127 @@ test('A3-Cβ / B5：批量删除——从后往前删、部分失败仍登记已
   };
   assert.equal(await rtHuge.ui.deleteSelectedChapters(), true);
   assert.equal(rtHuge.counts.undo[0].title, '已删除 500 章');
+});
+
+// A2-CHAPTER-01（中）：批量删除 / 移卷 / 改状态是逐条 await 的秒级窗口，期间 Ctrl+K 换书很常见。
+// 旧实现每条回执都 applyMetaAndRelocate（拿旧书 meta 覆盖新书 state），循环后的收尾还读活 state.chapters，
+// 于是新书界面被旧书目录接管，收尾再拿新书路径读旧书下标（同名 txt 时正文与 id 错配）。
+// 锚点：任一回执落地前核「发起时那本书」，换了书立刻停手，当前界面一个字都不许动。
+test('A2-CHAPTER-01：批量删除 / 移卷 / 改状态执行中换书 → 立刻停手，不用旧书回执覆盖新书界面', async () => {
+  const NEW_BOOK = 'C:/书架/另一本书';
+  const newChapters = [{ id: 'n1', name: '新书第一章', file: 'n1.md', volumeId: null }];
+  const switchBook = (rt, oldChapters, oldVolumes) => {
+    const oldMeta = { chapters: oldChapters, volumes: oldVolumes };
+    rt.state.bookPath = NEW_BOOK;
+    rt.state.chapters = newChapters;
+    rt.state.meta = { title: '另一本书', chapters: newChapters, volumes: [] };
+    rt.state.selectedIds = new Set([0]);
+    return oldMeta;
+  };
+
+  // ① 批量删除：第一条回执返回前换书
+  const del = makeHost({ state: { selectedIds: new Set([0, 1, 2]) } });
+  const delCalls = [];
+  const delChapters = del.state.chapters;
+  const delVolumes = del.state.meta.volumes;
+  del.host.api.deleteChapter = async (bookPath, chapterId) => {
+    delCalls.push(chapterId);
+    const oldMeta = switchBook(del, delChapters, delVolumes);
+    return { ok: true, data: { index: 0, meta: oldMeta, trashPath: `x/${chapterId}.md`, undoToken: `tok-${chapterId}` } };
+  };
+  assert.equal(await del.ui.deleteSelectedChapters(), false, '第一条回执就发现换书：不落地');
+  assert.deepEqual(delCalls, ['c3'], '发现换书立即停手，不再继续删后面的章');
+  assert.equal(del.state.bookPath, NEW_BOOK, '换书是作者的动作：不许被批量流程改回去');
+  assert.equal(del.state.chapters, newChapters, '新书章节数组不许被旧书回执覆盖');
+  assert.equal(del.state.selectedIds.size, 1, '新书的多选上下文不许被旧动作清掉');
+  assert.equal(del.counts.undo.length, 0, '没有落地任何删除，不许登记撤销');
+  assert.ok(del.counts.toast.some(([message, kind]) => kind === 'warn' && /换了书/.test(message)), '要明确提示这次结果没套到当前书');
+
+  // ② 批量移卷：第一条回执返回前换书
+  const mv = makeHost({ state: { selectedIds: new Set([0, 1]) } });
+  const mvCalls = [];
+  const mvChapters = mv.state.chapters;
+  const mvVolumes = mv.state.meta.volumes;
+  mv.host.api.moveChapterToVolume = async (bookPath, chapterId) => {
+    mvCalls.push(chapterId);
+    const oldMeta = switchBook(mv, mvChapters, mvVolumes);
+    return { ok: true, data: { index: 0, meta: oldMeta } };
+  };
+  const mvResult = await mv.ui.moveSelectedChaptersToVolume('v2');
+  assert.equal(mvResult.ok, false);
+  assert.equal(mvResult.code, 'BOOK_CHANGED');
+  assert.deepEqual(mvCalls, ['c1'], '发现换书立即停手，不再移动后面的章');
+  assert.equal(mv.state.chapters, newChapters);
+  assert.equal(mv.state.selectedIds.size, 1);
+  assert.equal(mv.counts.undo.length, 0, '没有落地任何移动，不许登记撤销');
+
+  // ③ 批量改状态：第一条回执返回前换书
+  const st = makeHost({ state: { selectedIds: new Set([0, 1]) } });
+  const stCalls = [];
+  const stChapters = st.state.chapters;
+  const stVolumes = st.state.meta.volumes;
+  st.host.api.updateChapterMeta = async (bookPath, chapterId) => {
+    stCalls.push(chapterId);
+    const oldMeta = switchBook(st, stChapters, stVolumes);
+    return { ok: true, data: { changed: true, chapter: { status: 'done' }, meta: oldMeta } };
+  };
+  const stResult = await st.ui.setSelectedChaptersStatus('done');
+  assert.equal(stResult.code, 'BOOK_CHANGED');
+  assert.deepEqual(stCalls, ['c1'], '发现换书立即停手，不再改后面的章');
+  assert.equal(st.state.chapters, newChapters);
+  assert.equal(st.state.selectedIds.size, 1);
+  assert.deepEqual(st.counts.syncItem, [], '不许拿旧书下标去刷新新书的章节条目');
+});
+
+// RNDC-01（第 5 轮）：批量删除把最后一批章删空时，旧实现仍按「回落下标 → loadChapterAt(0)」收尾。
+// 真 loadChapterAt 在 0 章直接回 { ok:false, code:'NO_BOOK' }（不碰编辑区、不改 state），调用方只
+// toast 一句「载入失败」：index 停在 0（指向不存在的章）、编辑区还留着刚删掉那一章的正文、也没有
+// 切只读空态 —— 之后保存 / 新建都落在一个不存在的章上。修法：删空与单章删除走同一份空态收尾
+// （index=-1、清空并遮罩编辑区、提示「这本书还没有章节」、重画目录），仍登记一次撤销。
+test('RNDC-01：批量删除删空后切空态（index=-1 / 编辑区清空 + 只读遮罩），不许拿 0 号章硬载', async () => {
+  const loads = [];
+  const rt = makeHost({
+    state: { selectedIds: new Set([0, 1, 2]), index: 1, dirty: false },
+    host: {
+      // 与真 loadChapterAt 同口径：0 章直接 NO_BOOK，不清编辑区 / 不改 state（失败只由调用方处理）
+      loadChapterAt: async (index) => {
+        loads.push(index);
+        return { ok: false, code: 'NO_BOOK' };
+      }
+    }
+  });
+  rt.editorEl.value = '第二章的正文：删完不该留在编辑区';
+  rt.host.api.deleteChapter = async (bookPath, chapterId) => {
+    rt.state.chapters = rt.state.chapters.filter((chapter) => chapter.id !== chapterId);
+    rt.state.meta.chapters = rt.state.chapters;
+    return {
+      ok: true,
+      data: {
+        index: 0,
+        chapters: rt.state.chapters,
+        meta: { chapters: rt.state.chapters, volumes: rt.state.meta.volumes },
+        trashPath: `C:\\书\\_trash\\${chapterId}.md`,
+        undoToken: `tok-${chapterId}`
+      }
+    };
+  };
+  assert.equal(await rt.ui.deleteSelectedChapters(), true);
+  assert.equal(rt.state.chapters.length, 0);
+  assert.equal(rt.state.index, -1, '0 章时下标必须回 -1（0 号章已经不存在，保存 / 新建会落空）');
+  assert.deepEqual(loads, [], '删空不许再走 loadChapterAt（真实现只回 NO_BOOK，什么都不会修）');
+  assert.equal(rt.state.dirty, false);
+  assert.equal(rt.state.loadedChapterId, null);
+  assert.equal(rt.editorEl.value, '', '编辑区要清掉上一章的正文');
+  assert.equal(rt.counts.lastMask[0], true, '编辑区切只读空态遮罩');
+  assert.match(rt.counts.lastMask[1], /还没有章节/);
+  assert.ok(rt.counts.renderList >= 1, '目录要重画成「还没有章节」');
+  assert.equal(rt.counts.undo.length, 1, '删空仍要能一键撤销');
+  assert.equal(rt.counts.undo[0].title, '已删除 3 章');
+  assert.equal(
+    rt.counts.toast.some(([message]) => /载入失败/.test(message)),
+    false,
+    '删空不是载章失败，不许把「章节载入失败」的 toast 打给作者'
+  );
 });
 
 test('A3-Cβ / B6：批量移到卷 / 批量改状态——已在该卷跳过、部分失败不许静默、单章走单章流程', async () => {
@@ -1271,11 +1421,12 @@ test('旧M2：删除后载章失败 → 保持脏 + 提示，不进「正文在�
   assert.equal(del.state.dirty, true, '载章失败必须保持脏（关窗要照常拦截）');
   assert.match(del.counts.toast.at(-1)[0], /载入失败/);
 
-  // 批量删除的当前章分支同一口径。
+  // 批量删除的当前章分支同一口径（只删 2 章、留 c3：0 章收尾现在是「空态」，不算载章失败 ——
+  // 这里要钉的是「批量尾部真的去载章、载失败保持脏」）。
   const batch = makeHost({ loadResult: { ok: false, code: 'LOAD_FAILED', message: '读取章节失败' }, askQueue: ['discard'] });
   batch.state.index = 1;
   batch.state.dirty = true;
-  batch.state.selectedIds = new Set([0, 1, 2]);
+  batch.state.selectedIds = new Set([0, 1]);
   batch.editorEl.value = '第二章正文（没落盘）';
   batch.host.api.deleteChapter = async (bookPath, chapterId) => {
     const chapters = batch.state.chapters.filter((chapter) => chapter.id !== chapterId);
@@ -1288,3 +1439,120 @@ test('旧M2：删除后载章失败 → 保持脏 + 提示，不进「正文在�
   assert.ok(batch.counts.toast.some(([message]) => /载入失败/.test(message)));
 });
 
+
+// KNOWN-CHAPTER（2026-11-26 复核）：保存 IPC 正在跑时 saveCurrent 回 BUSY；建章 / 删章入口
+// 拿到 ok:false 会静默 return，作者点了像按钮没反应。统一补一句「正在保存中，请稍候再试」。
+test('KNOWN-CHAPTER：保存撞 BUSY 时过渡入口给弱提示，不再静默', async () => {
+  const rt = makeHost();
+  rt.state.dirty = true;
+  rt.host.saveForTransition = async () => ({ ok: false, saved: { ok: false, code: 'BUSY', message: '正在保存中' } });
+  const res = await moduleApi.create(rt.host).createChapterAt(0);
+  assert.equal(res.ok, false);
+  assert.deepEqual(rt.counts.createChapter, [], '保存途中不发起建章');
+  assert.deepEqual(rt.counts.toast.at(-1), ['正在保存中，请稍候再试', 'warn']);
+
+  const del = makeHost();
+  del.state.index = 0; // 删的是当前章才会触发未保存拦截
+  del.state.dirty = true;
+  del.host.saveForTransition = async () => ({ ok: false, saved: { ok: false, code: 'BUSY', message: '正在保存中' } });
+  assert.equal(await moduleApi.create(del.host).deleteChapterAt(0), false);
+  assert.deepEqual(del.counts.toast.at(-1), ['正在保存中，请稍候再试', 'warn']);
+});
+
+// V221-RENDER-01（2026-11-26 复核）：单章 / 分卷动作的 IPC 往返里换书时，旧回包只说明旧书动作
+// 成功 —— 不许把旧书 meta 写进新书 state，也不许 toast 到新书界面。
+test('V221-RENDER-01：单章/分卷动作在途换书 → 旧回包不落地到新书界面', async () => {
+  const NEW_BOOK = 'C:/书架/另一本';
+  const newChapters = [{ id: 'n1', name: '新书章' }];
+  const staleReturn = (chapterId, extra = {}) => ({
+    ok: true,
+    data: {
+      index: 0,
+      chapter: { id: chapterId || 'c1', name: '旧章' },
+      changed: true,
+      volume: { id: 'v9', name: '旧卷' },
+      meta: { title: '旧书', chapters: [{ id: 'c1', name: '旧章' }], updatedAt: 'OLD' },
+      ...extra
+    }
+  });
+  const cases = [
+    ['renameChapter', (rt) => rt.ui.renameChapterAt(0, '新名')],
+    ['updateChapterMeta', (rt) => rt.ui.updateChapterInfo(0, { status: 'done' })],
+    ['createVolume', (rt) => rt.ui.createVolumeFlow('新卷')],
+    // A4-SHELF-01：删章以前在判书身份之前就 applyMetaAndRelocate —— 在途换书时把旧书章节表写进新书
+    ['deleteChapter', (rt) => rt.ui.deleteChapterAt(0)]
+  ];
+  for (const [channel, run] of cases) {
+    const rt = makeHost();
+    rt.state.index = 0;
+    rt.host.api[channel] = async () => {
+      // 回执落地前换书（模拟 Ctrl+K / 回书架）
+      rt.state.bookPath = NEW_BOOK;
+      rt.state.chapters = newChapters;
+      rt.state.meta = { title: '另一本', chapters: newChapters, updatedAt: 'NEW' };
+      return staleReturn();
+    };
+    await run(rt);
+    assert.equal(rt.state.bookPath, NEW_BOOK, `${channel}：书身份不许被旧回包改回`);
+    assert.deepEqual(rt.state.chapters, newChapters, `${channel}：新书章节数组不许被旧回执覆盖`);
+    assert.equal(rt.state.meta.updatedAt, 'NEW', `${channel}：新书书目不许被旧回执覆盖`);
+  }
+});
+
+// A3-EXPORT-04（2026-11-30 第三轮审计）：复制选中章与复制整本共用 state.copying 一把在途闸 ——
+// 大书复制未完成时连点会并发两趟全书读（主进程内存翻倍、剪贴板后写覆盖先写）。
+test('A3-EXPORT-04：复制选中章在途时连点只发一次 copyBook（与复制整本共用 state.copying 闸）', async () => {
+  const rt = makeHost({ state: { selectedIds: new Set([0, 1]) } });
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  let copyCalls = 0;
+  rt.host.api.copyBook = async () => {
+    copyCalls += 1;
+    return gate;
+  };
+  const first = rt.ui.copySelectedChapters();
+  const second = rt.ui.copySelectedChapters();
+  assert.equal(copyCalls, 1, '在途时第二次不许再发 IPC');
+  assert.match(rt.counts.toast.at(-1)[0], /正在复制/, '重复点击要明确提示在途');
+  release({ chapterCount: 2, chars: 10, includedUnsaved: false });
+  await first;
+  await second;
+  assert.equal(rt.state.copying, false, '结束后放行');
+  assert.equal(copyCalls, 1);
+});
+
+
+// A4-SHELF-02（第四轮审计·中）：删章是一次「旧下标 + 旧书身份」的破坏性往返。回包前一拍内连按
+// 两次 Delete 会用同一个旧下标再发一次 IPC —— 第二次删掉的是被第一次删空后顶上来的那一章。
+// 入口加一次性在途闸：在途时直接返回 false（挡掉重复触发，不是失败，不许弹失败提示）。
+test('A4-SHELF-02：删除在途时第二次调用不再发 IPC、不弹失败提示', async () => {
+  const rt = makeHost();
+  rt.state.index = 0;
+  let release = null;
+  let calls = 0;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  rt.host.api.deleteChapter = async () => {
+    calls += 1;
+    await gate;
+    return { ok: true, data: { index: 0, meta: { title: '书', chapters: [{ id: 'c2', name: '第二章' }] }, trashPath: 'C:/x/_trash/t.txt', undoToken: 'tk' } };
+  };
+  const first = rt.ui.deleteChapterAt(0);
+  await new Promise((resolve) => setImmediate(resolve));
+  const secondPromise = rt.ui.deleteChapterAt(0);
+  await new Promise((resolve) => setImmediate(resolve));
+  const callsWhileInFlight = calls;
+  release();
+  const second = await secondPromise;
+  await first;
+  assert.equal(callsWhileInFlight, 1, '在途时不许再发一次 deleteChapter IPC');
+  assert.equal(second, false, '在途时第二次删除直接拒绝');
+  assert.equal(
+    rt.counts.toast.some((item) => /失败/.test(String(item[0]))),
+    false,
+    '在途拦截不是失败，不许弹「删除失败」'
+  );
+});
